@@ -129,8 +129,8 @@ sudo certbot --nginx -d your.domain --redirect
 
 Verify from outside:
 
-* `https://your.domain/app/` loads the React operator console (static shell);
-* `https://your.domain/` loads the legacy dashboard;
+* `https://your.domain/` redirects to the React operator console (static shell);
+* `https://your.domain/app/` serves it directly; `/dashboard` keeps the legacy page;
 * `https://your.domain/api/status` returns `401` until the key is supplied;
 * paste the API key into the console prompt and the safety strip fills in.
 

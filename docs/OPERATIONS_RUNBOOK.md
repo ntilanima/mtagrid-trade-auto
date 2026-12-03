@@ -63,6 +63,7 @@ and the next start will come up halted.
 | Repeated `IntegrityError` in logs | should be fixed | Verify the conflict-safe insert is deployed (post-remediation builds) |
 | Notifications silent | `notifications.enabled` in `/api/status` | Unset token/chat id is a valid state; test with a deliberate kill switch |
 | Console shows "Safety posture unavailable" | `/api/status` from the browser host | Either the API is down or the tab needs the API key; the banner is fail-closed by design |
+| `/` still shows the old dashboard | was the bundle built? | `cd frontend && npm ci && npm run build`, then reload; `/app` explains this when the bundle is missing |
 | Console prompts for a key after a restart | key is stored per tab | Expected: `sessionStorage` is intentionally not persistent |
 
 ---

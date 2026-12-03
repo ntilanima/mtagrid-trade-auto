@@ -1,7 +1,9 @@
 # MtaaGrid Auto — operator console (React + Vite)
 
-A React 19 console for the FastAPI backend in this repository. It is served by
-the API at **`/app`**; the older single-file dashboard remains at **`/`**.
+A React 19 console for the FastAPI backend in this repository. When built, it is
+served at **`/app`** and **`/` redirects to it** (`/console` is an alias). The
+original single-file dashboard is always available at **`/dashboard`**, and `/`
+falls back to it when no bundle exists.
 
 ## Safety rules this frontend obeys
 
@@ -43,8 +45,9 @@ npm run build          # writes frontend/dist
 ```
 
 Then restart the API: `create_app()` mounts `frontend/dist` at `/app` when
-`index.html` exists. Without a build, `/app` returns a short page explaining the
-command — never a stack trace.
+`index.html` exists, and `/` then redirects there. Without a build, `/` serves
+the legacy dashboard and `/app` returns a short page explaining the command —
+never a stack trace.
 
 `frontend/dist` and `frontend/node_modules` are git-ignored; the Docker image
 builds the bundle in a Node stage (see the root `Dockerfile`).

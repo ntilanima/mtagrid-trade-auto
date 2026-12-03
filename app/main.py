@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 
@@ -104,9 +104,21 @@ def create_app() -> FastAPI:
     )
 
     # The React operator console, when it has been built.  A missing build is
-    # not an error: the legacy dashboard at "/" still works and /app explains
-    # how to build the console.
-    if (CONSOLE_DIST / "index.html").is_file():
+    # not an error: "/" then serves the legacy dashboard and /app explains how
+    # to build the console.
+    console_ready = (CONSOLE_DIST / "index.html").is_file()
+    if console_ready:
+        logger.info(
+            "Operator console available at /app/ (legacy dashboard at /dashboard)",
+            extra={"event": "console_available", "path": "/app"},
+        )
+    else:
+        logger.warning(
+            "Operator console bundle not found; / serves the legacy dashboard. "
+            "Build it with: cd frontend && npm ci && npm run build",
+            extra={"event": "console_not_built"},
+        )
+    if console_ready:
         application.mount(
             "/app", StaticFiles(directory=CONSOLE_DIST, html=True), name="console"
         )
@@ -181,7 +193,8 @@ def create_app() -> FastAPI:
             "app": settings.app_name,
             "docs": "/docs" if settings.docs_available else None,
             "console": "/app",
-            "dashboard": "/",
+            "dashboard": "/dashboard",
+            "legacy_root": True,
             "health": "/health",
             "ready": "/ready",
             "status": "/api/status",
@@ -208,8 +221,25 @@ def create_app() -> FastAPI:
             "auth_required": settings.auth_required,
         }
 
-    @application.get("/", response_class=HTMLResponse, include_in_schema=False)
-    def dashboard() -> str:
+    @application.get("/", include_in_schema=False)
+    def root() -> Response:
+        """The front door: the operator console when built, else the dashboard."""
+
+        if console_ready:
+            # 307 keeps the method and lets /app/ own its own relative assets.
+            return RedirectResponse(url="/app/", status_code=307)
+        return HTMLResponse(DASHBOARD_PATH.read_text(encoding="utf-8"))
+
+    @application.get("/console", include_in_schema=False)
+    def console_alias() -> Response:
+        """Friendly alias: /console -> the operator console (or /app's build note)."""
+
+        return RedirectResponse(url="/app/", status_code=307)
+
+    @application.get("/dashboard", response_class=HTMLResponse, include_in_schema=False)
+    def legacy_dashboard() -> str:
+        """The original single-file dashboard, always available."""
+
         return DASHBOARD_PATH.read_text(encoding="utf-8")
 
     @application.get("/favicon.ico", include_in_schema=False)

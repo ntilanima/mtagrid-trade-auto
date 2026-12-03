@@ -59,3 +59,28 @@ def test_the_console_assets_are_public_when_the_bundle_exists(client, monkeypatc
 def test_the_console_is_listed_in_the_api_index(client):
     body = client.get("/api").json()
     assert body["console"] == "/app"
+
+
+def test_the_root_url_opens_the_console_when_it_is_built(client):
+    response = client.get("/", follow_redirects=False)
+    if (DIST / "index.html").is_file():
+        assert response.status_code in (307, 308)
+        assert response.headers["location"] == "/app/"
+    else:
+        # No bundle: the front door is still the single-file dashboard.
+        assert response.status_code == 200
+        assert "LIVE TRADING DISABLED" in response.text
+
+
+def test_the_console_alias_redirects(client):
+    response = client.get("/console", follow_redirects=False)
+    assert response.status_code in (307, 308)
+    assert response.headers["location"] == "/app/"
+
+
+def test_the_legacy_dashboard_stays_available(client):
+    response = client.get("/dashboard")
+    assert response.status_code == 200
+    assert "LIVE TRADING DISABLED" in response.text
+    # And it advertises the new console.
+    assert 'href="/app/"' in response.text

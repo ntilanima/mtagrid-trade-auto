@@ -12,7 +12,7 @@
 
 ```
 $ python -m pytest -q
-377 passed, 1 warning in 27.23s
+380 passed, 1 warning in 29.34s
 ```
 
 Baseline before remediation: **293 passed**. New coverage: **83 tests** across
@@ -299,8 +299,11 @@ uvicorn starts; take a backup first (see the runbook).
 
 ### 13.1 What was built
 
-A React 19 + Vite console in `frontend/`, served by FastAPI at **`/app`**; the
-original single-file dashboard remains at **`/`** as a zero-build fallback.
+A React 19 + Vite console in `frontend/`, served by FastAPI at **`/app`**. When
+the bundle exists, **`/` redirects to it** and `/console` is an alias; the
+original single-file dashboard remains at **`/dashboard`** and `/` falls back to
+it when no bundle was built. (The first delivery only mounted `/app`, so an
+operator opening `/` still saw the old dashboard — fixed after feedback.)
 
 * 16 workspaces: Overview, Market intelligence, Live market, Signals, Strategy
   centre, Automated trading, Trade terminal, Brokers, Accounts, Risk,

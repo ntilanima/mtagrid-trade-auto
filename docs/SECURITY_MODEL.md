@@ -35,10 +35,11 @@ browser ──HTTP(S)──► [auth | rate limit | body cap | headers | correla
 * Accepted as `X-API-Key` or `Authorization: Bearer`.
 * Comparison is `hmac.compare_digest` against the current key and an optional
   previous key (rotation window); it never short-circuits.
-* Public paths: `/`, `/health`, `/healthz`, `/livez`, `/ready`, `/favicon.ico`,
-  `/static/*` and the console bundle under `/app/*`, plus `/docs` when docs are
-  enabled. They expose booleans and static assets only; the console holds no data
-  until it can present a key.
+* Public paths: `/` (which redirects to the console), `/dashboard`, `/console`,
+  `/health`, `/healthz`, `/livez`, `/ready`, `/favicon.ico`, `/static/*` and the
+  console bundle under `/app/*`, plus `/docs` when docs are enabled. They expose
+  booleans and static assets only; the console holds no data until it can present
+  a key.
 * Failure responses are `401` with `AUTH_REQUIRED`/`AUTH_INVALID`; they never
   reveal whether a key exists or which part was wrong.
 * `APP_ENV=staging|production` **refuses to start** without authentication.

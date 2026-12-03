@@ -62,7 +62,7 @@ class Settings(BaseSettings):
     api_key_min_length: int = 24
     #: Paths that never require the API key.  Health and readiness probes are
     #: deliberately public: they expose booleans only, never account data.
-    api_auth_public_paths: str = "/,/health,/healthz,/livez,/ready,/favicon.ico"
+    api_auth_public_paths: str = "/,/dashboard,/console,/health,/healthz,/livez,/ready,/favicon.ico"
     #: Per-client fixed-window rate limit.  ``0`` disables it (development);
     #: staging and production refuse to boot with it disabled.
     rate_limit_enabled: bool = True

@@ -120,13 +120,16 @@ there leaves every panel stuck at `DATA: —` / "Loading…" with no server-side
 
 ## 3b. Operator console (React)
 
-The repository ships a React 19 + Vite console in `frontend/`, served by the
-API at **`/app`**. The original single-file dashboard stays at **`/`**.
+The repository ships a React 19 + Vite console in `frontend/`. When the bundle
+has been built, **`/` opens it** (and `/console` is an alias); the original
+single-file dashboard is always available at **`/dashboard`**. Without a build,
+`/` falls back to the single-file dashboard and `/app` explains how to build the
+console.
 
 ```bash
 cd frontend && npm ci && npm run build   # writes frontend/dist
 cd .. && .venv/bin/uvicorn app.main:app --port 8000
-# open http://127.0.0.1:8000/app/
+# open http://127.0.0.1:8000/  (console) or /dashboard (legacy)
 ```
 
 For development run `npm run dev` (port 5173, Vite proxies the API to :8000).
@@ -367,7 +370,7 @@ source .venv/bin/activate
 pytest
 ```
 
-377 tests. They cover indicator reference values and warm-up behaviour,
+380 tests. They cover indicator reference values and warm-up behaviour,
 no-look-ahead guarantees, data-quality detection, storage source-mixing
 protection and concurrent-sync safety, sizing maths, every risk-gate rule
 (daily/weekly/drawdown/streak/concentration/freshness), backtest determinism and

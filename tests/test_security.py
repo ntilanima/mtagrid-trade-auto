@@ -55,8 +55,10 @@ def test_the_correct_key_is_accepted_as_header_or_bearer(secured_client):
 
 
 def test_health_and_readiness_stay_public_for_probes(secured_client):
-    for path in ("/health", "/ready", "/livez", "/healthz", "/"):
+    for path in ("/health", "/ready", "/livez", "/healthz", "/dashboard"):
         assert secured_client.get(path).status_code == 200, path
+    # "/" redirects to the console when a build exists, and is public either way.
+    assert secured_client.get("/", follow_redirects=False).status_code in (200, 307)
 
 
 def test_control_endpoints_are_not_reachable_without_a_key(secured_client):
@@ -219,5 +221,5 @@ def test_the_console_gets_a_stricter_script_csp_than_the_legacy_dashboard(client
     assert "script-src 'self';" in console_csp
     assert "script-src 'self' 'unsafe-inline'" not in console_csp
 
-    legacy_csp = client.get("/").headers["Content-Security-Policy"]
+    legacy_csp = client.get("/dashboard").headers["Content-Security-Policy"]
     assert "script-src 'self' 'unsafe-inline'" in legacy_csp

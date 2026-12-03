@@ -27,7 +27,7 @@ disabled and unauthorised (see §12).
 
 | Area | Baseline | After remediation |
 |---|---|---|
-| Test suite | 293 passing | 377 passing |
+| Test suite | 293 passing | 380 passing |
 | Kill switch survives restart | **No** | Yes (persisted, fail-closed) |
 | Daily trade cap survives restart | **No** | Yes (persisted) |
 | HTTP authentication | **None** | API key, constant-time, mandatory outside dev |
@@ -317,7 +317,7 @@ still a single shared key.
 
 | Claim | Verified? |
 |---|---|
-| Code implemented and unit/integration tested | **Yes** — 377 tests |
+| Code implemented and unit/integration tested | **Yes** — 380 tests |
 | Simulations completed (backtest, paper) | **Yes** — synthetic data only |
 | Broker connectivity verified | **Only the simulated MT5 and cTrader sessions.** The read-only cTrader trendbar transport is implemented but was not called in this audit |
 | Broker demo orders verified | **No** — the simulated session models fills; no demo server received an order |

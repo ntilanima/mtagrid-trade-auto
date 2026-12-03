@@ -152,7 +152,9 @@ def test_execution_paths_are_blocked(client):
 
 
 def test_dashboard_is_served(client):
-    response = client.get("/")
+    # "/" opens the operator console when it is built; the single-file dashboard
+    # is always served at /dashboard.
+    response = client.get("/dashboard")
     assert response.status_code == 200
     assert "MtaaGrid Auto" in response.text
     assert "LIVE TRADING DISABLED" in response.text
@@ -279,7 +281,7 @@ def test_backtest_ledger_is_separate_from_the_paper_ledger(client, session):
 
 
 def test_dashboard_no_longer_hard_codes_the_backtest_balance(client):
-    html = client.get("/").text
+    html = client.get("/dashboard").text
     assert 'id="btBalance"' in html
     assert 'value="10000"' not in html
     assert "backtest_starting_balance" in html

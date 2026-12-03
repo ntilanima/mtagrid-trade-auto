@@ -5,7 +5,7 @@ Usage (from the repository root, with the API running):
 
     uvicorn app.main:app --port 8000 &
     python scripts/check_dashboard.py
-    python scripts/check_dashboard.py --url http://127.0.0.1:8000/ --timeout 60
+    python scripts/check_dashboard.py --url http://127.0.0.1:8000/dashboard --timeout 60
 
 Why this exists
 ---------------
@@ -47,7 +47,11 @@ CHROME_CANDIDATES = (
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Headless dashboard smoke test")
-    parser.add_argument("--url", default="http://127.0.0.1:8000/", help="dashboard URL")
+    parser.add_argument(
+        "--url",
+        default="http://127.0.0.1:8000/dashboard",
+        help="legacy dashboard URL (the React console lives at /app/)",
+    )
     parser.add_argument("--timeout", type=float, default=45.0, help="seconds to wait for data")
     parser.add_argument("--symbol", default=None, help="symbol to select before loading")
     parser.add_argument(
