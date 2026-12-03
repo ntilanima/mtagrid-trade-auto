@@ -29,6 +29,7 @@ because the read-only cTrader provider still has no order methods.
 | Typed confirmation | `LIVE_TRADING_ACKNOWLEDGEMENT` exactly `I ACCEPT THE RISK OF REAL-MONEY LOSS` | empty |
 | Dual execution | `HYBRID_DUAL_EXECUTION=true` with `BROKER_ROUTING=hybrid` | off |
 | cTrader orders | `CTRADER_EXECUTION_ENABLED=true` with `CTRADER_API_APPROVED=true` | off |
+| Signal driver | `CTRADER_DEMO_AUTOTRADE_ENABLED=true` (needs the orders scope above) | off |
 
 A live order needs the layer switch, `EXECUTION_ENVIRONMENT=live` *and* the exact
 phrase. The comparison is a constant-time full-string match against a `SecretStr`,
@@ -194,21 +195,53 @@ Failure policy:
   the broker may already hold the order, so the error surfaces and the ledger's
   reservation stays open for `reconcile`.
 * A non-retryable `ProtoErrorRes` becomes a `BrokerRejected` carrying its code.
-* Order requests are serialised: one is in flight at a time, and the first
-  `ProtoOAExecutionEvent` after a send is its reply. Fills are also recovered
-  through `reconcile`, so a missed event cannot silently change positions.
+* Order requests are serialised: one is in flight at a time. The reply is the
+  first `ProtoOAExecutionEvent` whose `order.clientOrderId` matches the request,
+  so a stop or target filling on another position mid-order is not mistaken for
+  this order's answer. Fills are also recovered through `reconcile`.
+* The session speaks **JSON over the WebSocket endpoint** (5036). JSON written to
+  the TLS/Protobuf port (5035) is rejected by the proxy, which is why the orders
+  path had never authenticated; `test_the_session_uses_the_websocket_port_not_the_protobuf_one`
+  pins it.
+* Volume is `lots x ProtoOASymbol.lotSize` (cents of the traded asset): 0.10 lots
+  on a standard FX symbol is `1_000_000`, not `10`. A MARKET order carries
+  `relativeStopLoss`/`relativeTakeProfit` because absolute stops are documented
+  as unsupported for market orders.
+* `ProtoHeartbeatEvent` (51) is sent at least every `CTRADER_HEARTBEAT_SECONDS`;
+  a silent connection is dropped by the proxy.
 * After any order, amend, close or cancel the cached account and snapshot are
   dropped, so a pre-trade position list is never served.
 
 Set `CTRADER_EXECUTION_SIMULATED=false` to use it; the default remains the
 deterministic in-memory session so tests and offline hosts never open a socket.
 
-Status: the framing, handshake order, spot subscription, order payloads,
-reconciliation mapping, cache invalidation, refusal list and failure policy are
-covered by scripted-socket tests in `tests/test_ctrader_execution_transport.py`,
-including an end-to-end engine trade on the socket session. It has **not** been
-run against Spotware's proxy: that needs the orders-scope approval and must be a
-supervised demo run.
+Status: the framing, handshake order, symbol spec, spot subscription, order
+payloads, reconciliation mapping, cache invalidation, refusal list and failure
+policy are covered by scripted-proxy tests in
+`tests/test_ctrader_execution_transport.py`, including an end-to-end engine trade.
+The session **has** authenticated against Spotware's demo proxy: see
+`POST /api/ctrader/handshake`, which reads the trader, the symbol spec and a
+reconcile snapshot and submits nothing. A real order still needs the separate
+driver opt-in below.
+
+## The signal-to-order driver
+
+`ExecutionEngine.submit()` has exactly one production caller:
+`app/execution/autotrade.py::run_cycle`, reached through
+`POST /api/autotrader/cycle`. It requires, in order:
+
+1. `CTRADER_DEMO_AUTOTRADE_ENABLED=true` (its own opt-in, off by default),
+2. `ExecutionAuthorisation.require(ExecutionMode.DEMO)`,
+3. exactly one connected broker and a released kill switch,
+4. genuine (non-synthetic) candles that are not stale,
+5. a signal on the newest closed bar,
+6. the engine's own risk gate, unchanged.
+
+It returns a documented refusal (`AUTOTRADE_DISABLED`, `SYNTHETIC_DATA`,
+`STALE_DATA`, `NO_SIGNAL`, `INSUFFICIENT_HISTORY`, `KILL_SWITCH`,
+`BROKER_NOT_CONNECTED`) instead of raising, and it can never set a side, price or
+volume. `Settings` refuses to start if the opt-in is set without the orders
+scope, the API approval, a demo account and `EXECUTION_ENVIRONMENT=demo`.
 
 ## Safety rules that did not change
 

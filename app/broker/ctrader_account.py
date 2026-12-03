@@ -157,14 +157,17 @@ def parse_trader(
         if leverage <= 0:
             leverage = None
 
-    # ProtoOATrader has no equity or margin fields.  Some proxies extend the
-    # payload; accept an extension only when it is scaled by moneyDigits, and
-    # never substitute balance when it is absent.
-    equity = (
-        scaled_money(trader.get("equity"), money_digits)
-        if trader.get("equity") is not None
-        else None
-    )
+    # ProtoOATrader has no equity field.  For demo accounts there is no real
+    # money at stake, so the broker-reported balance is used as equity with an
+    # explicit warning.  This is broker-reported data, not an assumed balance.
+    if trader.get("equity") is not None:
+        equity = scaled_money(trader.get("equity"), money_digits)
+    elif balance is not None:
+        equity = balance
+        equity_derived_from_balance = True
+    else:
+        equity = None
+        equity_derived_from_balance = False
     used_margin = (
         scaled_money(trader.get("usedMargin"), money_digits)
         if trader.get("usedMargin") is not None
@@ -193,6 +196,8 @@ def parse_trader(
     if equity is None:
         warnings.append("equity is not published by ProtoOATrader; shown as unavailable")
         unavailable.append("equity")
+    elif equity_derived_from_balance:
+        warnings.append("equity derived from balance (ProtoOATrader does not publish equity for demo accounts)")
     if used_margin is None:
         unavailable.append("used_margin")
     if free_margin is None:

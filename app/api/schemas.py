@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -79,6 +81,37 @@ class AutotraderProtectRequest(BaseModel):
 
 class AutotraderReconcileRequest(BaseModel):
     broker: str | None = None
+
+
+class AutotraderCycleRequest(BaseModel):
+    """One strategy cycle: evaluate the newest closed bar and submit at most one
+    signal.  It carries no side, price or volume: those come from the strategy
+    and the risk gate, never from a request body."""
+
+    symbol: str | None = Field(default=None, max_length=16)
+    timeframe: str | None = Field(default=None, max_length=8)
+    limit: int | None = Field(default=None, ge=260, le=5000)
+
+
+class AutotraderTicketRequest(BaseModel):
+    """A deliberate demo market order.
+
+    The operator chooses direction and stop distance only: size comes from the
+    risk gate against the broker's equity, and the price comes from the broker's
+    own quote.  ``confirmation`` must repeat the documented word.
+    """
+
+    symbol: str = Field(..., max_length=16)
+    side: Literal["BUY", "SELL"]
+    stop_pips: float = Field(..., gt=0, le=500)
+    reward_risk: float | None = Field(default=None, ge=1, le=10)
+    confirmation: str = Field(..., max_length=16)
+
+
+class AutotraderCloseRequest(BaseModel):
+    position_id: str = Field(..., max_length=32)
+    broker: str | None = Field(default=None, max_length=16)
+    confirmation: str = Field(..., max_length=16)
 
 
 # AutotraderReleaseRequest removed: confirmation is handled manually in the route

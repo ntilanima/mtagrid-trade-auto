@@ -73,6 +73,11 @@ CTRADER_API_APPROVED=false        # true only after written approval
 # session is simulated unless CTRADER_EXECUTION_SIMULATED is turned off.
 CTRADER_EXECUTION_ENABLED=false
 CTRADER_EXECUTION_SIMULATED=true
+# The signal-to-order driver. Its own opt-in, off by default: no other switch
+# (market data, account monitoring, connecting, reconciling) can enable it.
+CTRADER_DEMO_AUTOTRADE_ENABLED=false
+# The orders session sends ProtoHeartbeatEvent at this interval.
+CTRADER_HEARTBEAT_SECONDS=8
 CTRADER_IS_DEMO=true              # live accounts are rejected
 CTRADER_CLIENT_ID=
 CTRADER_CLIENT_SECRET=
@@ -340,3 +345,129 @@ If approval, credentials or `CTRADER_TRANSPORT_ENABLED` are missing, the platfor
 fully usable with simulated data. API responses carry `source: ctrader-mock` and
 `is_synthetic: true`, and storage refuses to mix those bars with a real series for the
 same instrument.
+
+## Orders session (demo execution path)
+
+The orders session is a **third, independent** cTrader connection. It shares no socket
+with market data and none with the read-only account monitor.
+
+### Wire format
+
+It is a **JSON WebSocket** session: `wss://CTRADER_HOST:CTRADER_WS_PORT` (5036). Writing
+JSON to the TLS/Protobuf port (5035) makes the proxy close the socket, so an orders
+session built on 5035 can never authenticate — that was a real defect, now covered by
+`test_the_session_uses_the_websocket_port_not_the_protobuf_one`.
+
+### Payload allow-list
+
+| Purpose | Types |
+|---|---|
+| application auth | 2100 / 2101 |
+| demo account auth | 2102 / 2103 |
+| trader | 2121 / 2122 |
+| asset list | 2112 / 2113 |
+| symbol list / spec | 2114 / 2115, 2116 / 2117 |
+| reconcile | 2124 / 2125 |
+| spot subscription | 2127 / 2128, 2131 |
+| unrealized P&L (equity) | 2187 / 2188 |
+| heartbeat | 51 |
+| orders | 2106, 2108, 2109, 2110, 2111 |
+
+Funding, deposits, withdrawals and transfers are absent: there is no code path that can
+encode them.
+
+### What the session derives, and how
+
+* **Volume** — `volume = lots × ProtoOASymbol.lotSize`. cTrader counts volume in cents of
+  the traded asset (`lotSize = 10,000,000` for a 100,000-unit FX lot, `minVolume =
+  100,000` = 0.01 lots), so `lots × 100` is wrong by five orders of magnitude. The lot
+  size and the min/max/step volumes are read from the broker via 2116, never assumed.
+* **Protective stop** — absolute `stopLoss`/`takeProfit` are documented as unsupported on
+  MARKET orders, so a market order carries `relativeStopLoss`/`relativeTakeProfit` (1/100,000
+  of a price). The bracket travels in the same message as the entry.
+* **Time in force** — protocol enum names only (`GOOD_TILL_CANCEL`,
+  `IMMEDIATE_OR_CANCEL`, `FILL_OR_KILL`). A MARKET order asks for `IMMEDIATE_OR_CANCEL`.
+* **Equity** — with an open position: `balance + Σ netUnrealizedPnL` from 2187. With no
+  position: the balance, and the payload says so via `equity_source`.
+* **Execution events** — parsed from their real shape (`executionType`, `order`, `deal`,
+  `position`, `errorCode` at the top level). Replies are attributed by the
+  `clientOrderId` the broker echoes, so a stop on another position filling mid-order is
+  not mistaken for this order's reply.
+* **Heartbeat** — `ProtoHeartbeatEvent` every `CTRADER_HEARTBEAT_SECONDS`. A silent
+  connection is dropped by the proxy.
+
+### How to prove it works without sending an order
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/ctrader/handshake | python -m json.tool
+curl -s http://127.0.0.1:8000/api/ctrader/readiness | python -m json.tool
+```
+
+The handshake authenticates the session, reads the trader, the symbol spec and a
+reconcile snapshot, and caches the result. `orders_session_verified` in the readiness
+report is true only after that observed handshake — never because the configuration
+looks right.
+
+### The signal-to-order driver
+
+`CTRADER_DEMO_AUTOTRADE_ENABLED` is the only switch that lets the autotrader generate an
+order by itself. It is off by default, and `Settings` refuses to start if it is set
+without the orders scope, the API approval, a demo account and
+`EXECUTION_ENVIRONMENT=demo`.
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/autotrader/cycle \
+  -H 'Content-Type: application/json' -d '{"symbol":"EURUSD","timeframe":"H1"}'
+```
+
+One call evaluates the newest closed bar and submits **at most one** signal. It refuses
+with a documented reason (`AUTOTRADE_DISABLED`, `STALE_DATA`, `SYNTHETIC_DATA`,
+`NO_SIGNAL`, `KILL_SWITCH`, …) rather than raising. A cycle can never send a side, price
+or volume of its own: those come from the strategy and the risk gate.
+
+### Manual demo ticket
+
+`POST /api/autotrader/ticket` sends one deliberate market order on the demo
+account. It exists because a strategy cycle often has nothing to do, and an
+operator still needs a way to act.
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/autotrader/ticket \
+  -H 'Content-Type: application/json' \
+  -d '{"symbol":"EURUSD","side":"BUY","stop_pips":20,"reward_risk":1.5,"confirmation":"demo"}'
+```
+
+It carries **no price and no volume**. The entry is the broker's own quote, the
+size comes from `RISK_PER_TRADE_PCT` against the broker's equity, and the stop
+is mandatory.
+
+Guards that run *before* anything is sent (`engine.risk_preview`, the same gate
+the strategy path uses):
+
+| Guard | Setting | Refusal |
+|---|---|---|
+| stop floor | `CTRADER_DEMO_MIN_STOP_PIPS` (default 5) | `STOP_TOO_TIGHT` |
+| per-ticket ceiling | `CTRADER_DEMO_MAX_TICKET_LOTS` (default 0.5) | `TICKET_TOO_LARGE` |
+| full risk gate | spread, daily/weekly/monthly loss, exposure, duplicates | `RISK_LIMIT` |
+| confirmation | the word `demo` in the body | `CONFIRMATION_REQUIRED` |
+
+Why the stop floor exists: size is `risk / (stop_pips x pip value)`, so a 1-pip
+stop inside a 0.25% budget is ~0.14 lots. That is arithmetically correct and
+operationally wrong, so a ticket refuses it instead.
+
+`POST /api/autotrader/close` flattens one position (`position_id`, `broker`,
+`confirmation`). Reducing exposure does not need the ticket opt-in, but it does
+need the authorisation gate.
+
+### Protocol details learned from the live demo account
+
+* Enums arrive **numeric** in JSON (`executionType: 3`), not as names; both are
+  accepted (`2`=ORDER_ACCEPTED, `3`=ORDER_FILLED, `tradeSide` `1`=BUY `2`=SELL,
+  `orderType` `1`=MARKET).
+* `ProtoOAClosePositionReq.volume` is **required**; the adapter reads the open
+  volume from the broker before closing.
+* A rejected OA request comes back as payload **2142** (`ProtoOAErrorRes`), not
+  as the common frame error (50).
+* cTrader's **order id and position id are different numbers**; the ledger now
+  records the position id (in the audit JSON, so it survives a restart) or a
+  close could never be matched back to its row.

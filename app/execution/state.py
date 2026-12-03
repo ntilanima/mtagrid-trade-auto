@@ -133,6 +133,14 @@ class LedgerEntry:
         )
 
     def with_result(self, result: OrderResult) -> "LedgerEntry":
+        # cTrader identifies an execution by ``order.orderId`` but a position by
+        # ``position.positionId``; those are different numbers.  The position id
+        # is persisted alongside the audit request (the JSON column that already
+        # survives a restart) so a close or a reconcile can find the row again.
+        request = dict(self.request or {})
+        position_id = _position_id_from(result.raw)
+        if position_id is not None:
+            request["position_id"] = position_id
         return replace(
             self,
             status=result.status.value,
@@ -145,8 +153,31 @@ class LedgerEntry:
             ),
             code=result.code,
             message=result.message,
+            request=request,
             updated_at=result.recorded_at,
         )
+
+
+def _position_id_from(raw: Mapping[str, Any] | None) -> str | None:
+    """The broker position id carried by an execution event, if any."""
+
+    if not isinstance(raw, Mapping):
+        return None
+    for key in ("position", "order"):
+        node = raw.get(key)
+        if isinstance(node, Mapping) and node.get("positionId") is not None:
+            return str(node["positionId"])
+    return None
+
+
+def entry_position_id(entry: "LedgerEntry") -> str | None:
+    """The position a ledger row refers to: recorded id first, order id second."""
+
+    request = entry.request if isinstance(entry.request, Mapping) else {}
+    recorded = request.get("position_id")
+    if recorded:
+        return str(recorded)
+    return None
 
 
 class ExecutionStore(ABC):
@@ -301,11 +332,21 @@ class DatabaseExecutionStore(ExecutionStore):
                     f"no reservation for {entry.broker}:{entry.client_order_id}"
                 )
             record.status = entry.status
+            # The sized volume and the bracket are only known after the risk
+            # gate runs, so they are written here as well as at reservation time.
+            record.volume = float(entry.volume or 0.0)
+            record.stop_price = float(entry.stop_price or 0.0)
+            record.target_price = entry.target_price
             record.broker_order_id = entry.broker_order_id
             record.filled_volume = entry.filled_volume
             record.average_price = entry.average_price
             record.code = entry.code
             record.message = entry.message
+            # The audit blob also carries the broker *position* id learned from
+            # the execution event; without persisting it a close can never be
+            # matched back to its ledger row (cTrader order ids and position ids
+            # are different numbers).
+            record.request = dict(entry.request or {})
             record.updated_at = entry.updated_at
             session.commit()
             return entry

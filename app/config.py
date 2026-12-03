@@ -184,6 +184,9 @@ class Settings(BaseSettings):
     ctrader_rate_limit_per_second: float = 5.0
     ctrader_timeout_seconds: float = 15.0
     ctrader_max_retries: int = 2
+    #: A proxy drops a silent connection, so the orders session sends
+    #: ``ProtoHeartbeatEvent`` at this interval (Spotware recommends 10s).
+    ctrader_heartbeat_seconds: float = 8.0
 
     # --- execution layer (explicit, off by default) --------------------
     # This is deliberately separate from EXECUTION_ENABLED above: that flag
@@ -220,9 +223,20 @@ class Settings(BaseSettings):
     # Needs a *separate* Spotware approval for the orders/positions scopes.
     ctrader_execution_enabled: bool = False
     # True runs a deterministic in-memory session (tests, paper rehearsal).
-    # False opens the real orders-scope TLS session; it is never retried on
-    # an ambiguous order failure.
+    # False opens the real orders-scope WebSocket session; it is never retried
+    # on an ambiguous order failure.
     ctrader_execution_simulated: bool = True
+    #: The signal-to-order driver.  This is the *only* switch that lets the
+    #: autotrader submit a signal on its own; it is off by default and needs the
+    #: orders scope, the API approval and a demo account to be true as well.
+    #: Enabling market data or account monitoring can never set it.
+    ctrader_demo_autotrade_enabled: bool = False
+    #: A manual ticket refuses a stop tighter than this.  A 1-pip stop is
+    #: mathematically 0.14 lots inside a 0.25% budget, which is not what an
+    #: operator typing "1" expects; the floor makes the size predictable.
+    ctrader_demo_min_stop_pips: float = 5.0
+    #: Hard ceiling on a single manual ticket, independent of the sizing maths.
+    ctrader_demo_max_ticket_lots: float = 0.5
 
     # --- optional notifications (never required) -----------------------
     telegram_bot_token: SecretStr = SecretStr("")
@@ -361,6 +375,34 @@ class Settings(BaseSettings):
             raise ValueError("ctrader_max_retries must be between 0 and 5")
         return value
 
+    @field_validator("ctrader_heartbeat_seconds")
+    @classmethod
+    def _ctrader_heartbeat_range(cls, value: float) -> float:
+        if not 1 <= value <= 20:
+            raise ValueError(
+                "ctrader_heartbeat_seconds must be between 1 and 20; a proxy "
+                "drops a connection that stays silent for ~30s"
+            )
+        return value
+
+    @field_validator("ctrader_demo_min_stop_pips")
+    @classmethod
+    def _ticket_min_stop(cls, value: float) -> float:
+        if not 1 <= value <= 500:
+            raise ValueError(
+                "ctrader_demo_min_stop_pips must be between 1 and 500: a stop "
+                "tighter than a few pips sizes a position far larger than the "
+                "risk budget suggests"
+            )
+        return value
+
+    @field_validator("ctrader_demo_max_ticket_lots")
+    @classmethod
+    def _ticket_max_lots(cls, value: float) -> float:
+        if value <= 0:
+            raise ValueError("ctrader_demo_max_ticket_lots must be greater than 0")
+        return value
+
     @field_validator("max_open_positions", "max_daily_trades")
     @classmethod
     def _positive_int(cls, value: int) -> int:
@@ -446,6 +488,29 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "CTRADER_EXECUTION_SIMULATED=false is refused on a live account; "
                     "only demo cTrader execution is supported by this build"
+                )
+        if self.ctrader_demo_autotrade_enabled:
+            # The signal-to-order driver has its own gate.  It can never be
+            # switched on by approving market data or account monitoring.
+            if not self.ctrader_execution_enabled:
+                raise ValueError(
+                    "CTRADER_DEMO_AUTOTRADE_ENABLED requires "
+                    "CTRADER_EXECUTION_ENABLED=true: the orders scope needs its "
+                    "own approval"
+                )
+            if not self.ctrader_api_approved:
+                raise ValueError(
+                    "CTRADER_DEMO_AUTOTRADE_ENABLED requires CTRADER_API_APPROVED=true"
+                )
+            if not self.ctrader_is_demo:
+                raise ValueError(
+                    "CTRADER_DEMO_AUTOTRADE_ENABLED is demo-only; a live account "
+                    "is refused by this build"
+                )
+            if self.execution_environment != "demo":
+                raise ValueError(
+                    "CTRADER_DEMO_AUTOTRADE_ENABLED requires "
+                    "EXECUTION_ENVIRONMENT=demo"
                 )
         return self
 

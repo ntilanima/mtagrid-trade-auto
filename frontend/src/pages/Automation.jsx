@@ -2,15 +2,16 @@
  * Automation control surface — the only page that can change execution state.
  *
  * Every button is gated on the server's own `controls` flags, and the kill
- * switch needs a typed confirmation. An entry (open position) control does not
- * exist here, by design: entries come from the strategy loop.
+ * switch needs a typed confirmation. There is still no "buy/sell" control: a
+ * Cycle asks the server to evaluate the newest closed bar, and the server alone
+ * decides whether a signal exists, how big it is and whether risk allows it.
  */
 import { useState } from 'react';
 import { Lock, Power, RefreshCw, ShieldCheck, Wrench } from 'lucide-react';
-import { Badge, Button, Callout, Card, ConfirmDialog, ErrorNote, Loading, SectionHeader, inputClass } from '../components/ui.jsx';
+import { Badge, Button, Callout, Card, ConfirmDialog, ErrorNote, Field, Loading, SectionHeader, inputClass } from '../components/ui.jsx';
 import { endpoints } from '../lib/api.js';
 import { useApi } from '../lib/hooks.js';
-import { money, timestamp } from '../lib/format.js';
+import { money, price, timestamp } from '../lib/format.js';
 
 export default function Automation({ refreshStatus, notify }) {
   const autotrader = useApi(() => endpoints.autotrader(), [], { pollMs: 20000 });
@@ -19,6 +20,8 @@ export default function Automation({ refreshStatus, notify }) {
   const [haltReason, setHaltReason] = useState('');
   const [releaseText, setReleaseText] = useState('');
   const [confirmRelease, setConfirmRelease] = useState(false);
+  const [ticket, setTicket] = useState({ symbol: 'EURUSD', side: 'BUY', stopPips: 20, rr: 1.5, confirm: '' });
+  const [ticketResult, setTicketResult] = useState(null);
 
   const data = autotrader.data;
   const controls = data?.controls || {};
@@ -50,11 +53,59 @@ export default function Automation({ refreshStatus, notify }) {
     setConfirmRelease(true);
   };
 
+  const sendTicket = async () => {
+    if (ticket.confirm.trim().toLowerCase() !== 'demo') {
+      notify('Type "demo" in the confirmation field to send this order', 'warning');
+      return;
+    }
+    setBusy('Ticket');
+    setError(null);
+    setTicketResult(null);
+    try {
+      const result = await endpoints.autotraderTicket({
+        symbol: ticket.symbol.trim().toUpperCase(),
+        side: ticket.side,
+        stop_pips: Number(ticket.stopPips),
+        reward_risk: Number(ticket.rr) || undefined,
+        confirmation: ticket.confirm.trim().toLowerCase(),
+      });
+      setTicketResult(result);
+      await autotrader.refresh();
+      refreshStatus();
+      notify(result.accepted ? 'Demo order accepted by the broker' : 'The risk gate or broker refused the order');
+    } catch (err) {
+      setError(err);
+      notify(err.message || 'Ticket failed', 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const closePosition = async (position) => {
+    setBusy(`Close ${position.position_id}`);
+    setError(null);
+    try {
+      await endpoints.autotraderClose({
+        position_id: String(position.position_id),
+        broker: position.broker,
+        confirmation: 'demo',
+      });
+      await autotrader.refresh();
+      refreshStatus();
+      notify(`Closed ${position.symbol} ${position.position_id}`);
+    } catch (err) {
+      setError(err);
+      notify(err.message || 'Close failed', 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
   return (
     <div className="space-y-5">
       <SectionHeader
         title="Automated trading control"
-        subtitle="Connect, halt, protect and reconcile a demo account. Entries are never created from this console."
+        subtitle="Connect, halt, protect and reconcile a demo account. A cycle can submit one strategy signal; this console never sets a side, price or volume."
         badge={
           data ? (
             <Badge variant={data.halted ? 'danger' : 'success'}>{data.halted ? 'HALTED' : 'READY'}</Badge>
@@ -76,7 +127,10 @@ export default function Automation({ refreshStatus, notify }) {
         <>
           <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-2.5 text-xs">
             {[
-              ['Mode', data.mode, data.mode === 'demo' ? 'violet' : 'warning'],
+              // ``mode`` here is the *execution* mode; the research mode is the
+              // deployment setting shown in the header strip.  Labelling both
+              // "Mode" made paper and demo look like a contradiction.
+              ['Execution mode', data.mode, data.mode === 'demo' ? 'violet' : 'warning'],
               ['Runtime', data.halted ? 'HALTED' : 'ACTIVE', data.halted ? 'danger' : 'success'],
               ['Layer', authorisation.layer_enabled ? 'ENABLED' : 'DISABLED', authorisation.layer_enabled ? 'warning' : 'neutral'],
               ['Routing', authorisation.routing, 'neutral'],
@@ -129,6 +183,18 @@ export default function Automation({ refreshStatus, notify }) {
                   onClick={() => act('Reconcile', () => endpoints.autotraderReconcile(singleBroker), 'Ledger reconciled')}
                 >
                   Reconcile
+                </Button>
+                <Button
+                  variant="secondary"
+                  disabled={!controls.cycle || busy !== null}
+                  onClick={() => act('Cycle', () => endpoints.autotraderCycle({}), 'Cycle evaluated')}
+                  title={
+                    controls.cycle
+                      ? 'Evaluate the newest closed bar and submit at most one signal'
+                      : 'Disabled: CTRADER_DEMO_AUTOTRADE_ENABLED is off or no broker is connected'
+                  }
+                >
+                  Cycle
                 </Button>
               </div>
 
@@ -185,14 +251,32 @@ export default function Automation({ refreshStatus, notify }) {
                 <Lock className="w-3.5 h-3.5 text-rose-300" />
               </div>
               <div className="space-y-2 text-xs">
-                {Object.entries(authorisation.brokers || {}).map(([broker, state]) => (
-                  <div key={broker} className="flex items-center justify-between p-2.5 rounded bg-[#0B0D12] border border-[#1E2230]">
-                    <span className="text-zinc-300 uppercase">{broker}</span>
-                    <Badge variant={state.permitted ? 'warning' : 'neutral'}>
-                      {state.permitted ? 'PERMITTED (SIM)' : state.reason}
-                    </Badge>
-                  </div>
-                ))}
+                {Object.entries(authorisation.brokers || {}).map(([broker, state]) => {
+                  // Three independent facts, never collapsed into one word:
+                  // routing decides whether the engine would target it at all,
+                  // permission decides whether it may order, and the backend
+                  // decides whether that order reaches a real book or a simulator.
+                  const label = !state.routed
+                    ? 'NOT ROUTED'
+                    : state.effective
+                      ? state.simulated
+                        ? 'PERMITTED (SIM)'
+                        : 'PERMITTED (DEMO BROKER)'
+                      : state.reason || 'REFUSED';
+                  const tone = !state.routed
+                    ? 'neutral'
+                    : state.effective
+                      ? state.simulated
+                        ? 'warning'
+                        : 'violet'
+                      : 'neutral';
+                  return (
+                    <div key={broker} className="flex items-center justify-between p-2.5 rounded bg-[#0B0D12] border border-[#1E2230]">
+                      <span className="text-zinc-300 uppercase">{broker}</span>
+                      <Badge variant={tone}>{label}</Badge>
+                    </div>
+                  );
+                })}
                 <div className="flex items-center justify-between p-2.5 rounded bg-[#0B0D12] border border-rose-500/25">
                   <span className="text-zinc-300">Live broker order routing</span>
                   <Badge variant="danger">LOCKED</Badge>
@@ -232,6 +316,9 @@ export default function Automation({ refreshStatus, notify }) {
                       <div>eq {money(account.equity, account.currency)}</div>
                       <div>free {money(account.margin_available, account.currency)}</div>
                     </div>
+                    {account.equity_source ? (
+                      <div className="text-[10px] text-zinc-500 mt-1">equity from: {account.equity_source}</div>
+                    ) : null}
                   </div>
                 ))
               ) : (
@@ -277,9 +364,125 @@ export default function Automation({ refreshStatus, notify }) {
             </Card>
           </div>
 
-          <Callout tone="locked" title="There is no entry control on this page">
-            Signals come from the strategy loop, never from a dashboard click. The server exposes no route that opens a
-            position, so no such button can exist here.
+          <Card className="p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold">Demo ticket</h2>
+              <Badge variant={controls.ticket ? 'violet' : 'neutral'}>
+                {controls.ticket ? 'ARMED' : 'DISABLED'}
+              </Badge>
+            </div>
+            <p className="text-[11px] text-zinc-500">
+              A deliberate market order on the demo account. The price is the broker&apos;s own quote, the size comes
+              from the risk gate, and the stop is mandatory (minimum 5 pips — a tighter stop would multiply the
+              position size). Type <span className="font-mono">demo</span> to confirm — a click alone is not one.
+            </p>
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+              <Field label="Symbol">
+                <input
+                  value={ticket.symbol}
+                  onChange={(event) => setTicket({ ...ticket, symbol: event.target.value.toUpperCase() })}
+                  className={inputClass}
+                  placeholder="EURUSD"
+                />
+              </Field>
+              <Field label="Side">
+                <select
+                  value={ticket.side}
+                  onChange={(event) => setTicket({ ...ticket, side: event.target.value })}
+                  className={inputClass}
+                >
+                  <option value="BUY">BUY</option>
+                  <option value="SELL">SELL</option>
+                </select>
+              </Field>
+              <Field label="Stop (pips)">
+                <input
+                  type="number"
+                  min="1"
+                  step="1"
+                  value={ticket.stopPips}
+                  onChange={(event) => setTicket({ ...ticket, stopPips: event.target.value })}
+                  className={inputClass}
+                />
+              </Field>
+              <Field label="Reward : risk">
+                <input
+                  type="number"
+                  min="1"
+                  step="0.1"
+                  value={ticket.rr}
+                  onChange={(event) => setTicket({ ...ticket, rr: event.target.value })}
+                  className={inputClass}
+                />
+              </Field>
+              <Field label="Type demo">
+                <input
+                  value={ticket.confirm}
+                  onChange={(event) => setTicket({ ...ticket, confirm: event.target.value })}
+                  className={inputClass}
+                  placeholder="demo"
+                />
+              </Field>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="danger"
+                disabled={!controls.ticket || busy !== null}
+                onClick={sendTicket}
+              >
+                Send demo order
+              </Button>
+              {ticketResult ? (
+                <Badge variant={ticketResult.accepted ? 'success' : 'danger'}>
+                  {ticketResult.reason || (ticketResult.accepted ? 'ACCEPTED' : 'REJECTED')}
+                </Badge>
+              ) : null}
+              {ticketResult?.rejections?.length ? (
+                <span className="text-[11px] text-rose-300">
+                  {ticketResult.rejections.map((item) => `${item.broker}: ${item.code} ${item.message}`).join('; ')}
+                </span>
+              ) : null}
+              {ticketResult?.risk?.lots ? (
+                <span className="text-[11px] text-zinc-400 font-mono">sized {ticketResult.risk.lots} lots</span>
+              ) : null}
+            </div>
+
+            <div className="border-t border-[#1E2230] pt-2">
+              <div className="text-[11px] uppercase tracking-wider text-zinc-400 mb-1.5">Open broker positions</div>
+              {(data.positions || []).length ? (
+                <div className="space-y-1.5">
+                  {data.positions.map((position) => (
+                    <div
+                      key={position.position_id}
+                      className="flex items-center justify-between gap-2 p-2 rounded bg-[#0B0D12] border border-[#1E2230] text-[11px] font-mono"
+                    >
+                      <span className="text-zinc-300">
+                        {position.symbol} {position.side} {position.volume} @ {price(position.entry_price, 5)}
+                        {position.stop_price ? ` · SL ${price(position.stop_price, 5)}` : ' · NO STOP'}
+                      </span>
+                      <Button
+                        variant="secondary"
+                        disabled={!controls.close || busy !== null}
+                        onClick={() => closePosition(position)}
+                      >
+                        Close
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-[11px] text-zinc-500">No open broker position.</p>
+              )}
+            </div>
+          </Card>
+
+          <Callout tone="locked" title="Two ways in — neither of them can skip the risk gate">
+            <span className="font-mono">Cycle</span> lets the server evaluate the newest closed bar: the strategy proposes a
+            signal and the risk gate sizes it against the broker&apos;s own equity. The <span className="font-mono">Demo ticket</span>{' '}
+            above is the operator&apos;s own entry, but it only carries direction and stop distance — the price is the
+            broker&apos;s quote, the size is computed, and the stop is mandatory. Both paths need{' '}
+            <span className="font-mono">CTRADER_DEMO_AUTOTRADE_ENABLED</span>, a connected demo broker and an armed layer;
+            with that opt-in off the server answers 409 and no order can be generated. Live routing stays locked.
           </Callout>
         </>
       ) : null}

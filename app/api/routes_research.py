@@ -90,6 +90,11 @@ def indicators(
     series = [
         {
             "timestamp": row.timestamp.isoformat(),
+            # A candlestick chart needs the full bar.  Emitting only ``close``
+            # left the chart with no high/low to scale, so nothing was drawn.
+            "open": round(float(row.open), 6),
+            "high": round(float(row.high), 6),
+            "low": round(float(row.low), 6),
             "close": round(float(row.close), 6),
             "ema20": None if row.ema20 != row.ema20 else round(float(row.ema20), 6),
             "ema50": None if row.ema50 != row.ema50 else round(float(row.ema50), 6),

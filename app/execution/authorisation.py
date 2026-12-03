@@ -162,6 +162,21 @@ class ExecutionAuthorisation:
             "for a demo account you are willing to trade.",
         )
 
+    def routes_broker(self, broker: str) -> bool:
+        """Whether the configured routing would ever send this broker an order.
+
+        ``mt5_only`` excludes cTrader and ``ctrader_only`` excludes MT5, no
+        matter how many approvals are on.  Routing is reported separately from
+        permission so a panel can never show "permitted" for an adapter the
+        engine would never target.
+        """
+
+        if self.routing is RoutingMode.MT5_ONLY:
+            return (broker or "").strip().lower() == "mt5"
+        if self.routing is RoutingMode.CTRADER_ONLY:
+            return (broker or "").strip().lower() == "ctrader"
+        return (broker or "").strip().lower() in ("mt5", "ctrader")
+
     def describe(self) -> dict:
         """Dashboard-safe payload: booleans only, never the phrase."""
 
@@ -189,6 +204,16 @@ class ExecutionAuthorisation:
                 name: {
                     "permitted": self.permits_broker(name),
                     "reason": self.deny_reason(name),
+                    # Routing can exclude an otherwise-permitted adapter.
+                    "routed": self.routes_broker(name),
+                    # Whether this adapter can reach a real order book.
+                    "simulated": (
+                        self.mt5_simulated
+                        if name == "mt5"
+                        else self.ctrader_simulated
+                    ),
+                    # What the engine would actually do right now.
+                    "effective": self.permits_broker(name) and self.routes_broker(name),
                 }
                 for name in ("mt5", "ctrader")
             },

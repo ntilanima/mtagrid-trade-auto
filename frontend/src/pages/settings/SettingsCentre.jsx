@@ -316,7 +316,15 @@ function RestrictionsExtra({ document, status, navigate }) {
         {Object.entries(authorisation.brokers || {}).map(([broker, state]) => (
           <div key={broker} className="flex items-center justify-between p-2 rounded bg-[#0B0D12] border border-[#1E2230] text-[11px]">
             <span className="text-zinc-300 uppercase">{broker}</span>
-            <Badge variant={state.permitted ? 'warning' : 'neutral'}>{state.permitted ? 'PERMITTED (DEMO)' : state.reason}</Badge>
+            <Badge variant={!state.routed ? 'neutral' : state.effective ? 'warning' : 'neutral'}>
+              {!state.routed
+                ? 'NOT ROUTED'
+                : state.effective
+                  ? state.simulated
+                    ? 'PERMITTED (SIM)'
+                    : 'PERMITTED (DEMO)'
+                  : state.reason}
+            </Badge>
           </div>
         ))}
         <p className="text-[11px] text-zinc-500">

@@ -11,6 +11,7 @@ PANEL_PATHS = (
     "/api/autotrader/release",
     "/api/autotrader/protect",
     "/api/autotrader/reconcile",
+    "/api/autotrader/cycle",
 )
 
 """
@@ -30,6 +31,7 @@ PANEL_PATHS = (
     "/api/autotrader/release",
     "/api/autotrader/protect",
     "/api/autotrader/reconcile",
+    "/api/autotrader/cycle",
 )
 
 
@@ -281,3 +283,35 @@ def test_a_live_phrase_is_still_required_for_live_mode2(client, monkeypatch):
     assert status["mode"] == "live"
     assert client.post("/api/autotrader/connect").status_code in (200, 503)
 
+
+
+def test_a_cycle_is_refused_while_the_driver_is_off(client, monkeypatch):
+    monkeypatch.setattr(settings, "ctrader_demo_autotrade_enabled", False)
+    monkeypatch.setattr(settings, "execution_layer_enabled", True)
+
+    response = client.post("/api/autotrader/cycle", json={})
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "AUTOTRADE_DISABLED"
+
+
+def test_a_cycle_needs_a_connected_broker_even_when_it_is_enabled(client, monkeypatch):
+    monkeypatch.setattr(settings, "ctrader_demo_autotrade_enabled", True)
+    monkeypatch.setattr(settings, "ctrader_execution_enabled", True)
+    monkeypatch.setattr(settings, "ctrader_api_approved", True)
+    monkeypatch.setattr(settings, "ctrader_is_demo", True)
+    monkeypatch.setattr(settings, "execution_layer_enabled", True)
+    monkeypatch.setattr(settings, "execution_environment", "demo")
+    monkeypatch.setattr(settings, "broker_routing", "ctrader_only")
+
+    response = client.post("/api/autotrader/cycle", json={})
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "NOT_CONNECTED"
+
+
+def test_the_status_payload_advertises_the_cycle_only_when_enabled(client, monkeypatch):
+    monkeypatch.setattr(settings, "ctrader_demo_autotrade_enabled", False)
+    body = client.get("/api/autotrader").json()
+    assert body["controls"]["cycle"] is False
+    assert body["controls"]["open_position"] is False

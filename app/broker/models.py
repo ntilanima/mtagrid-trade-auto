@@ -248,6 +248,10 @@ class AccountInfo:
     environment: Environment = Environment.DEMO
     is_demo: bool = True
     server: str = ""
+    #: Where ``equity`` came from: ``balance`` when the broker publishes no
+    #: equity and no position is open, ``balance+netUnrealizedPnL`` when it was
+    #: derived from the broker's own position P&L.
+    equity_source: str = ""
 
     def __post_init__(self) -> None:
         _finite("balance", self.balance)
@@ -293,6 +297,7 @@ class AccountInfo:
             "leverage": self.leverage,
             "environment": self.environment.value,
             "is_demo": self.is_demo,
+            "equity_source": self.equity_source,
         }
 
 

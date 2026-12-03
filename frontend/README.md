@@ -61,9 +61,9 @@ builds the bundle in a Node stage (see the root `Dockerfile`).
 | Live market | `/api/meta` + `/api/candles` (last stored close per symbol, labelled indicative) |
 | Signals | `/api/signals`, `POST /api/analysis/scan` |
 | Strategy centre | `/api/meta`, `/api/backtests` (parameter snapshot) + documented concepts |
-| Automated trading | `/api/autotrader` and its control routes |
+| Automated trading | `/api/autotrader` and its control routes; the **Cycle** button posts `/api/autotrader/cycle` and is only enabled when the backend advertises `controls.cycle` (`CTRADER_DEMO_AUTOTRADE_ENABLED`) |
 | Trade terminal | `/api/paper/*`, `/api/autotrader` positions/pending/history |
-| Broker connections | `/api/autotrader`, `/api/market-data/health`, `/api/ctrader/account` (sync/verify are explicit POSTs) |
+| Broker connections | `/api/autotrader`, `/api/market-data/health`, `/api/ctrader` (account sync, verify and the read-only orders-session handshake are explicit POSTs) |
 | Accounts | `/api/paper/account`, `/api/paper/positions`, `/api/autotrader` accounts/positions/history, `/api/ctrader/account`, `/api/market-data/health`, with a display-only account switcher |
 | Risk management | `/api/status` (`risk_policy`), `/api/autotrader` risk readouts |
 | Backtesting | `POST /api/backtests`, `GET /api/backtests[/{id}]` |

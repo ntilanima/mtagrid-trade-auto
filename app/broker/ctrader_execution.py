@@ -29,6 +29,7 @@ from typing import Any, Protocol
 from app.broker.base import BrokerAdapter
 from app.broker.ctrader_orders import (
     CTRADER_EXECUTION_REQUEST_TYPES,
+    DEFAULT_LOT_SIZE_CENTS,
     encode_amend_stop_take_profit,
     encode_cancel_order,
     encode_close_position,
@@ -41,6 +42,7 @@ from app.broker.errors import (
     BrokerUnavailable,
     LiveTradingRefused,
 )
+from app.broker.ctrader_protocol import CTraderProtocolError
 from app.broker.models import (
     AccountInfo,
     Environment,
@@ -166,6 +168,13 @@ class SimulatedCTraderExecutionBackend:
         }
 
     def symbols(self) -> list[Mapping[str, Any]]:
+        """Specs in the same volume cents the real broker reports.
+
+        ``lotSize`` is 10,000,000 cents for a 100,000-unit FX lot, so the
+        simulator and the live session convert lots identically.
+        """
+
+        lot = DEFAULT_LOT_SIZE_CENTS
         records = []
         for name, symbol_id in self._symbol_ids.items():
             instrument = get_instrument(name[:6].upper())
@@ -175,9 +184,14 @@ class SimulatedCTraderExecutionBackend:
                     "symbolName": name,
                     "digits": instrument.digits,
                     "pipPosition": instrument.digits - 1,
-                    "minVolume": int(self.config.min_lot_size * 100),
-                    "maxVolume": int(self.config.max_lot_size * 100),
-                    "stepVolume": int(self.config.lot_step * 100),
+                    "minVolume": int(round(self.config.min_lot_size * lot)),
+                    "maxVolume": int(round(self.config.max_lot_size * lot)),
+                    "stepVolume": int(round(self.config.lot_step * lot)),
+                    "lotSize": int(lot),
+                    "slDistance": 0,
+                    "tpDistance": 0,
+                    "distanceSetIn": 1,
+                    "tradingMode": 0,
                 }
             )
         return records
@@ -212,40 +226,67 @@ class SimulatedCTraderExecutionBackend:
         client_order_id = str(body.get("clientOrderId", ""))
         with self._lock:
             order_id = self._next()
+            symbol_id = int(body["symbolId"])
+            price = self._price(symbol_id)
+            side = str(body["tradeSide"]).upper()
             stop = body.get("stopLoss")
+            if stop is None and body.get("relativeStopLoss") is not None:
+                # A MARKET order carries the bracket as a relative distance in
+                # 1/100,000 of a price; the simulator resolves it against its
+                # own quote so the position is still visibly protected.
+                distance = float(body["relativeStopLoss"]) / 100_000.0
+                stop = price - distance if side == "BUY" else price + distance
             if stop is None:
                 raise BrokerRejected(
                     "cTrader refused an order without a stop loss",
                     code="NO_STOP_LOSS",
                 )
+            target = body.get("takeProfit")
+            if target is None and body.get("relativeTakeProfit") is not None:
+                distance = float(body["relativeTakeProfit"]) / 100_000.0
+                target = price + distance if side == "BUY" else price - distance
             position = {
                 "positionId": order_id,
-                "symbolId": int(body["symbolId"]),
-                "tradeSide": str(body["tradeSide"]),
+                "symbolId": symbol_id,
+                "tradeSide": side,
                 "volume": int(body["volume"]),
-                "price": self._price(int(body["symbolId"])),
+                "price": price,
                 "stopLoss": float(stop),
-                "takeProfit": (
-                    None if body.get("takeProfit") is None else float(body["takeProfit"])
-                ),
+                "takeProfit": None if target is None else float(target),
                 "clientOrderId": client_order_id,
             }
             self._positions[order_id] = position
-            report = {
+            event = {
+                "ctidTraderAccountId": 123456,
                 "executionType": "ORDER_FILLED",
-                "orderId": order_id,
-                "positionId": order_id,
-                "volume": position["volume"],
-                "executionPrice": position["price"],
-                "order": {
-                    "tradeSide": position["tradeSide"],
-                    "volume": position["volume"],
+                "position": {
+                    "positionId": order_id,
+                    "tradeData": {
+                        "symbolId": symbol_id,
+                        "volume": position["volume"],
+                        "tradeSide": side,
+                        "label": client_order_id,
+                    },
+                    "price": position["price"],
                     "stopLoss": position["stopLoss"],
                     "takeProfit": position["takeProfit"],
                 },
+                "order": {
+                    "orderId": order_id,
+                    "clientOrderId": client_order_id,
+                    "executedVolume": position["volume"],
+                },
+                "deal": {"executionPrice": position["price"]},
             }
-            self._reports[client_order_id] = {"executionReport": report}
-        return {"executionReport": report}
+            self._reports[client_order_id] = event
+        return event
+
+    def order_result(self, client_order_id: str) -> Mapping[str, Any] | None:
+        """The deterministic outcome of an earlier order, keyed by client id."""
+
+        with self._lock:
+            event = self._reports.get(client_order_id)
+            return None if event is None else dict(event)
 
     def amend_stop_take_profit(
         self, payload: Mapping[str, Any]
@@ -263,13 +304,13 @@ class SimulatedCTraderExecutionBackend:
                 record["stopLoss"] = float(body["stopLoss"])
             if body.get("takeProfit") is not None:
                 record["takeProfit"] = float(body["takeProfit"])
-            report = {
+            event = {
+                "ctidTraderAccountId": 123456,
                 "executionType": "ORDER_REPLACED",
-                "positionId": position_id,
-                "volume": record["volume"],
-                "executionPrice": record["price"],
+                "position": {"positionId": position_id},
+                "order": {"orderId": position_id},
             }
-        return {"executionReport": report}
+        return event
 
     def close_position(self, payload: Mapping[str, Any]) -> Mapping[str, Any]:
         self._maybe_fail("close_position")
@@ -291,13 +332,14 @@ class SimulatedCTraderExecutionBackend:
             record["volume"] = int(record["volume"]) - volume
             if record["volume"] <= 0:
                 self._positions.pop(position_id, None)
-            report = {
+            event = {
+                "ctidTraderAccountId": 123456,
                 "executionType": "ORDER_FILLED",
-                "positionId": position_id,
-                "volume": volume,
-                "executionPrice": self._price(int(record["symbolId"])),
+                "position": {"positionId": position_id},
+                "order": {"orderId": position_id, "executedVolume": volume},
+                "deal": {"executionPrice": self._price(int(record["symbolId"]))},
             }
-        return {"executionReport": report}
+        return event
 
     def cancel_order(self, payload: Mapping[str, Any]) -> Mapping[str, Any]:
         self._require_connected()
@@ -309,10 +351,9 @@ class SimulatedCTraderExecutionBackend:
                     f"cTrader has no order {order_id}", code="NO_ORDER"
                 )
         return {
-            "executionReport": {
-                "executionType": "ORDER_CANCELLED",
-                "orderId": order_id,
-            }
+            "ctidTraderAccountId": 123456,
+            "executionType": "ORDER_CANCELLED",
+            "order": {"orderId": order_id},
         }
 
 
@@ -346,18 +387,22 @@ class CTraderExecutionAdapter(BrokerAdapter):
         self._account_id = 0
         self._symbol_ids: dict[str, int] = {}
         self._by_id: dict[int, str] = {}
+        self._broker_specs: dict[str, dict[str, Any]] = {}
 
     def _build_backend(self) -> CTraderExecutionBackend:
-        """The simulated session by default, the real socket session on opt-out."""
+        """The simulated session by default, the real session on opt-out."""
 
         if self.config.ctrader_execution_simulated:
             return SimulatedCTraderExecutionBackend(self.config)
 
         from app.broker.ctrader_execution_transport import (
-            CTraderSocketExecutionBackend,
+            CTraderWebSocketExecutionBackend,
         )
 
-        return CTraderSocketExecutionBackend(self.config)
+        # JSON lives on the WebSocket endpoint (5036).  The previous socket
+        # backend wrote JSON to the protobuf port (5035) and could not
+        # authenticate at all.
+        return CTraderWebSocketExecutionBackend(self.config)
 
     def backend_for_tests(self) -> Any:  # pragma: no cover - diagnostics only
         return self._backend
@@ -387,6 +432,7 @@ class CTraderExecutionAdapter(BrokerAdapter):
         records = self._backend.symbols()
         self._symbol_ids = {}
         self._by_id = {}
+        self._broker_specs = {}
         for record in records:
             symbol_id = int(record.get("symbolId", 0))
             name = str(record.get("symbolName", ""))
@@ -394,6 +440,9 @@ class CTraderExecutionAdapter(BrokerAdapter):
             if base in SUPPORTED_SYMBOLS:
                 self._symbol_ids[base] = symbol_id
                 self._by_id[symbol_id] = base
+                # The broker's own contract spec, used for volume and stop
+                # distance.  Nothing about a symbol is assumed from config.
+                self._broker_specs[base] = dict(record)
 
         self._account = self._account_from(raw)
         logger.info(
@@ -432,6 +481,7 @@ class CTraderExecutionAdapter(BrokerAdapter):
             environment=Environment.DEMO,
             is_demo=True,
             server=str(raw.get("brokerName", "")),
+            equity_source=str(raw.get("equity_source", "") or ""),
         )
 
     def account_info(self) -> AccountInfo:
@@ -457,27 +507,104 @@ class CTraderExecutionAdapter(BrokerAdapter):
             )
         return symbol_id
 
+    def _specs(self) -> dict[str, dict[str, Any]]:
+        """Broker spec records keyed by application symbol."""
+
+        if not self._broker_specs:
+            for record in self._backend.symbols():
+                name = str(record.get("symbolName", ""))
+                base = name[:6].upper()
+                if base in SUPPORTED_SYMBOLS:
+                    self._broker_specs.setdefault(base, dict(record))
+        return self._broker_specs
+
+    def lot_size_cents(self, symbol: str) -> float | None:
+        """The broker's ``ProtoOASymbol.lotSize`` for ``symbol``."""
+
+        record = self._specs().get((symbol or "").strip().upper())
+        if not record:
+            return None
+        value = record.get("lotSize")
+        try:
+            return float(value) if value else None
+        except (TypeError, ValueError):
+            return None
+
+    def _volume_lots(
+        self, record: Mapping[str, Any], key: str, fallback: float
+    ) -> float:
+        cents = record.get(key)
+        lot = record.get("lotSize")
+        try:
+            cents_value = float(cents) if cents else 0.0
+            lot_value = float(lot) if lot else 0.0
+        except (TypeError, ValueError):
+            return fallback
+        if cents_value <= 0 or lot_value <= 0:
+            return fallback
+        return round(cents_value / lot_value, 6)
+
+    @staticmethod
+    def _minimum_stop(record: Mapping[str, Any], digits: int) -> float:
+        """``ProtoOASymbol.slDistance`` as a price distance.
+
+        ``distanceSetIn`` is ``SYMBOL_DISTANCE_IN_POINTS`` (1) or
+        ``SYMBOL_DISTANCE_IN_PERCENTAGE`` (2).  A percentage is not modelled;
+        it is reported as "no minimum" rather than as a wrong number.
+        """
+
+        try:
+            points = float(record.get("slDistance") or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+        if points <= 0:
+            return 0.0
+        if int(record.get("distanceSetIn") or 1) != 1:
+            return 0.0
+        return round(points * (10.0 ** -max(0, int(digits))), 10)
+
+    @staticmethod
+    def _trade_mode(record: Mapping[str, Any]) -> str:
+        """Map ``ProtoOATradingMode`` to the adapter's vocabulary."""
+
+        raw = record.get("tradingMode")
+        if raw is None:
+            return "full"
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            return "full"
+        return {
+            0: "full",
+            1: "disabled",
+            2: "long_only",
+            3: "short_only",
+            4: "close_only",
+        }.get(value, "full")
+
     def instruments(self) -> dict[str, InstrumentSpec]:
         specs: dict[str, InstrumentSpec] = {}
-        for record in self._backend.symbols():
-            name = str(record.get("symbolName", ""))
-            base = name[:6].upper()
-            if base not in SUPPORTED_SYMBOLS:
-                continue
+        for base, record in self._specs().items():
             instrument = get_instrument(base)
-            volume_min = float(record.get("minVolume", 1)) / 100.0
-            volume_max = float(record.get("maxVolume", 10_000)) / 100.0
-            volume_step = float(record.get("stepVolume", 1)) / 100.0
+            digits = int(record.get("digits") or instrument.digits)
             specs[base] = InstrumentSpec(
                 broker=self.name,
                 symbol=base,
-                broker_symbol=name,
-                digits=int(record.get("digits", instrument.digits)),
+                broker_symbol=str(record.get("symbolName") or base),
+                digits=digits,
                 pip_size=instrument.pip_size,
                 contract_size=self.config.contract_size,
-                volume_min=volume_min or self.config.min_lot_size,
-                volume_max=volume_max or self.config.max_lot_size,
-                volume_step=volume_step or self.config.lot_step,
+                volume_min=self._volume_lots(
+                    record, "minVolume", self.config.min_lot_size
+                ),
+                volume_max=self._volume_lots(
+                    record, "maxVolume", self.config.max_lot_size
+                ),
+                volume_step=self._volume_lots(
+                    record, "stepVolume", self.config.lot_step
+                ),
+                min_stop_distance=self._minimum_stop(record, digits),
+                trade_mode=self._trade_mode(record),
             )
         return specs
 
@@ -494,6 +621,18 @@ class CTraderExecutionAdapter(BrokerAdapter):
                 ask=float(raw["ask"]),
             )
         return result
+
+    def _lots(self, symbol: str, raw_volume: Any) -> float:
+        """Protocol volume cents to lots using the broker's own lot size."""
+
+        lot = self.lot_size_cents(symbol)
+        try:
+            units = float(raw_volume)
+        except (TypeError, ValueError):
+            return 0.0
+        if not lot or lot <= 0:
+            return 0.0
+        return round(units / lot, 4)
 
     def positions(self) -> list[Position]:
         result: list[Position] = []
@@ -513,7 +652,7 @@ class CTraderExecutionAdapter(BrokerAdapter):
                         if str(record.get("tradeSide", "")).upper() == "BUY"
                         else OrderSide.SELL
                     ),
-                    volume=float(record.get("volume", 0)) / 100.0,
+                    volume=self._lots(symbol, record.get("volume", 0)),
                     entry_price=float(record.get("price", 0.0)),
                     stop_price=float(stop) if stop else None,
                     target_price=float(target) if target else None,
@@ -545,7 +684,7 @@ class CTraderExecutionAdapter(BrokerAdapter):
                         if str(record.get("orderType", "")).upper() == "STOP"
                         else OrderType.LIMIT
                     ),
-                    volume=float(record.get("volume", 0)) / 100.0,
+                    volume=self._lots(symbol, record.get("volume", 0)),
                     price=float(record.get("price", 0.0)),
                     stop_price=float(stop) if stop else None,
                     target_price=float(target) if target else None,
@@ -555,12 +694,23 @@ class CTraderExecutionAdapter(BrokerAdapter):
 
     # --- submission ---------------------------------------------------
     def _submit(self, request: OrderRequest) -> OrderResult:
-        payload = encode_new_order(
-            request,
-            account_id=self._account_id,
-            symbol_id=self._symbol_id(request.symbol),
-        )
-        raw = self._backend.send_new_order(payload)
+        symbol = request.symbol.strip().upper()
+        try:
+            payload = encode_new_order(
+                request,
+                account_id=self._account_id,
+                symbol_id=self._symbol_id(symbol),
+                lot_size_cents=self.lot_size_cents(symbol),
+            )
+        except CTraderProtocolError as exc:
+            raise BrokerRejected(str(exc), code="PROTOCOL_ERROR") from exc
+        try:
+            raw = self._backend.send_new_order(payload)
+        except CTraderProtocolError as exc:
+            # A protocol error is a deterministic refusal from the broker's
+            # side of the wire, so it must reach the ledger as a rejection
+            # rather than escaping as an unhandled provider error.
+            raise BrokerRejected(str(exc), code="PROTOCOL_ERROR") from exc
         return self._result(request, raw)
 
     def _result(
@@ -569,9 +719,11 @@ class CTraderExecutionAdapter(BrokerAdapter):
         from app.broker.ctrader_orders import decode_execution_event
 
         try:
-            decoded = decode_execution_event(raw)
-        except BrokerRejected:
-            raise
+            decoded = decode_execution_event(
+                raw, lot_size_cents=self.lot_size_cents(request.symbol)
+            )
+        except CTraderProtocolError as exc:
+            raise BrokerRejected(str(exc), code="PROTOCOL_ERROR") from exc
         status: OrderStatus = decoded["status"]
         accepted = status in (OrderStatus.SUBMITTED, OrderStatus.PARTIAL, OrderStatus.FILLED)
         return OrderResult(
@@ -606,6 +758,28 @@ class CTraderExecutionAdapter(BrokerAdapter):
     def close_position(
         self, position_id: str, volume: float | None = None
     ) -> OrderResult:
+        if volume is None:
+            # The protocol requires the volume; read it from the broker's own
+            # position list instead of guessing or closing "everything".
+            for position in self.positions():
+                if position.position_id == str(position_id):
+                    volume = position.volume
+                    break
+            if volume is None:
+                # A position the adapter filtered out (for example one whose
+                # entry price is still 0 immediately after it opens) is still a
+                # real broker position: fall back to the unfiltered snapshot so
+                # an operator can always flatten the account.
+                for row in self._backend.positions():
+                    if str(row.get("positionId")) == str(position_id):
+                        symbol = self._by_id.get(int(row.get("symbolId", 0)), "")
+                        volume = self._lots(symbol, row.get("volume", 0))
+                        break
+            if volume is None or volume <= 0:
+                raise BrokerRejected(
+                    f"cTrader has no open position {position_id}",
+                    code="NO_POSITION",
+                )
         payload = encode_close_position(
             account_id=self._account_id,
             position_id=int(position_id),
@@ -627,7 +801,10 @@ class CTraderExecutionAdapter(BrokerAdapter):
     ) -> OrderResult:
         from app.broker.ctrader_orders import decode_execution_event
 
-        decoded = decode_execution_event(raw)
+        try:
+            decoded = decode_execution_event(raw)
+        except CTraderProtocolError as exc:
+            raise BrokerRejected(str(exc), code="PROTOCOL_ERROR") from exc
         accepted = decoded["status"] in (
             OrderStatus.FILLED,
             OrderStatus.SUBMITTED,
@@ -646,4 +823,34 @@ class CTraderExecutionAdapter(BrokerAdapter):
         )
 
     def order_result(self, client_order_id: str) -> OrderResult | None:
-        return None
+        """The broker's view of an earlier order, for idempotent retries."""
+
+        finder = getattr(self._backend, "order_result", None)
+        if finder is None:
+            return None
+        raw = finder(client_order_id)
+        if raw is None:
+            return None
+        from app.broker.ctrader_orders import decode_execution_event
+
+        try:
+            decoded = decode_execution_event(raw)
+        except CTraderProtocolError:
+            return None
+        status: OrderStatus = decoded["status"]
+        return OrderResult(
+            broker=self.name,
+            client_order_id=client_order_id,
+            status=status,
+            accepted=status in (
+                OrderStatus.SUBMITTED,
+                OrderStatus.PARTIAL,
+                OrderStatus.FILLED,
+            ),
+            broker_order_id=decoded["broker_order_id"],
+            filled_volume=decoded["filled_volume"],
+            average_price=decoded["average_price"],
+            code=decoded["code"],
+            message=decoded["message"],
+            raw=raw,
+        )

@@ -212,8 +212,16 @@ export default function Brokers({ notify }) {
                 <div className="p-2.5 rounded bg-[#0B0D12] border border-[#1E2230]">
                   <div className="text-[10px] uppercase text-zinc-500">Orders permitted</div>
                   <div className="mt-1">
-                    <Badge variant={permission?.permitted ? 'warning' : 'neutral'}>
-                      {permission?.permitted ? 'DEMO ONLY' : permission?.reason || 'NOT CONFIGURED'}
+                    <Badge
+                      variant={
+                        !permission?.routed ? 'neutral' : permission?.effective ? 'warning' : 'neutral'
+                      }
+                    >
+                      {!permission?.routed
+                        ? 'NOT ROUTED'
+                        : permission?.effective
+                          ? 'DEMO ONLY'
+                          : permission?.reason || 'NOT CONFIGURED'}
                     </Badge>
                   </div>
                 </div>

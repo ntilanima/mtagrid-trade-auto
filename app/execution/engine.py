@@ -57,7 +57,12 @@ from app.execution.control import (
     ExecutionControlStore,
     InMemoryExecutionControl,
 )
-from app.execution.state import DatabaseExecutionStore, ExecutionStore, LedgerEntry
+from app.execution.state import (
+    DatabaseExecutionStore,
+    ExecutionStore,
+    LedgerEntry,
+    entry_position_id,
+)
 from app.execution.tracker import PositionTracker, SyncResult
 from app.observability import metrics
 from app.observability.notifications import notify
@@ -477,11 +482,17 @@ class ExecutionEngine:
     def accounts(self) -> dict[str, dict]:
         """Dashboard-safe account payloads, keyed by adapter name."""
 
-        return {
-            name: adapter.account_info().to_public_dict()
-            for name, adapter in self.adapters.items()
-            if adapter.is_connected
-        }
+        payloads: dict[str, dict] = {}
+        for name, adapter in self.adapters.items():
+            if not adapter.is_connected:
+                continue
+            try:
+                # A fill or a close moves the balance, so the dashboard must not
+                # show the snapshot taken at connect time.
+                payloads[name] = adapter.refresh_account().to_public_dict()
+            except BrokerError:  # pragma: no cover - one broker may be down
+                payloads[name] = adapter.account_info().to_public_dict()
+        return payloads
 
     def quotes(self, symbol: str) -> dict[str, Quote]:
         result: dict[str, Quote] = {}
@@ -896,7 +907,9 @@ class ExecutionEngine:
         quote: Quote,
         symbol: str,
     ) -> RiskContext:
-        account = adapter.account_info()
+        # A connect-time snapshot predates any close or fill, so sizing and the
+        # drawdown breaker must read the broker's current balance/equity.
+        account = adapter.refresh_account()
         state = self._state_for(adapter)
         starting_balance = max(float(state.baseline), 1e-9)
         realised = 0.0
@@ -1107,6 +1120,38 @@ class ExecutionEngine:
 
         return actions
 
+    # --- risk preview --------------------------------------------------
+    def risk_preview(
+        self, signal: TradeSignal, *, broker: str | None = None
+    ) -> RiskDecision:
+        """Evaluate the risk gate **without sending anything**.
+
+        This is the same rebase-and-evaluate the submission path performs, so a
+        caller can refuse a plan before the broker is contacted (for example a
+        manual ticket whose sized volume is larger than the operator intended).
+        """
+
+        names = [broker] if broker else sorted(self.adapters)
+        adapter = self.adapters.get(names[0]) if names else None
+        if adapter is None or not adapter.is_connected:
+            raise BrokerConnectionError("no connected broker to size against")
+
+        spec = adapter.instrument(signal.symbol)
+        side = _side(signal.direction)
+        quote = adapter.quote(signal.symbol)
+        risk_distance = abs(float(signal.entry_price) - float(signal.stop_price))
+        reward_distance = abs(float(signal.target_price) - float(signal.entry_price))
+        sign = side.sign
+        entry = quote.entry_price(side)
+        rebased = replace(
+            signal,
+            entry_price=spec.normalise_price(entry),
+            stop_price=spec.normalise_price(entry - sign * risk_distance),
+            target_price=spec.normalise_price(entry + sign * reward_distance),
+        )
+        context = self._risk_context(adapter, spec, quote, signal.symbol)
+        return evaluate_signal(rebased, context, self.config)
+
     def close_position(
         self, broker: str, position_id: str, volume: float | None = None
     ) -> OrderResult:
@@ -1118,7 +1163,12 @@ class ExecutionEngine:
         result = adapter.close_position(position_id, volume)
         if volume is None and result.accepted:
             for entry in self.store.open_entries(broker):
-                if entry.broker_order_id == position_id:
+                # cTrader reports a different id for the order and the position,
+                # so both are checked before the row is marked closed.
+                if position_id in (
+                    entry.broker_order_id,
+                    entry_position_id(entry),
+                ):
                     self.store.update(
                         replace(
                             entry,
@@ -1185,11 +1235,13 @@ class ExecutionEngine:
                 for item in local_positions
             ]
         )
-        local_ids = {
-            entry.broker_order_id
-            for entry in tracked
-            if entry.broker_order_id
-        }
+        local_ids: set[str] = set()
+        for entry in tracked:
+            if entry.broker_order_id:
+                local_ids.add(entry.broker_order_id)
+            recorded = entry_position_id(entry)
+            if recorded:
+                local_ids.add(recorded)
 
         matched = tuple(
             sorted(item for item in broker_positions if item in local_ids)
@@ -1201,8 +1253,9 @@ class ExecutionEngine:
             sorted(
                 entry.client_order_id
                 for entry in tracked
-                if entry.broker_order_id
+                if (entry.broker_order_id or entry_position_id(entry))
                 and entry.broker_order_id not in broker_positions
+                and entry_position_id(entry) not in broker_positions
             )
         )
         unprotected = tuple(

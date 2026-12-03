@@ -207,6 +207,7 @@ All settings are environment variables (see `.env.example`). Important groups:
 | Sizing conversions | `USD_JPY`, `USD_CHF`, `USD_CAD`, `USD_KES` (static config values, not live quotes) |
 | Data | `MARKET_DATA_PROVIDER=synthetic\|ctrader`, `BACKTEST_SPREAD_PIPS`, `BACKTEST_COMMISSION_PER_LOT` |
 | cTrader | `CTRADER_API_APPROVED=false`, credentials, `CTRADER_TOKEN_EXPIRES_AT`, `CTRADER_TRANSPORT_ENABLED=false` (read-only network opt-in), `CTRADER_TRANSPORT_KIND=websocket\|socket`, `CTRADER_WS_PORT=5036`, `CTRADER_SYMBOL_IDS`, `CTRADER_RATE_LIMIT_PER_SECOND`, `CTRADER_TIMEOUT_SECONDS`, `CTRADER_MAX_RETRIES` |
+| cTrader demo execution | `CTRADER_EXECUTION_ENABLED=false` (orders scope), `CTRADER_EXECUTION_SIMULATED=true`, `CTRADER_DEMO_AUTOTRADE_ENABLED=false` (signal-to-order driver, its own opt-in), `CTRADER_HEARTBEAT_SECONDS=8` |
 | Infra | `DATABASE_URL`, `LOG_LEVEL`, `LOG_JSON` |
 
 `ACCOUNT_BALANCE_KES` remains accepted as an alias for `ACCOUNT_BALANCE`.
@@ -430,8 +431,12 @@ recovery).
   (`CTRADER_TRANSPORT_KIND=websocket`, `wss://<host>:5036`). A demo session has been
   verified end to end: application + account auth, `ProtoOATraderRes`, the asset list,
   and genuine EURUSD H1 trendbars. `ProtoOATrader` does not publish equity or margin, so
-  the account panel shows those as **Unavailable**; demo execution therefore remains
-  blocked until a separately approved, verified equity source exists.
+  the account panel shows those as **Unavailable**. `POST /api/ctrader/handshake`
+  verifies the *orders* session read-only (auth, trader, broker symbol spec, reconcile,
+  unrealized P&L), so readiness reflects an observed connection instead of a
+  configuration guess. Demo execution still needs its own authorisation:
+  `BROKER_ROUTING=ctrader_only`, the orders scope and the separate
+  `CTRADER_DEMO_AUTOTRADE_ENABLED` opt-in, which is off.
 * One strategy is implemented; the registry makes adding strategies straightforward.
 * MT5 execution defaults to a simulated terminal. A real account needs a Windows
   host with the official package, or the MQL5 Expert Advisor bridge; the cTrader

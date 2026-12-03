@@ -1,52 +1,57 @@
-"""cTrader orders-scope socket session.
+"""cTrader orders-scope session over the **JSON WebSocket** endpoint.
 
-The real execution session: one TLS connection to the Open API proxy that
+Spotware exposes the Open API in two wire formats:
 
-1. authenticates the application (``ProtoOAApplicationAuthReq``),
-2. authenticates a **demo** account (``ProtoOAAccountAuthReq``),
-3. subscribes spots so the engine can price orders from the broker's own
-   bid/ask,
-4. sends ``ProtoOANewOrderReq``, ``ProtoOAAmendPositionSLTPReq``,
-   ``ProtoOAClosePositionReq`` and ``ProtoOAOrderCancelReq``,
-5. reads ``ProtoOAExecutionEvent`` replies and ``ProtoOAReconcileRes`` for
-   positions and pending orders.
+* length-prefixed **Protobuf** over TLS on port ``5035``;
+* **JSON** over a WebSocket on port ``5036`` (``wss://<host>:5036``).
 
-It reuses the framing, TLS, pacing and error model of
-:mod:`app.broker.ctrader_transport`, but keeps its own payload allow-list.
-That separation is the point: the read-only transport can still only ask for
-trendbars, and this session cannot send funding, deposit or withdrawal
-messages.
+This session speaks JSON, so it must use the WebSocket endpoint.  The previous
+implementation opened TLS on ``5035`` and wrote JSON frames, which the proxy
+answered by closing the socket -- the orders path could never authenticate.
+The framing, TLS handshake and reconnect policy are shared with
+:mod:`app.broker.ctrader_ws_transport`.
 
-Order messages are **never retried**. A dropped connection or a reply that
-never arrives means the broker's state is unknown, so the error surfaces and
-the ledger keeps its reservation open for ``reconcile`` to resolve. Only the
-connect/authenticate step is retried, where nothing has been sent yet.
+The session
 
-Payload type numbers come from the cTrader Open API ``.proto``. As with the
-read-only transport, the scripted-socket tests cover the framing and the
-request sequence; the first connection to Spotware's proxy must be a
-supervised run against a demo account.
+1. authenticates the application (``ProtoOAApplicationAuthReq``, 2100),
+2. authenticates a **demo** account (``ProtoOAAccountAuthReq``, 2102),
+3. reads ``ProtoOATraderRes`` (2121) and ``ProtoOAAssetListRes`` (2112),
+4. resolves the broker's real symbol spec via ``ProtoOASymbolsListReq`` (2114)
+   and ``ProtoOASymbolByIdReq`` (2116) -- lot size, min/step volume, digits and
+   the minimum stop distance are never assumed from configuration,
+5. subscribes spots (2127) so orders are priced from the broker's own bid/ask,
+6. sends ``ProtoOANewOrderReq`` (2106), ``ProtoOAAmendPositionSLTPReq`` (2110),
+   ``ProtoOAClosePositionReq`` (2111) and ``ProtoOAOrderCancelReq`` (2108),
+7. reconciles (``ProtoOAReconcileReq``, 2124) for positions and pending orders,
+8. derives equity from ``ProtoOAGetPositionUnrealizedPnLReq`` (2187) when a
+   position is open, instead of pretending balance is equity.
+
+A **heartbeat** (payload type 51) is sent at least every
+``CTRADER_HEARTBEAT_SECONDS`` seconds, because a proxy drops a connection that
+stays silent.  Order messages are never retried: an unanswered send leaves the
+broker state unknown, so the error surfaces and the ledger keeps its
+reservation open for ``reconcile``.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import socket
-import struct
 import threading
 import time
 from collections.abc import Callable, Mapping
-from datetime import datetime, timezone
 from typing import Any, Protocol
 
+from app.broker.ctrader_account import is_live_host
 from app.broker.ctrader_orders import (
     CTRADER_EXECUTION_REQUEST_TYPES,
     AMEND_POSITION_SLTP_REQ,
     CANCEL_ORDER_REQ,
     CLOSE_POSITION_REQ,
     NEW_ORDER_REQ,
-    lots_to_volume_units,
+    ORDER_ERROR_EVENT,
+    order_type_name,
+    trade_side_name,
 )
 from app.broker.ctrader_protocol import (
     MAX_FRAME_BYTES,
@@ -59,19 +64,17 @@ from app.broker.ctrader_protocol import (
     PROTO_OA_APPLICATION_AUTH_RES,
     PROTO_OA_ASSET_LIST_REQ,
     PROTO_OA_ASSET_LIST_RES,
-    CTraderAPIError,
     CTraderProtocolError,
     CTraderTimeout,
     InboundMessage,
     RateLimiter,
     asset_currency,
     asset_map,
+    decode_message,
     normalise_money_digits,
     scaled_money,
-    read_frame,
 )
-from app.broker.ctrader_transport import Connection, SocketConnection
-from app.broker.ctrader_account import is_live_host
+from app.broker.ctrader_ws_transport import WebSocketClient, WebSocketConnection
 from app.broker.errors import (
     BrokerConnectionError,
     BrokerNotConfigured,
@@ -86,12 +89,19 @@ from app.market_data.instruments import get_instrument
 __all__ = [
     "ALLOWED_SESSION_TYPES",
     "CTraderSocketExecutionBackend",
+    "CTraderWebSocketExecutionBackend",
     "PROTO_OA_EXECUTION_EVENT",
+    "PROTO_OA_GET_POSITION_UNREALIZED_PNL_REQ",
+    "PROTO_OA_ORDER_ERROR_EVENT",
     "PROTO_OA_RECONCILE_REQ",
     "PROTO_OA_RECONCILE_RES",
     "PROTO_OA_SPOT_EVENT",
     "PROTO_OA_SUBSCRIBE_SPOTS_REQ",
     "PROTO_OA_SUBSCRIBE_SPOTS_RES",
+    "PROTO_OA_SYMBOLS_LIST_REQ",
+    "PROTO_OA_SYMBOLS_LIST_RES",
+    "PROTO_OA_SYMBOL_BY_ID_REQ",
+    "PROTO_OA_SYMBOL_BY_ID_RES",
     "PROTO_OA_TRADER_REQ",
     "PROTO_OA_TRADER_RES",
     "encode_execution_frame",
@@ -99,6 +109,10 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
+PROTO_OA_SYMBOLS_LIST_REQ = 2114
+PROTO_OA_SYMBOLS_LIST_RES = 2115
+PROTO_OA_SYMBOL_BY_ID_REQ = 2116
+PROTO_OA_SYMBOL_BY_ID_RES = 2117
 PROTO_OA_TRADER_REQ = 2121
 PROTO_OA_TRADER_RES = 2122
 PROTO_OA_RECONCILE_REQ = 2124
@@ -107,6 +121,12 @@ PROTO_OA_EXECUTION_EVENT = 2126
 PROTO_OA_SUBSCRIBE_SPOTS_REQ = 2127
 PROTO_OA_SUBSCRIBE_SPOTS_RES = 2128
 PROTO_OA_SPOT_EVENT = 2131
+PROTO_OA_ORDER_ERROR_EVENT = ORDER_ERROR_EVENT
+PROTO_OA_GET_POSITION_UNREALIZED_PNL_REQ = 2187
+PROTO_OA_GET_POSITION_UNREALIZED_PNL_RES = 2188
+#: The OA-level error response.  It is *not* the common frame error (50):
+#: a rejected close/amend arrives here with an errorCode and description.
+PROTO_OA_ERROR_RES = 2142
 
 #: Everything this session may send.  Funding, deposit, withdrawal and
 #: transfer messages are absent, as they are in the read-only transport.
@@ -116,8 +136,12 @@ ALLOWED_SESSION_TYPES = frozenset(
         PROTO_OA_ACCOUNT_AUTH_REQ,
         PROTO_OA_TRADER_REQ,
         PROTO_OA_ASSET_LIST_REQ,
+        PROTO_OA_SYMBOLS_LIST_REQ,
+        PROTO_OA_SYMBOL_BY_ID_REQ,
         PROTO_OA_RECONCILE_REQ,
         PROTO_OA_SUBSCRIBE_SPOTS_REQ,
+        PROTO_OA_GET_POSITION_UNREALIZED_PNL_REQ,
+        PAYLOAD_TYPE_HEARTBEAT,
         *CTRADER_EXECUTION_REQUEST_TYPES,
     }
 )
@@ -125,49 +149,46 @@ ALLOWED_SESSION_TYPES = frozenset(
 _EXPECTED_BY_REQUEST = {
     PROTO_OA_TRADER_REQ: PROTO_OA_TRADER_RES,
     PROTO_OA_ASSET_LIST_REQ: PROTO_OA_ASSET_LIST_RES,
+    PROTO_OA_SYMBOLS_LIST_REQ: PROTO_OA_SYMBOLS_LIST_RES,
+    PROTO_OA_SYMBOL_BY_ID_REQ: PROTO_OA_SYMBOL_BY_ID_RES,
     PROTO_OA_RECONCILE_REQ: PROTO_OA_RECONCILE_RES,
     PROTO_OA_SUBSCRIBE_SPOTS_REQ: PROTO_OA_SUBSCRIBE_SPOTS_RES,
+    PROTO_OA_GET_POSITION_UNREALIZED_PNL_REQ: PROTO_OA_GET_POSITION_UNREALIZED_PNL_RES,
 }
 
 
 def encode_execution_frame(
-    payload_type: int, payload: Mapping[str, Any], message_id: str
-) -> bytes:
-    """Serialise one execution request into a length-prefixed JSON frame."""
+    payload_type: int, payload: Mapping[str, Any], message_id: str | None = None
+) -> str:
+    """Serialise one execution request into a JSON WebSocket text frame."""
 
     if payload_type not in ALLOWED_SESSION_TYPES:
         raise BrokerRejected(
             f"refusing to send payload type {payload_type}; this session may "
-            "only authenticate, subscribe to spots, reconcile and manage orders",
+            "only authenticate, read the account and symbol spec, reconcile "
+            "and manage orders",
             code="PAYLOAD_TYPE_NOT_ALLOWED",
         )
-    body = json.dumps(
-        {
-            "clientMsgId": message_id,
-            "payloadType": int(payload_type),
-            "payload": dict(payload),
-        },
-        separators=(",", ":"),
-        default=str,
-    ).encode("utf-8")
-    if not body or len(body) > MAX_FRAME_BYTES:
+    message: dict[str, Any] = {
+        "payloadType": int(payload_type),
+        "payload": dict(payload),
+    }
+    if message_id:
+        message["clientMsgId"] = message_id
+    body = json.dumps(message, separators=(",", ":"), default=str)
+    if not body or len(body.encode("utf-8")) > MAX_FRAME_BYTES:
         raise CTraderProtocolError("Encoded cTrader frame has an invalid length")
-    return struct.pack(">I", len(body)) + body
+    return body
 
 
 def _price(value: Any) -> float | None:
-    """A quoted price from either a scaled integer or a decimal.
-
-    Prices arrive as integers scaled by 100000 in some messages and as
-    doubles in others; a quoted FX price is never above 1000, so the two are
-    unambiguous.
-    """
+    """A quoted price from either a scaled integer or a decimal."""
 
     try:
         number = float(value)
     except (TypeError, ValueError):
         return None
-    if number != number or number <= 0 or number in (float("inf"),):
+    if number != number or number <= 0 or number == float("inf"):
         return None
     return number / PRICE_SCALE if number > 1000 else number
 
@@ -180,14 +201,14 @@ def _int(value: Any) -> int | None:
 
 
 class ExecutionConnection(Protocol):
-    def send(self, data: bytes) -> None: ...
+    def send(self, text: str) -> None: ...
 
-    def recv_exact(self, size: int) -> bytes: ...
+    def recv(self, timeout: float) -> str: ...
 
     def close(self) -> None: ...
 
 
-class CTraderSocketExecutionBackend:
+class CTraderWebSocketExecutionBackend:
     """A real cTrader session for orders, stops, closes and reconciliation."""
 
     def __init__(
@@ -244,9 +265,11 @@ class CTraderSocketExecutionBackend:
             )
 
         self._host = cfg.ctrader_host
-        self._port = int(cfg.ctrader_port)
+        #: JSON lives on the WebSocket endpoint, never on the protobuf port.
+        self._port = int(cfg.ctrader_ws_port)
         self._timeout = float(cfg.ctrader_timeout_seconds)
         self._max_retries = int(cfg.ctrader_max_retries)
+        self._heartbeat_seconds = float(cfg.ctrader_heartbeat_seconds)
         self._factory = connection_factory or self._default_factory
         self._clock = clock
         self._sleep = sleep
@@ -267,20 +290,26 @@ class CTraderSocketExecutionBackend:
 
         self.connects = 0
         self.requests_sent = 0
+        self.heartbeats_sent = 0
         self._message_count = 0
         self._subscribed: set[int] = set()
         self._spots: dict[int, dict[str, Any]] = {}
         self._events: list[dict[str, Any]] = []
+        self._order_errors: list[dict[str, Any]] = []
         self._currency: str | None = None
         self._assets_loaded = False
         self._account: dict[str, Any] | None = None
         self._account_at = 0.0
         self._snapshot_data: dict[str, Any] | None = None
         self._snapshot_at = 0.0
+        self._symbol_records: dict[int, dict[str, Any]] | None = None
+        self._last_outbound = 0.0
 
     # --- connection ---------------------------------------------------
     def _default_factory(self) -> ExecutionConnection:
-        return SocketConnection.connect(self._host, self._port, self._timeout)
+        return WebSocketClient.connect(
+            f"wss://{self._host}:{self._port}", self._timeout
+        )
 
     def _next_id(self) -> str:
         self._message_count += 1
@@ -373,15 +402,33 @@ class CTraderSocketExecutionBackend:
             raise BrokerConnectionError(
                 "cTrader closed the connection during authentication"
             ) from exc
+        self._last_outbound = self._clock()
         self.requests_sent += 1
         self._await(connection, expected)
+
+    # --- heartbeat ----------------------------------------------------
+    def _maybe_heartbeat(self, connection: ExecutionConnection) -> None:
+        """Keep the proxy from dropping an idle orders session.
+
+        Spotware's guidance is to send ``ProtoHeartbeatEvent`` (payload type 51)
+        every 10 seconds; silence is treated as a dead client.
+        """
+
+        if self._clock() - self._last_outbound < self._heartbeat_seconds:
+            return
+        try:
+            connection.send(encode_execution_frame(PAYLOAD_TYPE_HEARTBEAT, {}, None))
+        except OSError:
+            return  # the next read reports the failure
+        self._last_outbound = self._clock()
+        self.heartbeats_sent += 1
 
     # --- inbound frames -----------------------------------------------
     def _read_frame(self, connection: ExecutionConnection) -> InboundMessage:
         try:
-            return read_frame(connection)
-        except (TimeoutError, socket.timeout) as exc:
-            self._drop_connection()
+            self._maybe_heartbeat(connection)
+            raw = connection.recv(self._timeout)
+        except TimeoutError as exc:
             raise BrokerTimeout(
                 "cTrader did not answer within the socket timeout; the broker "
                 "state is unknown"
@@ -391,6 +438,9 @@ class CTraderSocketExecutionBackend:
             raise BrokerConnectionError(
                 "cTrader closed the connection; the broker state is unknown"
             ) from exc
+        if isinstance(raw, bytes):  # tolerate a binary-framed reply
+            raw = raw.decode("utf-8")
+        return decode_message(str(raw).encode("utf-8"))
 
     def _api_error(self, inbound: InboundMessage) -> Exception:
         code = str(inbound.payload.get("errorCode") or "UNKNOWN")
@@ -416,7 +466,20 @@ class CTraderSocketExecutionBackend:
             "time": time.time(),
         }
 
-    def _await(self, connection: ExecutionConnection, expected: int) -> dict[str, Any]:
+    @staticmethod
+    def _event_client_order_id(payload: Mapping[str, Any]) -> str:
+        order = payload.get("order")
+        if not isinstance(order, Mapping):
+            return ""
+        return str(order.get("clientOrderId") or "")
+
+    def _await(
+        self,
+        connection: ExecutionConnection,
+        expected: int,
+        *,
+        client_order_id: str | None = None,
+    ) -> dict[str, Any]:
         """Read frames until the reply for ``expected`` arrives."""
 
         deadline = self._clock() + self._timeout
@@ -429,17 +492,37 @@ class CTraderSocketExecutionBackend:
             inbound = self._read_frame(connection)
             if inbound.payload_type == PAYLOAD_TYPE_HEARTBEAT:
                 continue
-            if inbound.payload_type == PAYLOAD_TYPE_ERROR:
+            if inbound.payload_type in (PAYLOAD_TYPE_ERROR, PROTO_OA_ERROR_RES):
                 raise self._api_error(inbound)
             if inbound.payload_type == PROTO_OA_SPOT_EVENT:
                 self._record_spot(inbound.payload)
                 continue
+            if inbound.payload_type == PROTO_OA_ORDER_ERROR_EVENT:
+                self._order_errors.append(dict(inbound.payload))
+                event_id = self._event_client_order_id(inbound.payload)
+                if expected == PROTO_OA_EXECUTION_EVENT and (
+                    client_order_id is None or not event_id or event_id == client_order_id
+                ):
+                    code = str(inbound.payload.get("errorCode") or "ORDER_ERROR")
+                    message = str(
+                        inbound.payload.get("description")
+                        or "the broker refused the order"
+                    )
+                    raise BrokerRejected(f"cTrader {code}: {message}", code=code)
+                continue
             if inbound.payload_type == PROTO_OA_EXECUTION_EVENT:
-                # Execution events carry no reliable request id, so order
-                # requests are serialised and the first event is the reply.
-                self._events.append(dict(inbound.payload))
-                if expected == PROTO_OA_EXECUTION_EVENT:
-                    return dict(inbound.payload)
+                payload = dict(inbound.payload)
+                self._events.append(payload)
+                if expected != PROTO_OA_EXECUTION_EVENT:
+                    continue
+                # An execution event can belong to another position (a stop or
+                # target filling while this order is in flight).  Attribution
+                # is by the client order id the broker echoes back.
+                event_id = self._event_client_order_id(payload)
+                if client_order_id is None or event_id == client_order_id:
+                    return payload
+                if not event_id and not payload.get("isServerEvent"):
+                    return payload
                 continue
             if inbound.payload_type != expected:
                 raise BrokerRejected(
@@ -450,7 +533,11 @@ class CTraderSocketExecutionBackend:
             return dict(inbound.payload)
 
     def _send(
-        self, payload_type: int, payload: Mapping[str, Any]
+        self,
+        payload_type: int,
+        payload: Mapping[str, Any],
+        *,
+        client_order_id: str | None = None,
     ) -> dict[str, Any]:
         """Send one request and read its reply.
 
@@ -473,11 +560,16 @@ class CTraderSocketExecutionBackend:
                     "cTrader connection failed while sending; the order state "
                     "is unknown and it will not be resent"
                 ) from exc
+            self._last_outbound = self._clock()
             self.requests_sent += 1
-            expected = _EXPECTED_BY_REQUEST.get(
-                payload_type, PROTO_OA_EXECUTION_EVENT
+            expected = _EXPECTED_BY_REQUEST.get(payload_type, PROTO_OA_EXECUTION_EVENT)
+            reply = self._await(
+                connection,
+                expected,
+                client_order_id=(
+                    client_order_id if expected == PROTO_OA_EXECUTION_EVENT else None
+                ),
             )
-            reply = self._await(connection, expected)
             if payload_type in CTRADER_EXECUTION_REQUEST_TYPES:
                 # The broker state changed: never serve a pre-trade snapshot.
                 self._snapshot_data = None
@@ -490,6 +582,11 @@ class CTraderSocketExecutionBackend:
         with self._lock:
             self._ensure_connected()
             account = self._refresh_account()
+            # Fail the connection early if the broker will not answer a
+            # reconcile or the symbol spec: an execution session that cannot
+            # read its own state must not be reported as usable.
+            self._snapshot()
+            self.symbol_records()
         return dict(account)
 
     def shutdown(self) -> None:
@@ -508,11 +605,89 @@ class CTraderSocketExecutionBackend:
                 return dict(cached)
             return dict(self._refresh_account())
 
+    @staticmethod
+    def _symbol_rows(payload: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+        rows = payload.get("symbol") or []
+        if isinstance(rows, Mapping):
+            rows = [rows]
+        if not isinstance(rows, list):
+            raise CTraderProtocolError("cTrader symbol response is not a list")
+        return [row for row in rows if isinstance(row, Mapping)]
+
+    def symbol_records(self) -> dict[int, dict[str, Any]]:
+        """The broker's own spec for each configured symbol id.
+
+        ``minVolume``/``stepVolume``/``maxVolume``/``lotSize`` are the numbers
+        the order message is validated against, so they are read from the
+        broker instead of being derived from application configuration.
+        """
+
+        with self._lock:
+            if self._symbol_records is not None:
+                return dict(self._symbol_records)
+            self._ensure_connected()
+            ids = sorted(self._symbol_ids.values())
+            wanted = set(ids)
+            names: dict[int, str] = {}
+            list_payload = self._send(
+                PROTO_OA_SYMBOLS_LIST_REQ,
+                {"ctidTraderAccountId": self._account_id},
+            )
+            for row in self._symbol_rows(list_payload):
+                symbol_id = _int(row.get("symbolId"))
+                if symbol_id in wanted:
+                    names[symbol_id] = str(row.get("symbolName") or "")
+            spec_payload = self._send(
+                PROTO_OA_SYMBOL_BY_ID_REQ,
+                {"ctidTraderAccountId": self._account_id, "symbolId": ids},
+            )
+            records: dict[int, dict[str, Any]] = {}
+            for row in self._symbol_rows(spec_payload):
+                symbol_id = _int(row.get("symbolId"))
+                if symbol_id is None:
+                    continue
+                record = dict(row)
+                record.setdefault("symbolName", names.get(symbol_id, ""))
+                records[symbol_id] = record
+            self._symbol_records = records
+            return dict(records)
+
+    def _snapshot_positions(self) -> list[Mapping[str, Any]]:
+        rows = self._snapshot().get("position") or []
+        if isinstance(rows, Mapping):
+            rows = [rows]
+        return [row for row in rows if isinstance(row, Mapping)]
+
+    def _unrealised_pnl(self) -> float | None:
+        """``ProtoOAGetPositionUnrealizedPnLRes`` as a deposit-currency float."""
+
+        payload = self._send(
+            PROTO_OA_GET_POSITION_UNREALIZED_PNL_REQ,
+            {"ctidTraderAccountId": self._account_id},
+        )
+        digits = normalise_money_digits(payload.get("moneyDigits"))
+        rows = payload.get("positionUnrealizedPnL") or []
+        if isinstance(rows, Mapping):
+            rows = [rows]
+        if not isinstance(rows, list):
+            raise CTraderProtocolError("cTrader unrealized P&L field is not a list")
+        total = 0.0
+        for row in rows:
+            if not isinstance(row, Mapping):
+                continue
+            value = scaled_money(row.get("netUnrealizedPnL"), digits)
+            if value is None:
+                return None
+            total += value
+        return round(total, 8)
+
     def _refresh_account(self) -> dict[str, Any]:
         payload = self._send(
             PROTO_OA_TRADER_REQ, {"ctidTraderAccountId": self._account_id}
         )
         trader = payload.get("trader")
+        if isinstance(trader, list):
+            trader = next((row for row in trader if isinstance(row, Mapping)), None)
         if not isinstance(trader, Mapping):
             raise CTraderProtocolError("cTrader trader response has no trader")
 
@@ -538,21 +713,31 @@ class CTraderSocketExecutionBackend:
                 "deposit currency is unknown"
             )
 
-        equity = (
-            scaled_money(trader.get("equity"), money_digits)
-            if trader.get("equity") is not None
-            else None
-        )
-        used_margin = (
-            scaled_money(trader.get("usedMargin"), money_digits)
-            if trader.get("usedMargin") is not None
-            else None
-        )
-        free_margin = (
-            scaled_money(trader.get("marginFree"), money_digits)
-            if trader.get("marginFree") is not None
-            else None
-        )
+        positions = self._snapshot_positions()
+        used_margin: float | None = None
+        for row in positions:
+            digits = normalise_money_digits(row.get("moneyDigits")) or money_digits
+            value = scaled_money(row.get("usedMargin"), digits)
+            if value is not None:
+                used_margin = round((used_margin or 0.0) + value, 8)
+
+        if positions:
+            pnl = self._unrealised_pnl()
+            if pnl is None:
+                raise BrokerUnavailable(
+                    "cTrader did not report an unrealized P&L for the open "
+                    "positions, so equity cannot be derived",
+                    code="EQUITY_UNAVAILABLE",
+                )
+            equity = round(balance + pnl, 8)
+            equity_source = "balance+netUnrealizedPnL"
+        else:
+            # With no open position the only moving parts (unrealized P&L,
+            # swaps, commissions) do not exist yet: equity is the balance.
+            equity = balance
+            equity_source = "balance (no open positions)"
+
+        free_margin = None if used_margin is None else round(equity - used_margin, 8)
 
         leverage = 0.0
         leverage_raw = trader.get("leverageInCents")
@@ -563,6 +748,7 @@ class CTraderSocketExecutionBackend:
             "ctidTraderAccountId": self._account_id,
             "balance": balance,
             "equity": equity,
+            "equity_source": equity_source,
             "marginFree": free_margin,
             "margin": used_margin,
             "currency": self._currency,
@@ -577,19 +763,31 @@ class CTraderSocketExecutionBackend:
         return self._account
 
     def symbols(self) -> list[Mapping[str, Any]]:
-        cfg = self.config
-        suffix = cfg.ctrader_symbol_suffix or ""
-        records = []
+        """Broker symbol records for the configured ids, with real specs."""
+
+        suffix = self.config.ctrader_symbol_suffix or ""
+        specs = self.symbol_records()
+        records: list[dict[str, Any]] = []
         for symbol, symbol_id in sorted(self._symbol_ids.items()):
-            digits = get_instrument(symbol).digits
+            spec = specs.get(symbol_id, {})
+            instrument = get_instrument(symbol)
+            name = str(spec.get("symbolName") or "") or symbol + suffix
             records.append(
                 {
                     "symbolId": symbol_id,
-                    "symbolName": symbol + suffix,
-                    "digits": digits,
-                    "minVolume": int(round(cfg.min_lot_size * 100)),
-                    "maxVolume": int(round(cfg.max_lot_size * 100)),
-                    "stepVolume": int(round(cfg.lot_step * 100)),
+                    "symbolName": name,
+                    "digits": _int(spec.get("digits")) or instrument.digits,
+                    "pipPosition": _int(spec.get("pipPosition")),
+                    # Broker truth, in protocol volume cents.
+                    "minVolume": _int(spec.get("minVolume")),
+                    "maxVolume": _int(spec.get("maxVolume")),
+                    "stepVolume": _int(spec.get("stepVolume")),
+                    "lotSize": _int(spec.get("lotSize")),
+                    "slDistance": _int(spec.get("slDistance")),
+                    "tpDistance": _int(spec.get("tpDistance")),
+                    "distanceSetIn": _int(spec.get("distanceSetIn")),
+                    "tradingMode": _int(spec.get("tradingMode")),
+                    "enableShortSelling": spec.get("enableShortSelling"),
                 }
             )
         return records
@@ -625,10 +823,13 @@ class CTraderSocketExecutionBackend:
                 inbound = self._read_frame(connection)
                 if inbound.payload_type == PAYLOAD_TYPE_HEARTBEAT:
                     continue
-                if inbound.payload_type == PAYLOAD_TYPE_ERROR:
+                if inbound.payload_type in (PAYLOAD_TYPE_ERROR, PROTO_OA_ERROR_RES):
                     raise self._api_error(inbound)
                 if inbound.payload_type == PROTO_OA_EXECUTION_EVENT:
                     self._events.append(dict(inbound.payload))
+                    continue
+                if inbound.payload_type == PROTO_OA_ORDER_ERROR_EVENT:
+                    self._order_errors.append(dict(inbound.payload))
                     continue
                 if inbound.payload_type != PROTO_OA_SPOT_EVENT:
                     continue
@@ -670,7 +871,7 @@ class CTraderSocketExecutionBackend:
             symbol_id = _int(trade.get("symbolId"))
             position_id = _int(row.get("positionId"))
             volume = _int(trade.get("volume"))
-            side = str(trade.get("tradeSide", "")).upper()
+            side = trade_side_name(trade.get("tradeSide"))
             price = _price(row.get("price"))
             if (
                 symbol_id is None
@@ -680,6 +881,19 @@ class CTraderSocketExecutionBackend:
                 or side not in ("BUY", "SELL")
                 or symbol_id not in self._symbols_by_id
             ):
+                # Never drop a broker position silently: a hidden position is
+                # hidden risk.  A freshly created position can briefly report
+                # price 0, which is exactly the case an operator must see.
+                logger.warning(
+                    "Skipping a cTrader position that cannot be represented",
+                    extra={
+                        "event": "ctrader_position_skipped",
+                        "position_id": position_id,
+                        "symbol_id": symbol_id,
+                        "has_price": price is not None,
+                        "side": side,
+                    },
+                )
                 continue
             result.append(
                 {
@@ -690,7 +904,12 @@ class CTraderSocketExecutionBackend:
                     "price": price,
                     "stopLoss": _price(row.get("stopLoss")),
                     "takeProfit": _price(row.get("takeProfit")),
-                    "clientOrderId": str(row.get("clientOrderId", "") or ""),
+                    # ``label`` is the client order id we send; ``comment`` is
+                    # the human-readable strategy tag.
+                    "clientOrderId": str(
+                        trade.get("label") or row.get("clientOrderId") or ""
+                    ),
+                    "comment": str(trade.get("comment") or ""),
                 }
             )
         return result
@@ -704,8 +923,8 @@ class CTraderSocketExecutionBackend:
             symbol_id = _int(trade.get("symbolId"))
             order_id = _int(row.get("orderId"))
             volume = _int(trade.get("volume"))
-            side = str(trade.get("tradeSide", "")).upper()
-            order_type = str(row.get("orderType", "")).upper()
+            side = trade_side_name(trade.get("tradeSide"))
+            order_type = order_type_name(row.get("orderType"))
             price = _price(row.get("limitPrice")) or _price(row.get("stopPrice"))
             if (
                 symbol_id is None
@@ -726,6 +945,7 @@ class CTraderSocketExecutionBackend:
                     "price": price,
                     "stopLoss": _price(row.get("stopLoss")),
                     "takeProfit": _price(row.get("takeProfit")),
+                    "clientOrderId": str(row.get("clientOrderId") or ""),
                 }
             )
         return result
@@ -743,8 +963,11 @@ class CTraderSocketExecutionBackend:
         return default if raw is None else int(raw)
 
     def send_new_order(self, payload: Mapping[str, Any]) -> Mapping[str, Any]:
+        body = self._body(payload)
         return self._send(
-            self._payload_type(payload, NEW_ORDER_REQ), self._body(payload)
+            self._payload_type(payload, NEW_ORDER_REQ),
+            body,
+            client_order_id=str(body.get("clientOrderId") or "") or None,
         )
 
     def amend_stop_take_profit(
@@ -771,15 +994,18 @@ class CTraderSocketExecutionBackend:
 
         return [dict(event) for event in self._events]
 
+    def order_errors(self) -> list[dict[str, Any]]:
+        """``ProtoOAOrderErrorEvent`` payloads seen so far (read-only view)."""
+
+        return [dict(event) for event in self._order_errors]
+
     def order_result(self, client_order_id: str) -> Mapping[str, Any] | None:
         for event in reversed(self._events):
-            report = event.get("executionReport")
-            if not isinstance(report, Mapping):
-                continue
-            order = report.get("order")
-            if (
-                isinstance(order, Mapping)
-                and str(order.get("clientOrderId", "")) == client_order_id
-            ):
+            if self._event_client_order_id(event) == client_order_id:
                 return dict(event)
         return None
+
+
+#: Backwards-compatible name: the session is a WebSocket session, not a raw
+#: socket one, but existing imports keep working.
+CTraderSocketExecutionBackend = CTraderWebSocketExecutionBackend

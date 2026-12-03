@@ -35,15 +35,27 @@ export function CandlestickChart({ candles = [], overlays = {}, height = 260, di
   const [hover, setHover] = useState(null);
   const data = candles.slice(-80);
 
+  // A candle needs a finite open/high/low/close to be drawable.  Feeding the
+  // SVG a NaN coordinate renders every <line> and <rect> invisible, which is
+  // indistinguishable from "no data" — so anything without a full bar is
+  // filtered out and the placeholder is shown instead.
+  const hasBar = (c) =>
+    [c.open, c.high, c.low, c.close].every((value) => Number.isFinite(Number(value)));
+
   const bounds = useMemo(() => {
     if (!data.length) return null;
     const values = [];
     data.forEach((c) => {
-      values.push(c.high, c.low);
+      [c.open, c.high, c.low, c.close].forEach((value) => {
+        const number = Number(value);
+        if (Number.isFinite(number)) values.push(number);
+      });
       ['ema20', 'ema50', 'ema200'].forEach((key) => {
-        if (Number.isFinite(c[key])) values.push(c[key]);
+        const number = Number(c[key]);
+        if (c[key] !== null && Number.isFinite(number)) values.push(number);
       });
     });
+    if (!values.length) return null;
     const min = Math.min(...values);
     const max = Math.max(...values);
     const pad = (max - min || max * 0.001 || 0.0001) * 0.08;
@@ -125,6 +137,7 @@ export function CandlestickChart({ candles = [], overlays = {}, height = 260, di
           ) : null}
 
           {data.map((candle, index) => {
+            if (!hasBar(candle)) return null;
             const cx = 48 + index * step + step / 2;
             const bull = candle.close >= candle.open;
             const colour = bull ? '#10B981' : '#F43F5E';

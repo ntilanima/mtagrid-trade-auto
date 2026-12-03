@@ -25,6 +25,8 @@ from sqlalchemy.orm import Session
 from app.api.serializers import resolve_instrument
 from app.broker.ctrader import CTraderReadOnlyProvider
 from app.broker.ctrader_account import get_account_monitor, safe_error
+from app.broker.ctrader_execution import CTraderExecutionAdapter
+from app.broker.errors import BrokerError
 from app.config import settings
 from app.db.database import get_db
 from app.execution.authorisation import ExecutionAuthorisation
@@ -35,6 +37,26 @@ from app.market_data.service import MarketDataService
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/ctrader", tags=["ctrader"])
+
+#: Result of the last explicit orders-session handshake.  It is deliberately
+#: process-local and starts empty: readiness must not claim an orders session
+#: works just because the configuration looks right.
+_ORDERS_PROBE: dict | None = None
+
+
+def reset_orders_probe() -> None:
+    """Forget the last handshake.  Tests call this between cases."""
+
+    global _ORDERS_PROBE
+    _ORDERS_PROBE = None
+
+
+def orders_probe() -> dict | None:
+    return None if _ORDERS_PROBE is None else dict(_ORDERS_PROBE)
+
+
+def _routing_includes_ctrader() -> bool:
+    return settings.broker_routing in ("ctrader_only", "hybrid")
 
 
 class CTraderVerifyRequest(BaseModel):
@@ -88,6 +110,83 @@ def ctrader_account_sync() -> dict:
     """Open the read-only account session and read trader + asset list."""
 
     return get_account_monitor().refresh()
+
+
+@router.post("/handshake")
+def ctrader_handshake() -> dict:
+    """Prove the **orders** session works without sending an order.
+
+    It authenticates, reads the trader, the broker's symbol spec, a reconcile
+    snapshot and (when positions exist) the unrealized P&L.  Nothing here can
+    create, amend or close anything: the only payload types involved are the
+    read half of the session's allow-list.  The result is cached so readiness
+    reflects an observed handshake rather than a configuration guess.
+    """
+
+    global _ORDERS_PROBE
+    authorisation = ExecutionAuthorisation.from_settings(settings)
+    if not authorisation.permits_broker("ctrader"):
+        _ORDERS_PROBE = {
+            "ok": False,
+            "code": authorisation.deny_reason("ctrader"),
+            "message": "cTrader order submission is not authorised in this process",
+            "orders_submitted": 0,
+            "generated_at": _now(),
+        }
+        return dict(_ORDERS_PROBE)
+
+    try:
+        adapter = CTraderExecutionAdapter(settings)
+    except BrokerError as exc:
+        _ORDERS_PROBE = {
+            "ok": False,
+            "code": exc.code,
+            "message": str(exc),
+            "orders_submitted": 0,
+            "generated_at": _now(),
+        }
+        return dict(_ORDERS_PROBE)
+
+    try:
+        info = adapter.connect()
+        positions = adapter.positions()
+        instruments = adapter.instruments()
+        result = {
+            "ok": True,
+            "account": info.to_public_dict(),
+            "equity_source": info.equity_source,
+            "positions": len(positions),
+            "pending_orders": len(adapter.pending_orders()),
+            "instruments": sorted(instruments),
+            "orders_submitted": 0,
+            "generated_at": _now(),
+        }
+    except BrokerError as exc:
+        result = {
+            "ok": False,
+            "code": exc.code,
+            "message": str(exc),
+            "orders_submitted": 0,
+            "generated_at": _now(),
+        }
+    except Exception as exc:  # never leak a provider error to the dashboard
+        result = {
+            "ok": False,
+            "code": type(exc).__name__,
+            "message": safe_error(exc, settings)["message"],
+            "orders_submitted": 0,
+            "generated_at": _now(),
+        }
+    finally:
+        try:
+            adapter.disconnect()
+        except Exception:  # pragma: no cover - best effort teardown
+            logger.warning(
+                "cTrader handshake teardown failed", extra={"event": "ctrader_teardown"}
+            )
+
+    _ORDERS_PROBE = result
+    return dict(result)
 
 
 @router.post("/verify")
@@ -185,6 +284,15 @@ def ctrader_readiness() -> dict:
         and settings.min_reward_risk >= 1
         and settings.max_spread_pips > 0
     )
+    probe = orders_probe() or {}
+    handshake_account = probe.get("account") if probe.get("ok") else None
+    # A successful orders-session handshake is a stronger read than the cached
+    # account monitor: it authenticated the same demo account on the socket the
+    # execution layer actually uses, so its figures win when both exist.
+    source = handshake_account if isinstance(handshake_account, dict) else account
+    account_source = "orders-session" if isinstance(handshake_account, dict) else (
+        "account-monitor" if account.get("verified") else "none"
+    )
     gates = {
         "ctrader_is_demo": bool(settings.ctrader_is_demo),
         "api_approved": bool(settings.ctrader_api_approved),
@@ -193,13 +301,23 @@ def ctrader_readiness() -> dict:
         "demo_environment": settings.execution_environment == "demo",
         "real_execution_backend": not bool(settings.ctrader_execution_simulated),
         "authorisation_permits_ctrader": authorisation.permits_broker("ctrader"),
-        "account_verified": bool(account.get("verified")),
-        "balance_verified": account.get("balance") is not None,
-        "currency_verified": account.get("currency") is not None,
-        "equity_verified": account.get("equity") is not None,
+        # Routing decides which adapter the engine would actually use: with
+        # mt5_only, cTrader can never receive a signal no matter how many other
+        # gates are green.
+        "routing_includes_ctrader": _routing_includes_ctrader(),
+        "account_verified": bool(handshake_account) or bool(account.get("verified")),
+        "balance_verified": source.get("balance") is not None,
+        "currency_verified": source.get("currency") is not None,
+        "equity_verified": source.get("equity") is not None,
+        # A configuration check is not a connection check: this is true only
+        # after POST /api/ctrader/handshake authenticated the orders session.
+        "orders_session_verified": bool(probe.get("ok")),
         "kill_switch_available": bool(kill_switch.get("available")),
         "kill_switch_released": not bool(kill_switch.get("halted")),
         "risk_limits_conservative": risk_ok,
+        # The signal-to-order driver has its own opt-in; it is off by default and
+        # is never implied by market data or account monitoring.
+        "autotrade_enabled": bool(settings.ctrader_demo_autotrade_enabled),
     }
     reasons = [name for name, ok in gates.items() if not ok]
     return {
@@ -207,6 +325,8 @@ def ctrader_readiness() -> dict:
         "gates": gates,
         "blocking": reasons,
         "account": account,
+        "account_source": account_source,
+        "orders_session": orders_probe(),
         "kill_switch": kill_switch,
         "risk": {
             "risk_per_trade_pct": settings.risk_per_trade_pct,
@@ -217,9 +337,10 @@ def ctrader_readiness() -> dict:
             "mandatory_stop_loss": True,
         },
         "notice": (
-            "Demo execution is NOT authorised by this build. It requires a separate "
-            "orders-scope approval, an explicit execution flag, a typed operator "
-            "confirmation, an inactive kill switch and a verified equity value."
+            "Demo execution is not authorised by this build. Every gate above is "
+            "re-checked by the execution layer, and an order additionally needs "
+            "POST /api/ctrader/handshake to have succeeded and the separate "
+            "CTRADER_DEMO_AUTOTRADE_ENABLED opt-in, which is off by default."
         ),
         "generated_at": _now(),
     }

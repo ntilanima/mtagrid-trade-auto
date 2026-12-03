@@ -10,12 +10,26 @@ Writing an order needs a **separate Spotware approval for the orders scope**
 in addition to the application approval, and the adapter still refuses unless
 that approval is recorded.
 
-Volumes are encoded in units of 0.01 lots, as the protocol requires, so a
-``0.10`` lot order is sent as ``10``.
+**Volume units.**  cTrader expresses ``ProtoOANewOrderReq.volume`` in cents of
+the traded asset, and ``ProtoOASymbol.lotSize`` is the number of those cents in
+one lot (``10_000_000`` for a 100,000-unit FX lot, where ``minVolume`` is
+``100_000`` = 0.01 lots).  ``lots * 100`` is therefore **not** a valid volume:
+the conversion always goes through the broker's own ``lotSize``.
+
+**Market-order stops.**  ``ProtoOANewOrderReq.stopLoss``/``takeProfit`` are
+absolute prices and are documented as unsupported for MARKET orders.  A market
+order therefore carries ``relativeStopLoss``/``relativeTakeProfit`` in
+1/100,000 of a price unit, so the position can never exist without its stop.
+
+**Execution events.**  ``ProtoOAExecutionEvent`` carries ``executionType``,
+``order``, ``deal``, ``position`` and ``errorCode`` at the **top level**.  There
+is no ``executionReport`` wrapper in the protocol; reading one was the original
+gap that made every real reply decode as a protocol error.
 """
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import Any
 
@@ -31,12 +45,21 @@ from app.broker.models import (
 
 __all__ = [
     "CTRADER_EXECUTION_REQUEST_TYPES",
+    "DEFAULT_LOT_SIZE_CENTS",
+    "EXECUTION_EVENT",
+    "MARKET_ORDER_TYPES",
+    "ORDER_ERROR_EVENT",
+    "RELATIVE_PRICE_SCALE",
     "decode_execution_event",
+    "execution_type_name",
+    "order_type_name",
+    "trade_side_name",
     "encode_amend_stop_take_profit",
     "encode_cancel_order",
     "encode_close_position",
     "encode_new_order",
     "lots_to_volume_units",
+    "position_from_event",
     "volume_units_to_lots",
 ]
 
@@ -47,6 +70,18 @@ AMEND_ORDER_REQ = 2109
 AMEND_POSITION_SLTP_REQ = 2110
 CLOSE_POSITION_REQ = 2111
 EXECUTION_EVENT = 2126
+ORDER_ERROR_EVENT = 2132
+
+#: Request types that build a *market* order with a protective bracket.
+MARKET_ORDER_TYPES = frozenset({"MARKET", "MARKET_RANGE"})
+
+#: ``ProtoOASymbol.lotSize`` for a standard 100,000-unit FX lot, expressed in
+#: the cents the protocol uses.  Only a fallback: the adapter always prefers the
+#: broker's own value fetched through ``ProtoOASymbolByIdReq``.
+DEFAULT_LOT_SIZE_CENTS = 10_000_000.0
+
+#: ``relativeStopLoss``/``relativeTakeProfit`` are in 1/100,000 of a price.
+RELATIVE_PRICE_SCALE = 100_000.0
 
 #: The only payload types this module can produce.  Funding, deposits and
 #: withdrawals are absent, exactly as in the read-only transport.
@@ -60,6 +95,59 @@ CTRADER_EXECUTION_REQUEST_TYPES = frozenset(
     }
 )
 
+#: ``ProtoOAExecutionType`` numeric values.  The proxy sends enums as numbers in
+#: JSON, so both spellings have to be understood.
+_EXECUTION_TYPE_BY_ID = {
+    2: "ORDER_ACCEPTED",
+    3: "ORDER_FILLED",
+    4: "ORDER_REPLACED",
+    5: "ORDER_CANCELLED",
+    6: "ORDER_EXPIRED",
+    7: "ORDER_REJECTED",
+    8: "ORDER_CANCEL_REJECTED",
+    9: "SWAP",
+    10: "DEPOSIT_WITHDRAW",
+    11: "ORDER_PARTIAL_FILL",
+    12: "BONUS_DEPOSIT_WITHDRAW",
+}
+
+#: ``ProtoOATradeSide`` numeric values (BUY = 1, SELL = 2).
+_SIDE_BY_ID = {1: "BUY", 2: "SELL"}
+
+#: ``ProtoOAOrderType`` numeric values.
+_ORDER_TYPE_BY_ID = {
+    1: "MARKET",
+    2: "LIMIT",
+    3: "STOP",
+    4: "STOP_LOSS_TAKE_PROFIT",
+    5: "MARKET_RANGE",
+    6: "STOP_LIMIT",
+}
+
+
+def _enum_name(value: Any, table: Mapping[int, str]) -> str:
+    """Accept either an enum name or the numeric value the proxy sends."""
+
+    text = str(value if value is not None else "").strip().upper()
+    if text.isdigit():
+        return table.get(int(text), text)
+    return text
+
+
+def execution_type_name(value: Any) -> str:
+    return _enum_name(value, _EXECUTION_TYPE_BY_ID)
+
+
+def trade_side_name(value: Any) -> str:
+    """``BUY``/``SELL`` from either the name or ``1``/``2``."""
+
+    return _enum_name(value, _SIDE_BY_ID)
+
+
+def order_type_name(value: Any) -> str:
+    return _enum_name(value, _ORDER_TYPE_BY_ID)
+
+
 # ProtoOAOrderType
 _ORDER_TYPES = {
     OrderType.MARKET: "MARKET",
@@ -68,10 +156,9 @@ _ORDER_TYPES = {
 }
 
 _TIME_IN_FORCE = {
-    TimeInForce.GTC: "GTC",
-    TimeInForce.DAY: "DAY",
-    TimeInForce.IOC: "IOC",
-    TimeInForce.FOK: "FOK",
+    TimeInForce.GTC: "GOOD_TILL_CANCEL",
+    TimeInForce.IOC: "IMMEDIATE_OR_CANCEL",
+    TimeInForce.FOK: "FILL_OR_KILL",
 }
 
 # ProtoOAExecutionType (execution report enum names)
@@ -87,23 +174,68 @@ _EXECUTION_STATUS = {
 }
 
 
-def lots_to_volume_units(lots: float) -> int:
-    """Lots to protocol volume units (0.01 lot = 1 unit)."""
+def _lot_size(lot_size_cents: float | None) -> float:
+    """The broker's lot size in protocol volume cents."""
 
-    units = int(round(float(lots) * 100.0))
+    size = DEFAULT_LOT_SIZE_CENTS if lot_size_cents is None else float(lot_size_cents)
+    if not math.isfinite(size) or size <= 0:
+        raise CTraderProtocolError(
+            "ProtoOASymbol.lotSize must be a positive number of volume cents"
+        )
+    return size
+
+
+def lots_to_volume_units(lots: float, lot_size_cents: float | None = None) -> int:
+    """Lots to protocol volume, which the API expresses in asset cents.
+
+    ``ProtoOANewOrderReq.volume`` is *not* hundredths of a lot.  For a standard
+    FX lot the broker reports ``lotSize = 10_000_000`` and
+    ``minVolume = 100_000`` (0.01 lots), so 0.10 lots is sent as ``1_000_000``.
+    Passing ``lot_size_cents`` from ``ProtoOASymbolByIdReq`` keeps the same code
+    correct for an instrument with a different contract size.
+    """
+
+    size = _lot_size(lot_size_cents)
+    units = int(round(float(lots) * size))
     if units <= 0:
         raise ValueError("volume must be greater than 0 lots")
     return units
 
 
-def volume_units_to_lots(units: Any) -> float:
+def volume_units_to_lots(units: Any, lot_size_cents: float | None = None) -> float:
+    size = _lot_size(lot_size_cents)
     try:
         value = int(units)
     except (TypeError, ValueError) as exc:
         raise CTraderProtocolError("execution volume is not an integer") from exc
     if value < 0:
         raise CTraderProtocolError("execution volume must not be negative")
-    return round(value / 100.0, 2)
+    return round(value / size, 4)
+
+
+def _time_in_force(request: OrderRequest, order_type: str) -> str:
+    """Protocol enum name for ``request``'s time in force.
+
+    A cTrader MARKET order is fill-or-cancel by nature, so a GTC request is
+    coerced to ``IMMEDIATE_OR_CANCEL`` rather than sending a combination the
+    broker rejects.  ``GOOD_TILL_DATE`` needs an ``expirationTimestamp`` this
+    build does not set, so it is refused instead of silently becoming GTC.
+    """
+
+    if request.time_in_force is TimeInForce.DAY:
+        raise CTraderProtocolError(
+            "GOOD_TILL_DATE requires an expiration timestamp; this build only "
+            "sends GOOD_TILL_CANCEL, IMMEDIATE_OR_CANCEL or FILL_OR_KILL"
+        )
+    if order_type in MARKET_ORDER_TYPES and request.time_in_force is TimeInForce.GTC:
+        return "IMMEDIATE_OR_CANCEL"
+    return _TIME_IN_FORCE[request.time_in_force]
+
+
+def _relative_price(distance: float) -> int:
+    """A price distance in ``relativeStopLoss`` units (1/100,000)."""
+
+    return max(1, int(round(abs(float(distance)) * RELATIVE_PRICE_SCALE)))
 
 
 def encode_new_order(
@@ -111,30 +243,42 @@ def encode_new_order(
     *,
     account_id: int,
     symbol_id: int,
+    lot_size_cents: float | None = None,
 ) -> dict[str, Any]:
     """Build a ``ProtoOANewOrderReq`` payload.
 
     The protective stop is included in the same message as the entry, so the
     position cannot exist without a stop even for the moment between two
-    calls.
+    calls.  For a MARKET order that means ``relativeStopLoss`` /
+    ``relativeTakeProfit``: the protocol documents the absolute
+    ``stopLoss``/``takeProfit`` as unsupported for market orders, and a broker
+    that ignores them would leave the position unprotected.
     """
 
+    order_type = _ORDER_TYPES[request.order_type]
     payload: dict[str, Any] = {
         "ctidTraderAccountId": int(account_id),
         "symbolId": int(symbol_id),
-        "orderType": _ORDER_TYPES[request.order_type],
+        "orderType": order_type,
         "tradeSide": "BUY" if request.side is OrderSide.BUY else "SELL",
-        "volume": lots_to_volume_units(request.volume),
-        "stopLoss": float(request.stop_price),
-        "comment": (request.comment or request.strategy or "autotrader")[:120],
-        "clientOrderId": request.client_order_id,
-        "timeInForce": _TIME_IN_FORCE[request.time_in_force],
+        "volume": lots_to_volume_units(request.volume, lot_size_cents),
+        "comment": (request.comment or request.strategy or "autotrader")[:512],
+        "label": (request.client_order_id or "")[:100],
+        "clientOrderId": request.client_order_id[:50],
+        "timeInForce": _time_in_force(request, order_type),
     }
-    if request.target_price is not None:
-        payload["takeProfit"] = float(request.target_price)
-    if request.order_type is OrderType.MARKET:
-        payload["orderType"] = "MARKET"
+
+    reference = request.entry_reference
+    if order_type in MARKET_ORDER_TYPES:
+        payload["relativeStopLoss"] = _relative_price(reference - request.stop_price)
+        if request.target_price is not None:
+            payload["relativeTakeProfit"] = _relative_price(
+                request.target_price - reference
+            )
     else:
+        payload["stopLoss"] = float(request.stop_price)
+        if request.target_price is not None:
+            payload["takeProfit"] = float(request.target_price)
         if request.price is None:  # pragma: no cover - OrderRequest forbids it
             raise CTraderProtocolError("a pending order needs a price")
         payload["limitPrice" if request.order_type is OrderType.LIMIT else "stopPrice"] = (
@@ -173,13 +317,16 @@ def encode_close_position(
 ) -> dict[str, Any]:
     """Build a ``ProtoOAClosePositionReq`` payload."""
 
-    payload: dict[str, Any] = {
+    if volume is None:
+        # ``ProtoOAClosePositionReq.volume`` is a *required* field: omitting it
+        # makes the broker answer with a generic ProtoOAErrorRes.  The caller
+        # resolves the open volume and passes it explicitly.
+        raise ValueError("a close needs the volume to close, in lots")
+    return {
         "ctidTraderAccountId": int(account_id),
         "positionId": int(position_id),
+        "volume": lots_to_volume_units(volume),
     }
-    if volume is not None:
-        payload["volume"] = lots_to_volume_units(volume)
-    return payload
 
 
 def encode_cancel_order(
@@ -195,45 +342,70 @@ def encode_cancel_order(
     }
 
 
-def decode_execution_event(payload: Mapping[str, Any]) -> dict[str, Any]:
+def _body(payload: Mapping[str, Any], key: str) -> Mapping[str, Any]:
+    value = payload.get(key)
+    return value if isinstance(value, Mapping) else {}
+
+
+def decode_execution_event(
+    payload: Mapping[str, Any],
+    *,
+    lot_size_cents: float | None = None,
+) -> dict[str, Any]:
     """Flatten a ``ProtoOAExecutionEvent`` into the adapter's vocabulary.
 
-    Returns the broker order id, the status, the filled volume in lots and the
-    price, or raises when the event does not describe an execution.
+    The real message has ``executionType``, ``order``, ``deal``, ``position``
+    and ``errorCode`` at the **top level** — there is no ``executionReport``
+    wrapper.  JSON delivers ``int64`` fields as strings, so every number is
+    coerced rather than trusted as an int.
     """
 
-    report = payload.get("executionReport")
-    if not isinstance(report, Mapping):
-        raise CTraderProtocolError("execution event has no executionReport")
+    if not isinstance(payload, Mapping):
+        raise CTraderProtocolError("execution event is not an object")
 
-    execution_type = str(report.get("executionType", "")).upper()
+    execution_type = execution_type_name(payload.get("executionType"))
     status = _EXECUTION_STATUS.get(execution_type)
     if status is None:
-        raise CTraderProtocolError(
-            f"unknown executionType {execution_type!r}"
-        )
+        raise CTraderProtocolError(f"unknown executionType {execution_type!r}")
 
-    order_id = report.get("orderId")
-    if order_id is None and report.get("positionId") is not None:
-        order_id = report["positionId"]
+    order = _body(payload, "order")
+    deal = _body(payload, "deal")
+    position = _body(payload, "position")
 
-    price = report.get("executionPrice")
+    order_id = order.get("orderId")
+    if order_id is None:
+        order_id = position.get("positionId")
+
+    executed = order.get("executedVolume")
+    if executed in (None, "", 0, "0"):
+        executed = deal.get("volume")
+    filled = (
+        volume_units_to_lots(executed, lot_size_cents)
+        if executed not in (None, "", 0, "0")
+        else 0.0
+    )
+
+    price = deal.get("executionPrice")
+    if price in (None, 0, 0.0, "0"):
+        price = order.get("executionPrice")
+    try:
+        average_price = None if price in (None, "", 0, 0.0, "0") else float(price)
+    except (TypeError, ValueError):
+        average_price = None
+
+    error = payload.get("errorCode") or order.get("errorCode") or ""
     return {
         "status": status,
         "broker_order_id": None if order_id is None else str(order_id),
         "position_id": (
-            None if report.get("positionId") is None else str(report["positionId"])
+            None if position.get("positionId") is None else str(position["positionId"])
         ),
-        "filled_volume": (
-            volume_units_to_lots(report["volume"])
-            if report.get("volume") is not None
-            else 0.0
-        ),
-        "average_price": None if price is None else float(price),
-        "code": execution_type,
-        "message": str(
-            report.get("rejectReason") or report.get("errorCode") or execution_type
-        ),
+        "client_order_id": str(order.get("clientOrderId") or ""),
+        "filled_volume": filled,
+        "average_price": average_price,
+        "code": execution_type if not error else str(error),
+        "message": str(error or execution_type),
+        "error": "" if not error else str(error),
     }
 
 
@@ -242,23 +414,25 @@ def position_from_event(
     *,
     symbol: str,
     broker: str,
+    lot_size_cents: float | None = None,
 ) -> Position | None:
     """Build a :class:`Position` from a filled execution event, if possible."""
 
-    report = payload.get("executionReport")
-    if not isinstance(report, Mapping):
+    position = _body(payload, "position")
+    trade = _body(position, "tradeData")
+    if not position or not trade:
         return None
-    details = report.get("order")
-    if not isinstance(details, Mapping):
+    position_id = position.get("positionId")
+    volume = trade.get("volume")
+    side = trade_side_name(trade.get("tradeSide"))
+    stop = position.get("stopLoss")
+    target = position.get("takeProfit")
+    if position_id is None or volume in (None, "", 0, "0") or side not in ("BUY", "SELL"):
         return None
-    position_id = report.get("positionId")
-    volume = details.get("volume")
-    side = str(details.get("tradeSide", "")).upper()
-    stop = details.get("stopLoss")
-    target = details.get("takeProfit")
-    if position_id is None or volume is None or side not in ("BUY", "SELL"):
-        return None
-    entry = report.get("executionPrice")
+    entry = position.get("price")
+    if entry in (None, "", 0, 0.0, "0"):
+        price = _body(payload, "deal").get("executionPrice")
+        entry = price
     if entry is None:
         return None
     return Position(
@@ -266,8 +440,8 @@ def position_from_event(
         position_id=str(position_id),
         symbol=symbol,
         side=OrderSide.BUY if side == "BUY" else OrderSide.SELL,
-        volume=volume_units_to_lots(volume),
+        volume=volume_units_to_lots(volume, lot_size_cents),
         entry_price=float(entry),
-        stop_price=float(stop) if stop else None,
-        target_price=float(target) if target else None,
+        stop_price=None if stop in (None, "", 0, 0.0, "0") else float(stop),
+        target_price=None if target in (None, "", 0, 0.0, "0") else float(target),
     )

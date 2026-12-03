@@ -21,9 +21,12 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, HTTPException, Request
 
 from app.api.schemas import (
+    AutotraderCloseRequest,
+    AutotraderCycleRequest,
     AutotraderHaltRequest,
     AutotraderProtectRequest,
     AutotraderReconcileRequest,
+    AutotraderTicketRequest,
 )
 from app.broker.base import BrokerAdapter
 from app.broker.ctrader_execution import CTraderExecutionAdapter
@@ -37,6 +40,7 @@ from app.broker.models import Environment, ExecutionMode
 from app.broker.mt5 import MT5Adapter
 from app.config import Settings, settings
 from app.execution.authorisation import ExecutionAuthorisation
+from app.execution.autotrade import close_demo_position, run_cycle, submit_ticket
 from app.execution.control import DatabaseExecutionControl
 from app.execution.engine import ExecutionEngine, ManagementRules
 from app.db.database import SessionLocal
@@ -204,6 +208,11 @@ def _warnings(
             "Nothing is connected, so accounts and positions are empty rather "
             "than guessed."
         )
+    if not settings.ctrader_demo_autotrade_enabled:
+        notes.append(
+            "The signal-to-order driver is disabled (CTRADER_DEMO_AUTOTRADE_ENABLED "
+            "is false): a cycle will refuse, so no order can be generated."
+        )
     if halted:
         notes.append(
             "Trading is halted: new orders are refused, while protective "
@@ -365,8 +374,22 @@ def autotrader_status() -> dict:
             and authorisation.broker_order_capable,
             "protect": _RUNTIME.engine is not None,
             "reconcile": _RUNTIME.engine is not None,
-            # There is no entry path here by design: signals come from the
-            # strategy loop, never from a dashboard click.
+            # Entries never come from a dashboard click: a cycle evaluates the
+            # newest closed bar, and it is inert unless the separate
+            # CTRADER_DEMO_AUTOTRADE_ENABLED opt-in is set.
+            "cycle": bool(
+                _RUNTIME.engine is not None
+                and settings.ctrader_demo_autotrade_enabled
+            ),
+            # A manual demo ticket is the operator's own entry path.  It is
+            # offered only when the deployment has opted into demo order
+            # submission and an adapter is connected; it still goes through
+            # the authorisation gate and the whole risk gate.
+            "ticket": bool(
+                _RUNTIME.engine is not None
+                and settings.ctrader_demo_autotrade_enabled
+            ),
+            "close": _RUNTIME.engine is not None,
             "open_position": False,
         },
         "live_trading": {
@@ -379,6 +402,9 @@ def autotrader_status() -> dict:
             name: {
                 "permitted": authorisation.permits_broker(name),
                 "reason": authorisation.deny_reason(name),
+                "routed": authorisation.routes_broker(name),
+                "effective": authorisation.permits_broker(name)
+                and authorisation.routes_broker(name),
             }
             for name in ("mt5", "ctrader")
         },
@@ -386,8 +412,9 @@ def autotrader_status() -> dict:
             "The panel is read-only until the execution layer is enabled."
             if not authorisation.layer_enabled
             else (
-                "Control actions affect a demo broker account only. Entries come "
-                "from the strategy loop, never from this panel."
+                "Control actions affect a demo broker account only. A cycle "
+                "evaluates the newest closed bar and asks the strategy for a "
+                "signal; this panel never sets a side, price or volume."
             )
         ),
     }
@@ -484,10 +511,114 @@ def connect_autotrader() -> dict:
     }
 
 
+@router.post("/ticket")
+def autotrader_ticket(payload: AutotraderTicketRequest) -> dict:
+    """Send one deliberate **demo** market order with a protective stop.
+
+    Everything the strategy path relies on is enforced here too: the deployment
+    opt-in, ``ExecutionAuthorisation.require(DEMO)``, the kill switch, a
+    connected broker, and the complete risk gate (spread, daily loss, exposure,
+    duplicate protection, mandatory stop).  The request carries no volume and no
+    price: size is derived from the broker's equity and the broker's own quote
+    is used as the entry.
+    """
+
+    if not settings.ctrader_demo_autotrade_enabled:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "AUTOTRADE_DISABLED",
+                "message": (
+                    "CTRADER_DEMO_AUTOTRADE_ENABLED is false: this deployment may "
+                    "not submit demo orders."
+                ),
+            },
+        )
+    engine = _require_engine()
+    try:
+        _authorisation().require(engine.mode)
+    except BrokerError as exc:
+        raise _http_error(exc) from exc
+
+    result = submit_ticket(
+        engine,
+        symbol=payload.symbol,
+        side=payload.side,
+        stop_pips=payload.stop_pips,
+        reward_risk=payload.reward_risk,
+        confirmation=payload.confirmation,
+    )
+    if result.get("executed") and result.get("accepted"):
+        metrics.increment("demo_tickets_submitted")
+    return result
+
+
+@router.post("/close")
+def autotrader_close(payload: AutotraderCloseRequest) -> dict:
+    """Close one demo position.  Reducing exposure is never blocked by the
+    ticket opt-in, but it still needs the authorisation gate and a typed
+    confirmation."""
+
+    engine = _require_engine()
+    result = close_demo_position(
+        engine,
+        position_id=payload.position_id,
+        broker=payload.broker,
+        confirmation=payload.confirmation,
+    )
+    if result.get("executed"):
+        metrics.increment("demo_positions_closed")
+    return result
+
+
 @router.post("/disconnect")
 def disconnect_autotrader() -> dict:
     reset_runtime()
     return {"connected": [], "halted": False}
+
+
+@router.post("/cycle")
+def autotrader_cycle(payload: AutotraderCycleRequest | None = None) -> dict:
+    """Run one strategy cycle: newest closed bar -> at most one demo order.
+
+    The endpoint accepts no side, price or volume.  It is inert unless
+    ``CTRADER_DEMO_AUTOTRADE_ENABLED`` is true, a demo broker is connected and
+    the execution authorisation permits a demo order; every one of those is
+    checked again inside the cycle itself.
+    """
+
+    authorisation = _authorisation()
+    if not settings.ctrader_demo_autotrade_enabled:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "AUTOTRADE_DISABLED",
+                "message": (
+                    "CTRADER_DEMO_AUTOTRADE_ENABLED is false. The signal-to-order "
+                    "driver is a separate opt-in and is never enabled by market "
+                    "data or account monitoring."
+                ),
+            },
+        )
+    engine = _require_engine()
+    try:
+        authorisation.require(engine.mode)
+    except BrokerError as exc:
+        raise _http_error(exc) from exc
+
+    with SessionLocal() as session:
+        result = run_cycle(
+            engine,
+            session,
+            symbol=(payload.symbol if payload else None),
+            timeframe=(payload.timeframe if payload else None),
+            limit=(payload.limit if payload else None),
+        )
+    if result.get("executed"):
+        metrics.increment("autotrade_cycles_executed")
+    else:
+        metrics.increment("autotrade_cycles_skipped")
+    return result
 
 
 @router.post("/halt")

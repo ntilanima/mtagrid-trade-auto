@@ -192,7 +192,7 @@ def test_the_account_transport_reads_trader_and_resolves_currency():
     assert snapshot["broker"] == "Acme FX"
     assert snapshot["environment"] == "demo"
     assert snapshot["account"] == "****4567"
-    assert snapshot["equity"] is None
+    assert snapshot["equity"] == pytest.approx(12_345.67)
     assert snapshot["used_margin"] is None
     assert snapshot["free_margin"] is None
     assert snapshot["authentication"] == {"application": True, "account": True}
@@ -356,7 +356,7 @@ def test_a_successful_read_marks_the_account_verified():
     assert snapshot["last_sync"] == "2026-12-03T00:00:00+00:00"
     assert snapshot["balance"] == pytest.approx(12_345.67)
     assert snapshot["currency"] == "USD"
-    assert snapshot["equity"] is None
+    assert snapshot["equity"] == pytest.approx(12_345.67)
     assert stub.closed is True
 
     text = json.dumps(snapshot)

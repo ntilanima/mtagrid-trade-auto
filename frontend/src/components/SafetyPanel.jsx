@@ -67,7 +67,7 @@ export default function SafetyPanel({ status, error, loading, onRefresh }) {
             value={titleCase(status?.environment || '—').toUpperCase()}
             tone={status?.environment === 'production' ? 'violet' : 'neutral'}
           />
-          <Cell label="Mode" value={(status?.trading_mode || '—').toUpperCase()} tone="success" />
+          <Cell label="Research mode" value={(status?.trading_mode || '—').toUpperCase()} tone="success" />
           <Cell
             label="Live trading"
             value={liveAuthorised ? 'AUTHORISED' : 'LOCKED'}

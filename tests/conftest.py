@@ -43,6 +43,10 @@ os.environ.update(
         "MT5_SIMULATED": "true",
         "CTRADER_EXECUTION_ENABLED": "false",
         "CTRADER_EXECUTION_SIMULATED": "true",
+        # The manual/cycle demo order opt-in is pinned off for the same reason:
+        # a local .env that enables demo order submission must not change what
+        # the suite asserts.  Tests that need it turn it on explicitly.
+        "CTRADER_DEMO_AUTOTRADE_ENABLED": "false",
         "CTRADER_TRANSPORT_ENABLED": "false",
         # Authentication is exercised by dedicated tests that enable it with
         # monkeypatch; the general suite runs unauthenticated, as a local

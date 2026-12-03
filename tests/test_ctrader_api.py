@@ -14,6 +14,7 @@ import pytest
 
 from app.api import routes_ctrader
 from app.broker.ctrader_account import CTraderAccountMonitor
+from app.broker.errors import BrokerNotConfigured
 from app.config import Settings, settings
 from app.market_data.synthetic import generate_synthetic_candles
 
@@ -190,6 +191,7 @@ def test_verify_never_falls_back_to_synthetic_data(client, monkeypatch):
 def test_readiness_reports_every_gate_and_stays_blocked(client, monkeypatch):
     stub_monitor = monitor()
     monkeypatch.setattr(routes_ctrader, "get_account_monitor", lambda: stub_monitor)
+    monkeypatch.setattr(routes_ctrader, "_ORDERS_PROBE", None)
 
     body = client.get("/api/ctrader/readiness").json()
 
@@ -199,7 +201,46 @@ def test_readiness_reports_every_gate_and_stays_blocked(client, monkeypatch):
     assert body["gates"]["risk_limits_conservative"] is True
     assert "orders_scope_approved" in body["blocking"]
     assert "equity_verified" in body["blocking"]
-    assert "NOT authorised" in body["notice"]
+    # A configuration check is not a connection check, and the signal-to-order
+    # driver is its own opt-in: both must block a fresh process.
+    assert body["gates"]["orders_session_verified"] is False
+    assert "orders_session_verified" in body["blocking"]
+    assert body["gates"]["autotrade_enabled"] is False
+    assert "autotrade_enabled" in body["blocking"]
+    assert body["orders_session"] is None
+    assert "not authorised" in body["notice"]
+    assert "handshake" in body["notice"]
+
+
+def test_readiness_reports_routing_that_cannot_reach_ctrader(client, monkeypatch):
+    stub_monitor = monitor()
+    monkeypatch.setattr(routes_ctrader, "get_account_monitor", lambda: stub_monitor)
+    monkeypatch.setattr(routes_ctrader.settings, "broker_routing", "mt5_only")
+
+    body = client.get("/api/ctrader/readiness").json()
+
+    assert body["gates"]["routing_includes_ctrader"] is False
+    assert "routing_includes_ctrader" in body["blocking"]
+
+
+def test_a_handshake_that_cannot_run_is_reported_not_hidden(client, monkeypatch):
+    stub_monitor = monitor()
+    monkeypatch.setattr(routes_ctrader, "get_account_monitor", lambda: stub_monitor)
+    monkeypatch.setattr(routes_ctrader, "_ORDERS_PROBE", None)
+
+    class Refusing:
+        def __init__(self, *_args, **_kwargs):
+            raise BrokerNotConfigured("orders scope needs its own approval")
+
+    monkeypatch.setattr(routes_ctrader, "CTraderExecutionAdapter", Refusing)
+
+    body = client.post("/api/ctrader/handshake").json()
+
+    assert body["ok"] is False
+    assert body["orders_submitted"] == 0
+    assert "code" in body
+    readiness = client.get("/api/ctrader/readiness").json()
+    assert readiness["gates"]["orders_session_verified"] is False
 
 
 def test_the_status_endpoint_contains_no_credentials(client, monkeypatch):
@@ -223,3 +264,81 @@ def test_ctrader_endpoints_require_the_api_key_when_auth_is_on(client, monkeypat
 
     assert client.get("/api/ctrader/account").status_code == 401
     assert client.post("/api/ctrader/account/sync").status_code == 401
+
+
+def test_a_successful_handshake_verifies_the_account_gates(client, monkeypatch):
+    from app.broker.models import AccountInfo, Environment
+
+    class StubAdapter:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def connect(self):
+            return AccountInfo(
+                broker="ctrader",
+                account_id="1234567",
+                currency="USD",
+                balance=1000.0,
+                equity=1000.0,
+                leverage=30.0,
+                environment=Environment.DEMO,
+                is_demo=True,
+                equity_source="balance (no open positions)",
+            )
+
+        def positions(self):
+            return []
+
+        def pending_orders(self):
+            return []
+
+        def instruments(self):
+            return {"EURUSD": object(), "GBPUSD": object()}
+
+        def disconnect(self):
+            pass
+
+    class StubAuthorisation:
+        @classmethod
+        def from_settings(cls, _settings):
+            return cls()
+
+        def permits_broker(self, _broker):
+            return True
+
+        def deny_reason(self, _broker):
+            return "PERMITTED"
+
+    monkeypatch.setattr(routes_ctrader, "_ORDERS_PROBE", None)
+    monkeypatch.setattr(routes_ctrader, "CTraderExecutionAdapter", StubAdapter)
+    monkeypatch.setattr(routes_ctrader, "ExecutionAuthorisation", StubAuthorisation)
+    monkeypatch.setattr(routes_ctrader, "get_account_monitor", lambda: monitor())
+    monkeypatch.setattr(
+        routes_ctrader.settings, "ctrader_demo_autotrade_enabled", False
+    )
+    # Every other gate must be green for the driver opt-in to be the only
+    # remaining blocker.
+    monkeypatch.setattr(routes_ctrader.settings, "ctrader_execution_enabled", True)
+    monkeypatch.setattr(routes_ctrader.settings, "ctrader_api_approved", True)
+    monkeypatch.setattr(routes_ctrader.settings, "ctrader_is_demo", True)
+    monkeypatch.setattr(routes_ctrader.settings, "execution_layer_enabled", True)
+    monkeypatch.setattr(routes_ctrader.settings, "execution_environment", "demo")
+    monkeypatch.setattr(routes_ctrader.settings, "ctrader_execution_simulated", False)
+    monkeypatch.setattr(routes_ctrader.settings, "broker_routing", "ctrader_only")
+
+    body = client.post("/api/ctrader/handshake").json()
+    assert body["ok"] is True
+    assert body["orders_submitted"] == 0
+    assert body["positions"] == 0
+    assert body["account"]["account"].startswith("****")
+
+    readiness = client.get("/api/ctrader/readiness").json()
+    assert readiness["gates"]["orders_session_verified"] is True
+    assert readiness["gates"]["account_verified"] is True
+    assert readiness["gates"]["balance_verified"] is True
+    assert readiness["gates"]["currency_verified"] is True
+    assert readiness["gates"]["equity_verified"] is True
+    assert readiness["account_source"] == "orders-session"
+    # The separate driver opt-in is still the only blocker.
+    assert readiness["blocking"] == ["autotrade_enabled"]
+    assert readiness["ready"] is False

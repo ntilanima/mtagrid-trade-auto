@@ -17,6 +17,7 @@ from app.broker.ctrader_orders import (
     encode_new_order,
     lots_to_volume_units,
 )
+from app.broker.ctrader_protocol import CTraderProtocolError
 from app.broker.errors import BrokerNotConfigured, BrokerRejected, ExecutionDisabled
 from app.broker.models import (
     Environment,
@@ -425,10 +426,15 @@ def test_ctrader_order_encodes_volume_units_and_a_protective_stop():
     )
     payload = encode_new_order(request, account_id=42, symbol_id=7)
 
-    assert lots_to_volume_units(0.1) == 10
-    assert payload["volume"] == 10
-    assert payload["stopLoss"] == pytest.approx(1.0950)
-    assert payload["takeProfit"] == pytest.approx(1.1090)
+    # Volume is lots x the broker's lotSize (cents per lot), never lots x 100.
+    assert lots_to_volume_units(0.1, 10_000_000) == 1_000_000
+    assert payload["volume"] == 1_000_000
+    # A MARKET order carries relative stops: cTrader documents absolute
+    # stopLoss/takeProfit as unsupported for market orders.
+    assert "stopLoss" not in payload
+    assert payload["relativeStopLoss"] == 500
+    assert payload["relativeTakeProfit"] == 900
+    assert payload["timeInForce"] == "IMMEDIATE_OR_CANCEL"
     assert payload["symbolId"] == 7
     assert payload["ctidTraderAccountId"] == 42
     assert payload["orderType"] == "MARKET"
@@ -438,19 +444,30 @@ def test_ctrader_order_encodes_volume_units_and_a_protective_stop():
 def test_ctrader_execution_event_is_decoded():
     decoded = decode_execution_event(
         {
-            "executionReport": {
-                "executionType": "ORDER_FILLED",
+            "ctidTraderAccountId": 42,
+            "executionType": "ORDER_FILLED",
+            "position": {"positionId": 99},
+            "order": {
                 "orderId": 99,
-                "positionId": 99,
-                "volume": 10,
-                "executionPrice": 1.1001,
-                "order": {"tradeSide": "BUY"},
-            }
-        }
+                "clientOrderId": "sg-1",
+                "executedVolume": 1_000_000,
+            },
+            "deal": {"executionPrice": 1.1001},
+        },
+        lot_size_cents=10_000_000,
     )
     assert decoded["status"] is OrderStatus.FILLED
     assert decoded["filled_volume"] == pytest.approx(0.1)
     assert decoded["broker_order_id"] == "99"
+    assert decoded["average_price"] == pytest.approx(1.1001)
+    assert decoded["client_order_id"] == "sg-1"
+
+
+def test_ctrader_execution_event_without_the_report_wrapper_is_the_only_shape():
+    # The real message has no ``executionReport`` object; a payload that only
+    # carries one is not a protocol message and must be refused.
+    with pytest.raises(CTraderProtocolError):
+        decode_execution_event({"executionReport": {"executionType": "ORDER_FILLED"}})
 
 
 def test_ctrader_execution_adapter_needs_the_orders_approval():

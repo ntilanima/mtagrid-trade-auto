@@ -334,3 +334,60 @@ def test_restart_recovery_cannot_bypass_authorisation(clean_db):
     report = restarted.submit(make_signal())
     assert report.accepted is False
     assert report.rejections[0].code == "KILL_SWITCH"
+
+
+# routing -------------------------------------------------------------------
+def test_routing_excludes_an_otherwise_permitted_adapter(clean_db):
+    """Permission and routing are different facts and must not be conflated.
+
+    Under ``ctrader_only`` the engine would never target MT5, so a panel must
+    not advertise MT5 as usable even though the demo gate would permit it.
+    """
+
+    ctrader = ExecutionAuthorisation.from_settings(
+        make_config(
+            broker_routing="ctrader_only",
+            ctrader_execution_enabled=True,
+            ctrader_api_approved=True,
+        )
+    )
+    described = ctrader.describe()["brokers"]
+    assert described["ctrader"]["routed"] is True
+    assert described["ctrader"]["effective"] is True
+    assert described["mt5"]["routed"] is False
+    assert described["mt5"]["effective"] is False
+
+    mt5 = ExecutionAuthorisation.from_settings(make_config(broker_routing="mt5_only"))
+    described = mt5.describe()["brokers"]
+    assert described["mt5"]["routed"] is True
+    assert described["ctrader"]["routed"] is False
+    assert described["ctrader"]["effective"] is False
+
+    hybrid = ExecutionAuthorisation.from_settings(make_config(broker_routing="hybrid"))
+    described = hybrid.describe()["brokers"]
+    assert described["mt5"]["routed"] is True
+    assert described["ctrader"]["routed"] is True
+
+
+def test_describe_reports_whether_an_adapter_is_simulated(clean_db):
+    """A panel labelled cTrader "(SIM)" while it talks to a broker is a lie."""
+
+    real = ExecutionAuthorisation.from_settings(
+        make_config(
+            broker_routing="ctrader_only",
+            ctrader_execution_enabled=True,
+            ctrader_api_approved=True,
+            ctrader_execution_simulated=False,
+            mt5_simulated=True,
+        )
+    )
+    described = real.describe()["brokers"]
+    assert described["ctrader"]["simulated"] is False
+    assert described["mt5"]["simulated"] is True
+    # Both adapters simulated is the only case where the header may say so.
+    assert real.simulated_only is False
+
+    simulated = ExecutionAuthorisation.from_settings(
+        make_config(ctrader_execution_simulated=True, mt5_simulated=True)
+    )
+    assert simulated.simulated_only is True
