@@ -118,6 +118,31 @@ there leaves every panel stuck at `DATA: —` / "Loading…" with no server-side
 
 ---
 
+## 3b. Operator console (React)
+
+The repository ships a React 19 + Vite console in `frontend/`, served by the
+API at **`/app`**. The original single-file dashboard stays at **`/`**.
+
+```bash
+cd frontend && npm ci && npm run build   # writes frontend/dist
+cd .. && .venv/bin/uvicorn app.main:app --port 8000
+# open http://127.0.0.1:8000/app/
+```
+
+For development run `npm run dev` (port 5173, Vite proxies the API to :8000).
+
+Every figure on every page comes from the API; the console reports the server's
+verdict and enforces nothing itself. It never asks for a broker credential, and
+anything the backend does not serve is labelled `SAMPLE` or `NOT IMPLEMENTED`
+(the economic calendar is the only such page today). See
+[frontend/README.md](frontend/README.md) for the page-by-page data map.
+
+With `API_AUTH_ENABLED=true` the shell loads, `/api/*` answers `401`, and the
+console prompts for `X-API-Key`; the key is kept in `sessionStorage` and is never
+rendered into the page.
+
+---
+
 ## 4. Docker (PostgreSQL)
 
 ```bash
@@ -305,8 +330,9 @@ Blocked paths (`/orders`, `/execute`, `/live`, `/funding`, `/withdraw`, …) alw
 HTTP 403 with code `EXECUTION_UNAVAILABLE`.
 
 When `API_AUTH_ENABLED=true`, every `/api` route and every control action needs
-`X-API-Key` (or `Authorization: Bearer`). The probes above and `/static/*` stay
-public: they carry booleans and static assets, never account data.
+`X-API-Key` (or `Authorization: Bearer`). The probes above, `/static/*` and the
+console bundle at `/app/*` stay public: they carry booleans and static assets,
+never account data.
 
 ---
 
@@ -341,7 +367,7 @@ source .venv/bin/activate
 pytest
 ```
 
-372 tests. They cover indicator reference values and warm-up behaviour,
+377 tests. They cover indicator reference values and warm-up behaviour,
 no-look-ahead guarantees, data-quality detection, storage source-mixing
 protection and concurrent-sync safety, sizing maths, every risk-gate rule
 (daily/weekly/drawdown/streak/concentration/freshness), backtest determinism and

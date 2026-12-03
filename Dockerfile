@@ -1,11 +1,20 @@
 # MtaaGrid Auto — application image.
 #
-# Deliberate choices:
-#  * a slim, pinned Python base and a non-root user (no shell login);
-#  * dependencies installed from requirements.lock for a reproducible build;
-#  * a readiness probe against /ready, which fails when the database is
-#    unreachable or the kill-switch state cannot be read;
-#  * no secrets baked in: every credential arrives through the environment.
+# Stage 1 builds the React operator console with a pinned Node toolchain.
+# Stage 2 is the runtime: a slim Python base, a non-root user, locked Python
+# dependencies, and a readiness probe against /ready.
+#
+# No secret is baked into any layer: every credential arrives at runtime.
+
+# --- operator console ------------------------------------------------------
+FROM node:22-alpine AS console
+WORKDIR /console
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY frontend/ ./
+RUN npm run build
+
+# --- runtime ---------------------------------------------------------------
 FROM python:3.13-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -26,6 +35,7 @@ COPY dashboard ./dashboard
 COPY migrations ./migrations
 COPY alembic.ini ./
 COPY scripts ./scripts
+COPY --from=console /console/dist ./frontend/dist
 
 RUN chmod +x scripts/*.sh 2>/dev/null || true \
     && mkdir -p /app/var \

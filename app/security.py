@@ -92,10 +92,10 @@ def _is_public(path: str, config: Settings, method: str) -> bool:
         path.startswith("/docs") or path in ("/openapi.json", "/redoc")
     ):
         return True
-    # Static assets (the dashboard and the self-hosted chart library) carry no
-    # account data and must load before a key can be entered.  Everything under
-    # /api still requires one.
-    if path.startswith("/static/"):
+    # Static assets (the dashboard, the operator console bundle and the
+    # self-hosted chart library) carry no account data and must load before a
+    # key can be entered.  Everything under /api still requires one.
+    if path.startswith("/static/") or path == "/app" or path.startswith("/app/"):
         return True
     return False
 
@@ -330,6 +330,11 @@ _CSP = (
     "frame-ancestors 'none'"
 )
 
+#: The React console is a bundled module graph with no inline script, so it gets
+#: no ``'unsafe-inline'`` for scripts.  Only the legacy single-file dashboard
+#: needs that relaxation (it ships its JavaScript inline).
+_CSP_STRICT = _CSP.replace("script-src 'self' 'unsafe-inline'", "script-src 'self'")
+
 
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
     """Add the browser-hardening headers to every response."""
@@ -347,7 +352,8 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         )
         headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
         headers.setdefault("Cross-Origin-Resource-Policy", "same-origin")
-        headers.setdefault("Content-Security-Policy", _CSP)
+        csp = _CSP_STRICT if request.url.path.startswith("/app") else _CSP
+        headers.setdefault("Content-Security-Policy", csp)
         if request.url.path.startswith("/api"):
             headers.setdefault("Cache-Control", "no-store")
         forwarded = request.headers.get("x-forwarded-proto", "")

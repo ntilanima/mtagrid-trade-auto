@@ -36,11 +36,16 @@ browser ──HTTP(S)──► [auth | rate limit | body cap | headers | correla
 * Comparison is `hmac.compare_digest` against the current key and an optional
   previous key (rotation window); it never short-circuits.
 * Public paths: `/`, `/health`, `/healthz`, `/livez`, `/ready`, `/favicon.ico`,
-  `/static/*`, plus `/docs` when docs are enabled. They expose booleans and
-  static assets only.
+  `/static/*` and the console bundle under `/app/*`, plus `/docs` when docs are
+  enabled. They expose booleans and static assets only; the console holds no data
+  until it can present a key.
 * Failure responses are `401` with `AUTH_REQUIRED`/`AUTH_INVALID`; they never
   reveal whether a key exists or which part was wrong.
 * `APP_ENV=staging|production` **refuses to start** without authentication.
+
+**Browser handling of the key.** The console keeps it in `sessionStorage` for the
+current tab, sends it only to the same origin in `X-API-Key`, and never writes it
+into the DOM, a log or a URL. It is dropped when the tab closes.
 
 **Limitation (documented):** one shared key means no per-operator attribution.
 A multi-operator deployment needs an identity provider and an audit trail of

@@ -98,6 +98,10 @@ decision, demo-only, documented in `docs/EXECUTION.md`.
 
 ## 4. Build and start
 
+The image is built in two stages: a `node:22-alpine` stage runs `npm ci` and
+`npm run build` for the React console, then the Python stage copies the bundle to
+`/app/frontend/dist`, where FastAPI serves it at `/app`. Nothing else is needed.
+
 ```bash
 docker compose -f docker-compose.prod.yml build
 docker compose -f docker-compose.prod.yml up -d
@@ -123,8 +127,21 @@ sudo nginx -t && sudo systemctl reload nginx
 sudo certbot --nginx -d your.domain --redirect
 ```
 
-Verify from outside: `https://your.domain/` loads the dashboard, and
-`https://your.domain/api/status` returns `401` until the key is supplied.
+Verify from outside:
+
+* `https://your.domain/app/` loads the React operator console (static shell);
+* `https://your.domain/` loads the legacy dashboard;
+* `https://your.domain/api/status` returns `401` until the key is supplied;
+* paste the API key into the console prompt and the safety strip fills in.
+
+### Console without Docker (bare uvicorn)
+
+```bash
+cd /opt/mtaagrid/frontend && npm ci && npm run build   # needs Node 20+
+cd /opt/mtaagrid && .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+A missing build is not fatal: `/app` then returns a page telling you to build it.
 
 ---
 
@@ -217,6 +234,8 @@ docker compose -f docker-compose.prod.yml up -d --build
 - [ ] `TRADING_MODE=paper`, `LIVE_TRADING_ENABLED=false`, `EXECUTION_ENABLED=false`
 - [ ] `MT5_SIMULATED=true`, `CTRADER_EXECUTION_ENABLED=false`, `HYBRID_DUAL_EXECUTION=false`
 - [ ] `/ready` returns 200 from the host, 401/404 from the internet for `/api`
+- [ ] `/app/` renders the console and the safety strip shows `LIVE LOCKED`
+- [ ] the console prompt accepts the API key and shows real account figures
 - [ ] A backup exists and `restore_db.sh --verify` passes
 - [ ] ufw allows only 22/80/443
 - [ ] Containers restart after `sudo reboot`

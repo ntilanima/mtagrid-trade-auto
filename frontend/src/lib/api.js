@@ -1,0 +1,146 @@
+/**
+ * API client for the operator console.
+ *
+ * Rules this module enforces:
+ *  - every request is same-origin and goes through one wrapper, so the API key
+ *    and the correlation id are applied consistently;
+ *  - a `401` is surfaced as `AuthRequiredError` so the shell can ask for a key
+ *    instead of showing a broken page;
+ *  - nothing here fabricates market or account data. When the backend cannot
+ *    answer, the caller receives an error and the UI says so.
+ */
+
+const API_KEY_STORAGE = 'mtaagrid_api_key';
+
+export class AuthRequiredError extends Error {
+  constructor(message) {
+    super(message || 'A valid API key is required for this deployment.');
+    this.name = 'AuthRequiredError';
+  }
+}
+
+export class ApiError extends Error {
+  constructor(message, status, code) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export function getApiKey() {
+  try {
+    return sessionStorage.getItem(API_KEY_STORAGE) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function setApiKey(value) {
+  try {
+    if (value) sessionStorage.setItem(API_KEY_STORAGE, value.trim());
+    else sessionStorage.removeItem(API_KEY_STORAGE);
+  } catch {
+    /* storage can be blocked; the key then only lives for this request cycle */
+  }
+}
+
+export function clearApiKey() {
+  setApiKey('');
+}
+
+function detailMessage(body) {
+  const detail = body?.detail;
+  if (typeof detail === 'string') return detail;
+  if (detail && typeof detail === 'object') return detail.message || detail.code;
+  return body?.message || '';
+}
+
+async function request(path, options = {}) {
+  const headers = { Accept: 'application/json', ...(options.headers || {}) };
+  const key = getApiKey();
+  if (key) headers['X-API-Key'] = key;
+  if (options.body) headers['Content-Type'] = 'application/json';
+
+  let response;
+  try {
+    response = await fetch(path, { ...options, headers });
+  } catch (error) {
+    throw new ApiError(
+      `Cannot reach the server (${error.message}). Is uvicorn running?`,
+      0,
+      'NETWORK'
+    );
+  }
+
+  const text = await response.text();
+  let body = null;
+  try {
+    body = text ? JSON.parse(text) : null;
+  } catch {
+    body = { detail: text };
+  }
+
+  if (response.status === 401) {
+    throw new AuthRequiredError(detailMessage(body));
+  }
+  if (!response.ok) {
+    throw new ApiError(
+      detailMessage(body) || `${response.status} ${response.statusText}`,
+      response.status,
+      body?.detail?.code || body?.code
+    );
+  }
+  return body;
+}
+
+export const api = {
+  get: (path) => request(path),
+  post: (path, body) =>
+    request(path, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) }),
+};
+
+/* --- typed-ish endpoint helpers ------------------------------------------ */
+
+export const endpoints = {
+  meta: () => api.get('/api/meta'),
+  status: () => api.get('/api/status'),
+  health: () => api.get('/health'),
+  ready: () => api.get('/ready'),
+  metrics: () => api.get('/metrics'),
+  candles: (symbol, timeframe, limit = 300) =>
+    api.get(`/api/candles?symbol=${encodeURIComponent(symbol)}&timeframe=${timeframe}&limit=${limit}`),
+  indicators: (symbol, timeframe, limit = 300) =>
+    api.get(
+      `/api/analysis/indicators?symbol=${encodeURIComponent(symbol)}&timeframe=${timeframe}&limit=${limit}`
+    ),
+  scan: (symbols, timeframe, limit = 400) =>
+    api.post('/api/analysis/scan', { symbols, timeframe, limit }),
+  explain: (symbol, timeframe, limit = 400) =>
+    api.post('/api/ai/explain', { symbol, timeframe, limit }),
+  signals: (limit = 100) => api.get(`/api/signals?limit=${limit}`),
+  paperAccount: () => api.get('/api/paper/account'),
+  paperPositions: () => api.get('/api/paper/positions'),
+  paperTrades: (limit = 100) => api.get(`/api/paper/trades?limit=${limit}`),
+  paperPerformance: () => api.get('/api/paper/performance'),
+  paperTick: (symbol, timeframe) => api.post('/api/paper/tick', { symbol, timeframe, limit: 400 }),
+  paperReset: () => api.post('/api/paper/reset'),
+  autotrader: () => api.get('/api/autotrader'),
+  autotraderConnect: () => api.post('/api/autotrader/connect'),
+  autotraderDisconnect: () => api.post('/api/autotrader/disconnect'),
+  autotraderHalt: (reason) => api.post('/api/autotrader/halt', { reason }),
+  autotraderRelease: (confirmation) => api.post('/api/autotrader/release', { confirmation }),
+  autotraderProtect: (broker) => api.post('/api/autotrader/protect', broker ? { broker } : {}),
+  autotraderReconcile: (broker) => api.post('/api/autotrader/reconcile', broker ? { broker } : {}),
+  backtests: () => api.get('/api/backtests'),
+  backtest: (id) => api.get(`/api/backtests/${id}`),
+  runBacktest: (payload) => api.post('/api/backtests', payload),
+  performanceReport: () => api.get('/api/reports/performance'),
+  marketDataHealth: () => api.get('/api/market-data/health'),
+  marketDataQuality: (symbol, timeframe, limit = 500) =>
+    api.get(
+      `/api/market-data/quality?symbol=${encodeURIComponent(symbol)}&timeframe=${timeframe}&limit=${limit}`
+    ),
+  syncMarketData: (symbol, timeframe, limit = 300) =>
+    api.post('/api/market-data/sync', { symbol, timeframe, limit }),
+};

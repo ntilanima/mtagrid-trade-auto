@@ -18,3 +18,7 @@ htmlcov/
 .vscode/
 backups/
 *.sql.gz
+
+# frontend build artefacts (built by Vite / the Docker stage)
+frontend/node_modules/
+frontend/dist/

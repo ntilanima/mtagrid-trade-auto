@@ -1,0 +1,355 @@
+/**
+ * MtaaGrid Auto — operator console shell.
+ *
+ * Navigation, correlation with the backend's safety posture, and the API-key
+ * prompt live here. No page can act on the broker unless the server says the
+ * control is enabled, and the shell re-reads that verdict every 15 seconds.
+ */
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Activity,
+  Bell,
+  Bot,
+  Cable,
+  Calendar,
+  CandlestickChart,
+  ChevronLeft,
+  ChevronRight,
+  Cpu,
+  FlaskConical,
+  LayoutDashboard,
+  LineChart,
+  Lock,
+  Menu,
+  PieChart,
+  Radio,
+  ScrollText,
+  Settings as SettingsIcon,
+  ShieldAlert,
+  Wallet,
+  X,
+} from 'lucide-react';
+import SafetyPanel from './components/SafetyPanel.jsx';
+import { Badge, Button, Card, Modal, inputClass } from './components/ui.jsx';
+import { api, endpoints, setApiKey, clearApiKey } from './lib/api.js';
+import { useApi } from './lib/hooks.js';
+import { logEvent } from './lib/sessionLog.js';
+
+import Overview from './pages/Overview.jsx';
+import Intelligence from './pages/Intelligence.jsx';
+import LiveMarket from './pages/LiveMarket.jsx';
+import Signals from './pages/Signals.jsx';
+import Strategies from './pages/Strategies.jsx';
+import Automation from './pages/Automation.jsx';
+import Terminal from './pages/Terminal.jsx';
+import Brokers from './pages/Brokers.jsx';
+import Accounts from './pages/Accounts.jsx';
+import Risk from './pages/Risk.jsx';
+import Backtesting from './pages/Backtesting.jsx';
+import Analytics from './pages/Analytics.jsx';
+import CalendarPage from './pages/CalendarPage.jsx';
+import Notifications from './pages/Notifications.jsx';
+import Logs from './pages/Logs.jsx';
+import Settings from './pages/Settings.jsx';
+
+const NAV_ITEMS = [
+  { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+  { id: 'intelligence', label: 'Market Intelligence', icon: LineChart },
+  { id: 'live-market', label: 'Live Market', icon: Activity },
+  { id: 'signals', label: 'Trading Signals', icon: Radio },
+  { id: 'strategies', label: 'Strategy Center', icon: Cpu },
+  { id: 'automation', label: 'Automated Trading', icon: Bot },
+  { id: 'terminal', label: 'Trade Terminal', icon: CandlestickChart },
+  { id: 'brokers', label: 'Broker Connections', icon: Cable },
+  { id: 'accounts', label: 'Accounts', icon: Wallet },
+  { id: 'risk', label: 'Risk Management', icon: ShieldAlert },
+  { id: 'backtesting', label: 'Backtesting', icon: FlaskConical },
+  { id: 'analytics', label: 'Portfolio Analytics', icon: PieChart },
+  { id: 'calendar', label: 'Economic Calendar', icon: Calendar },
+  { id: 'notifications', label: 'Notifications', icon: Bell },
+  { id: 'logs', label: 'Activity & Audit Logs', icon: ScrollText },
+  { id: 'settings', label: 'Settings', icon: SettingsIcon },
+];
+
+export default function App() {
+  const [page, setPage] = useState('overview');
+  const [collapsed, setCollapsed] = useState(false);
+  const [mobileOpen, setMobileOpen] = useState(false);
+  const [toast, setToast] = useState(null);
+  const [keyDialog, setKeyDialog] = useState(false);
+  const [keyDraft, setKeyDraft] = useState('');
+
+  const status = useApi(() => endpoints.status(), [], { pollMs: 15000 });
+  const meta = useApi(() => endpoints.meta(), []);
+
+  const notify = useCallback((message, tone = 'info') => {
+    logEvent(tone === 'error' ? 'error' : 'console', message);
+    setToast({ message, tone, at: Date.now() });
+    window.clearTimeout(notify._timer);
+    notify._timer = window.setTimeout(() => setToast(null), 3600);
+  }, []);
+
+  const authRequired = status.authRequired || meta.authRequired;
+  useEffect(() => {
+    if (authRequired) setKeyDialog(true);
+  }, [authRequired]);
+
+  const wallet = useMemo(() => status.data?.paper?.account || null, [status.data]);
+  const halted = Boolean(status.data?.kill_switch?.halted);
+  const liveAuthorised = Boolean(status.data?.live_trading?.authorised);
+
+  const applyKey = async () => {
+    if (!keyDraft.trim()) return;
+    setApiKey(keyDraft.trim());
+    setKeyDialog(false);
+    setKeyDraft('');
+    await Promise.all([status.refresh(), meta.refresh()]);
+    notify('API key applied for this session');
+  };
+
+  const pageProps = {
+    status: status.data,
+    meta: meta.data,
+    refreshStatus: status.refresh,
+    notify,
+    navigate: setPage,
+    apiKeyPresent: !authRequired,
+  };
+
+  const renderPage = () => {
+    switch (page) {
+      case 'overview':
+        return <Overview {...pageProps} />;
+      case 'intelligence':
+        return <Intelligence {...pageProps} />;
+      case 'live-market':
+        return <LiveMarket {...pageProps} />;
+      case 'signals':
+        return <Signals {...pageProps} />;
+      case 'strategies':
+        return <Strategies {...pageProps} />;
+      case 'automation':
+        return <Automation {...pageProps} />;
+      case 'terminal':
+        return <Terminal {...pageProps} />;
+      case 'brokers':
+        return <Brokers {...pageProps} />;
+      case 'accounts':
+        return <Accounts {...pageProps} />;
+      case 'risk':
+        return <Risk {...pageProps} />;
+      case 'backtesting':
+        return <Backtesting {...pageProps} />;
+      case 'analytics':
+        return <Analytics {...pageProps} />;
+      case 'calendar':
+        return <CalendarPage {...pageProps} />;
+      case 'notifications':
+        return <Notifications {...pageProps} />;
+      case 'logs':
+        return <Logs {...pageProps} />;
+      case 'settings':
+        return <Settings {...pageProps} />;
+      default:
+        return <Overview {...pageProps} />;
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-[#090A0F] text-zinc-100 flex flex-col">
+      <header className="sticky top-0 z-30 h-14 bg-[#0D0F16]/95 backdrop-blur-md border-b border-[#1C202E] px-3 sm:px-5 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <button
+            type="button"
+            onClick={() => setMobileOpen((v) => !v)}
+            className="lg:hidden p-1.5 rounded-lg bg-[#151822] text-zinc-300 border border-[#24293B]"
+            aria-label="Toggle navigation"
+          >
+            {mobileOpen ? <X className="w-4 h-4" /> : <Menu className="w-4 h-4" />}
+          </button>
+          <div className="w-7 h-7 rounded-lg bg-violet-600/20 border border-violet-500/40 grid place-items-center text-violet-300 font-bold text-xs font-mono">
+            MG
+          </div>
+          <div className="min-w-0">
+            <div className="text-sm font-semibold leading-none truncate">MtaaGrid Auto</div>
+            <div className="text-[10px] text-zinc-500 font-mono mt-0.5 hidden sm:block">
+              {meta.data?.version ? `v${meta.data.version}` : 'operator console'} · hybrid FX
+            </div>
+          </div>
+          <div className="hidden md:flex items-center gap-1.5 ml-2">
+            <Badge variant={halted ? 'danger' : 'success'}>
+              {halted ? 'TRADING HALTED' : 'AUTOMATION READY'}
+            </Badge>
+            <Badge variant="warning">{liveAuthorised ? 'LIVE AUTHORISED' : 'LIVE LOCKED'}</Badge>
+            <Badge variant="purple">{(status.data?.trading_mode || 'paper').toUpperCase()}</Badge>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <div className="hidden sm:flex items-center gap-2 px-2.5 py-1 rounded-lg bg-[#131620] border border-[#252A3C] text-[11px] font-mono">
+            <Wallet className="w-3.5 h-3.5 text-violet-300" />
+            {wallet ? `${wallet.balance.toLocaleString('en-US', { maximumFractionDigits: 2 })} ${wallet.currency}` : '—'}
+          </div>
+          <button
+            type="button"
+            onClick={() => setPage('notifications')}
+            className="relative p-2 rounded-lg bg-[#131620] hover:bg-[#1B1F2D] border border-[#252A3C] text-zinc-300"
+            aria-label="Notifications"
+          >
+            <Bell className="w-4 h-4" />
+            {status.data?.notifications?.enabled ? (
+              <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-emerald-400" />
+            ) : null}
+          </button>
+          <button
+            type="button"
+            onClick={() => setPage('settings')}
+            className="p-2 rounded-lg bg-[#131620] hover:bg-[#1B1F2D] border border-[#252A3C] text-zinc-300"
+            aria-label="Settings"
+          >
+            <SettingsIcon className="w-4 h-4" />
+          </button>
+        </div>
+      </header>
+
+      <div className="flex-1 flex relative">
+        <aside
+          className={`hidden lg:flex flex-col shrink-0 bg-[#0B0D13] border-r border-[#1A1E2B] transition-all ${collapsed ? 'w-16' : 'w-60'}`}
+        >
+          <nav className="flex-1 py-3 px-2 space-y-0.5 overflow-y-auto">
+            {NAV_ITEMS.map((item) => {
+              const Icon = item.icon;
+              const active = page === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setPage(item.id)}
+                  title={collapsed ? item.label : undefined}
+                  className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium ${
+                    active
+                      ? 'bg-violet-600/20 text-violet-200 border border-violet-500/35'
+                      : 'text-zinc-400 hover:text-zinc-100 hover:bg-[#131620]'
+                  }`}
+                >
+                  <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-violet-400' : ''}`} />
+                  {collapsed ? null : <span className="truncate">{item.label}</span>}
+                </button>
+              );
+            })}
+          </nav>
+          <div className="p-2 border-t border-[#1A1E2B]">
+            <button
+              type="button"
+              onClick={() => setCollapsed((c) => !c)}
+              className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded-lg bg-[#12151E] hover:bg-[#191D29] text-zinc-400 text-xs"
+            >
+              {collapsed ? <ChevronRight className="w-4 h-4" /> : <><ChevronLeft className="w-4 h-4" /> <span>Collapse</span></>}
+            </button>
+          </div>
+        </aside>
+
+        {mobileOpen ? (
+          <div className="lg:hidden fixed inset-0 z-40 flex">
+            <div className="w-64 bg-[#0B0D13] border-r border-[#1E2230] p-3 space-y-1 overflow-y-auto">
+              <div className="flex items-center justify-between pb-2 mb-2 border-b border-[#1E2230]">
+                <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">Navigation</span>
+                <button type="button" onClick={() => setMobileOpen(false)} className="text-zinc-400" aria-label="Close navigation">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              {NAV_ITEMS.map((item) => {
+                const Icon = item.icon;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setPage(item.id);
+                      setMobileOpen(false);
+                    }}
+                    className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium ${
+                      page === item.id ? 'bg-violet-600/20 text-violet-200 border border-violet-500/35' : 'text-zinc-400'
+                    }`}
+                  >
+                    <Icon className="w-4 h-4" />
+                    {item.label}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="flex-1 bg-black/65" onClick={() => setMobileOpen(false)} />
+          </div>
+        ) : null}
+
+        <main className="flex-1 min-w-0 p-3 sm:p-5 space-y-5">
+          <SafetyPanel
+            status={status.data}
+            error={status.error}
+            loading={status.loading}
+            onRefresh={status.refresh}
+          />
+          {renderPage()}
+          <footer className="pt-4 border-t border-[#181C28] flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] text-zinc-500">
+            <span>
+              MtaaGrid Auto · research and paper trading. Every figure is served by the API; live execution is locked
+              server-side.
+            </span>
+            <span className="font-mono">
+              <Lock className="w-3 h-3 inline" /> live trading disabled ·{' '}
+              {status.data?.environment || 'unknown environment'}
+            </span>
+          </footer>
+        </main>
+      </div>
+
+      {toast ? (
+        <div className="fixed bottom-4 right-4 z-50 px-3.5 py-2.5 rounded-xl bg-[#151924] border border-violet-500/40 shadow-xl text-xs text-zinc-100 flex items-center gap-2 max-w-sm">
+          <span className={`w-2 h-2 rounded-full ${toast.tone === 'warning' ? 'bg-amber-400' : toast.tone === 'error' ? 'bg-rose-400' : 'bg-violet-400'}`} />
+          <span>{toast.message}</span>
+        </div>
+      ) : null}
+
+      <Modal
+        open={keyDialog}
+        title="API key required"
+        onClose={() => setKeyDialog(false)}
+      >
+        <div className="space-y-3">
+          <p>
+            This deployment requires <span className="font-mono">X-API-Key</span> authentication. The key is held only
+            in this browser tab&apos;s session storage and is sent with each request to the same origin.
+          </p>
+          <input
+            type="password"
+            value={keyDraft}
+            onChange={(event) => setKeyDraft(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') applyKey();
+            }}
+            placeholder="paste the API key"
+            className={inputClass}
+            autoFocus
+          />
+          <div className="flex justify-between gap-2">
+            <Button
+              variant="ghost"
+              onClick={() => {
+                clearApiKey();
+                setKeyDialog(false);
+              }}
+            >
+              Clear stored key
+            </Button>
+            <Button variant="primary" onClick={applyKey}>
+              Use key
+            </Button>
+          </div>
+          <p className="text-[11px] text-zinc-500">
+            Health and readiness probes stay public; every <span className="font-mono">/api</span> route does not.
+          </p>
+        </div>
+      </Modal>
+    </div>
+  );
+}

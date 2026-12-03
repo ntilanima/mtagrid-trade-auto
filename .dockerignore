@@ -9,6 +9,11 @@ __pycache__
 *.db-shm
 *.log
 .env
+.env.*
+!.env.example
 tests
 docs
 README.md
+backups
+**/node_modules
+frontend/dist

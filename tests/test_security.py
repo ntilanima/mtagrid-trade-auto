@@ -209,3 +209,15 @@ def test_no_secret_appears_in_a_public_response(client, monkeypatch):
         assert "SECRET-TOKEN" not in body, path
         assert "ct-secret" not in body, path
         assert "mt5-password" not in body, path
+
+
+def test_the_console_gets_a_stricter_script_csp_than_the_legacy_dashboard(client):
+    """The bundled console needs no inline script, so it must not be allowed one."""
+
+    console = client.get("/app")
+    console_csp = console.headers["Content-Security-Policy"]
+    assert "script-src 'self';" in console_csp
+    assert "script-src 'self' 'unsafe-inline'" not in console_csp
+
+    legacy_csp = client.get("/").headers["Content-Security-Policy"]
+    assert "script-src 'self' 'unsafe-inline'" in legacy_csp

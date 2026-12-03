@@ -12,13 +12,14 @@
 
 ```
 $ python -m pytest -q
-372 passed, 1 warning in 33.16s
+377 passed, 1 warning in 27.23s
 ```
 
-Baseline before remediation: **293 passed**. New coverage: **79 tests** across
+Baseline before remediation: **293 passed**. New coverage: **83 tests** across
 `test_security.py`, `test_authorisation.py`, `test_risk_limits.py`,
 `test_execution_control.py`, `test_notifications.py`, `test_system_endpoints.py`,
-`test_backtest_validation.py`, plus additions to `test_market_data.py`.
+`test_backtest_validation.py`, `test_console.py`, plus additions to
+`test_market_data.py`.
 
 Two pre-existing tests were updated (not weakened) because the remediation made
 their assumption obsolete — both changes are listed in §5.
@@ -259,6 +260,11 @@ uvicorn starts; take a backup first (see the runbook).
 4. The rate limiter and the execution engine are single-process; do not run
    multiple uvicorn workers.
 5. Slippage and swap are not modelled in the paper ledger.
+6. **The Docker image build was not verified here.** Pulling `node:22-alpine`
+   failed twice with a registry TLS handshake timeout (sandbox network), which
+   is an environment limitation, not a Dockerfile error: `docker compose config`
+   validates and the same `npm ci && npm run build` steps succeed locally.
+   Build it once on the target host before relying on it.
 6. MT5 native/bridge and the cTrader orders-scope transport remain unverified
    against real servers (by design: no live approvals were used).
 
@@ -286,6 +292,75 @@ uvicorn starts; take a backup first (see the runbook).
 5. Decide whether per-user authentication is required before multi-operator use.
 6. Re-verify the cTrader read-only transport when credentials next rotate
    (`python scripts/verify_ctrader.py`, read-only).
+
+---
+
+## 13. Operator console (React + Vite)
+
+### 13.1 What was built
+
+A React 19 + Vite console in `frontend/`, served by FastAPI at **`/app`**; the
+original single-file dashboard remains at **`/`** as a zero-build fallback.
+
+* 16 workspaces: Overview, Market intelligence, Live market, Signals, Strategy
+  centre, Automated trading, Trade terminal, Brokers, Accounts, Risk,
+  Backtesting, Analytics, Economic calendar, Notifications, Activity & audit,
+  Settings.
+* One `lib/api.js` wrapper: same-origin fetch, `X-API-Key` from
+  `sessionStorage`, typed errors, and `401 -> AuthRequiredError` so the shell can
+  prompt instead of showing a broken page.
+* `components/SafetyPanel.jsx` renders `/api/status` (environment, mode, live
+  authorisation, execution layer, kill switch, data freshness, risk policy). If
+  status cannot be read it says so and instructs the operator to treat the
+deployment as halted.
+* A candlestick chart drawn as SVG (exact OHLC, EMA overlays, entry/stop/target
+  lines) so no charting dependency can interpolate a price the API never sent.
+
+### 13.2 Deliberate omissions (the prototype had them; the backend does not)
+
+| Prototype element | Decision |
+|---|---|
+| Broker login / client-id / token fields | **Removed.** Credentials belong in the server environment; a browser form would either be fake or a secret leak. The page shows adapter status and says where credentials live. |
+| Strategy enable/disable toggles | **Removed.** The API has no route that changes strategy state; a toggle would lie. Implemented strategy and unimplemented concepts are separated explicitly. |
+| Editable risk limits | **Removed.** Risk limits are server config; the page reports them read-only and explains that loosening one is a reviewed code change. |
+| "Simulate signal" / "simulate tick" buttons that fabricate data | **Removed.** The real `/api/analysis/scan`, `/api/paper/tick` and `/api/backtests` are wired instead. |
+| Economic calendar with dates and forecasts | Kept as **static placeholders**, labelled `SAMPLE DATA`, because the backend has no calendar provider. |
+| Kill switch that only changes local state | **Replaced** with the persisted server switch (`POST /api/autotrader/halt` / `release`), gated on the server's `controls` flags and a typed confirmation. |
+
+### 13.3 Safety properties verified
+
+* Shell and static assets are public; every `/api` route still returns `401`
+  without a key (asserted by `tests/test_console.py`).
+* With `API_AUTH_ENABLED=true`, headless Chrome showed: key modal, fail-closed
+  banner before the key, key accepted, real data loaded, `API AUTH: REQUIRED`
+  displayed, **key absent from the DOM**, zero console errors.
+* Without auth, all 16 pages rendered (scripted click-through) with **zero console
+  errors**, and the safety strip showed the server's real posture
+  (`API AUTH: DISABLED (LOCAL DEV)`, `DATA: synthetic · SIMULATED`).
+* The console is served with a **stricter CSP** than the legacy dashboard:
+  `script-src 'self'` (no `unsafe-inline`) because the bundle contains no
+  inline script. A regression test asserts both policies.
+* The build is 868 KB on disk (241 KB gzip); `frontend/dist` and
+  `frontend/node_modules` are git-ignored and produced by the Docker Node stage.
+
+### 13.4 Files
+
+```
+frontend/package.json, package-lock.json, vite.config.js, tailwind.config.js,
+frontend/postcss.config.js, frontend/index.html, frontend/README.md
+frontend/src/main.jsx, App.jsx, index.css
+frontend/src/lib/{api,hooks,format,sessionLog}.js
+frontend/src/components/{ui,charts,SafetyPanel}.jsx
+frontend/src/pages/{Overview,Intelligence,LiveMarket,Signals,Strategies,Automation,
+  Terminal,Brokers,Accounts,Risk,Backtesting,Analytics,CalendarPage,Notifications,
+  Logs,Settings}.jsx
+tests/test_console.py
+```
+
+Modified for the console: `app/main.py` (mount `/app`, index entry), 
+`app/security.py` (`/app/*` public), `Dockerfile` (Node build stage), 
+`.dockerignore`, `.gitignore`, `README.md`, `docs/DEPLOYMENT_GUIDE.md`,
+`docs/SECURITY_MODEL.md`, `docs/OPERATIONS_RUNBOOK.md`.
 
 ---
 

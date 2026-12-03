@@ -33,6 +33,9 @@ from app.security import install_security_middleware
 logger = logging.getLogger(__name__)
 
 DASHBOARD_PATH = Path(__file__).resolve().parent.parent / "dashboard" / "index.html"
+#: Built operator console (Vite). Served at /app; the legacy dashboard stays at /
+#: so a deployment without a Node build still has a working UI.
+CONSOLE_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
 
 
 def create_app() -> FastAPI:
@@ -100,6 +103,29 @@ def create_app() -> FastAPI:
         "/static", StaticFiles(directory=DASHBOARD_PATH.parent), name="static"
     )
 
+    # The React operator console, when it has been built.  A missing build is
+    # not an error: the legacy dashboard at "/" still works and /app explains
+    # how to build the console.
+    if (CONSOLE_DIST / "index.html").is_file():
+        application.mount(
+            "/app", StaticFiles(directory=CONSOLE_DIST, html=True), name="console"
+        )
+    else:
+
+        @application.get("/app", response_class=HTMLResponse, include_in_schema=False)
+        def console_not_built() -> str:
+            return (
+                "<html><body style='font-family:system-ui;background:#090A0F;color:#e5e7eb;"
+                "padding:40px;max-width:640px;margin:auto'>"
+                "<h1 style='font-size:18px'>Operator console not built</h1>"
+                "<p>Run <code style='background:#161a24;padding:2px 6px;border-radius:4px'>"
+                "cd frontend &amp;&amp; npm ci &amp;&amp; npm run build</code> and restart the API."
+                "</p><p>The legacy dashboard is still available at <a style='color:#a78bfa' "
+                "href='/'>/</a>.</p>"
+                "<p style='color:#9ca3af;font-size:13px'>Nothing on this page can enable live "
+                "trading; the server enforces every restriction.</p></body></html>"
+            )
+
     application.include_router(routes_system.router)
     application.include_router(routes_market.router)
     application.include_router(routes_research.router)
@@ -154,6 +180,7 @@ def create_app() -> FastAPI:
         return {
             "app": settings.app_name,
             "docs": "/docs" if settings.docs_available else None,
+            "console": "/app",
             "dashboard": "/",
             "health": "/health",
             "ready": "/ready",

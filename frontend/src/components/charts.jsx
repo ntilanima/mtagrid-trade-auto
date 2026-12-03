@@ -1,0 +1,226 @@
+/** Charts. Every series comes from the caller; nothing here invents prices. */
+import { useMemo, useState } from 'react';
+import {
+  Area,
+  AreaChart,
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Cell,
+  Line,
+  LineChart,
+  ReferenceLine,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import { price as fmtPrice, shortTime } from '../lib/format.js';
+
+const TOOLTIP_STYLE = {
+  backgroundColor: '#12151E',
+  borderColor: '#272C3F',
+  fontSize: '12px',
+  color: '#F4F4F5',
+};
+
+/**
+ * Candlestick chart drawn as SVG.
+ *
+ * Candles need exact OHLC placement plus EMA overlays; a small deterministic
+ * SVG has no runtime charting dependency and cannot interpolate a price the
+ * backend never sent.
+ */
+export function CandlestickChart({ candles = [], overlays = {}, height = 260, digits = 5, entry, stop, target }) {
+  const [hover, setHover] = useState(null);
+  const data = candles.slice(-80);
+
+  const bounds = useMemo(() => {
+    if (!data.length) return null;
+    const values = [];
+    data.forEach((c) => {
+      values.push(c.high, c.low);
+      ['ema20', 'ema50', 'ema200'].forEach((key) => {
+        if (Number.isFinite(c[key])) values.push(c[key]);
+      });
+    });
+    const min = Math.min(...values);
+    const max = Math.max(...values);
+    const pad = (max - min || max * 0.001 || 0.0001) * 0.08;
+    return { min: min - pad, max: max + pad };
+  }, [data]);
+
+  if (!data.length || !bounds) {
+    return (
+      <div className="h-56 grid place-items-center text-xs text-zinc-500 border border-dashed border-[#252A3C] rounded-lg">
+        No candles available for this selection.
+      </div>
+    );
+  }
+
+  const width = 720;
+  const chartRight = 640;
+  const top = 16;
+  const bottom = height - 26;
+  const plot = bottom - top;
+  const step = (chartRight - 48) / Math.max(1, data.length);
+  const bodyWidth = Math.max(3, step * 0.55);
+  const y = (value) => bottom - ((value - bounds.min) / (bounds.max - bounds.min)) * plot;
+
+  const lineFor = (key) => {
+    const points = data
+      .map((c, i) => (Number.isFinite(c[key]) ? `${48 + i * step + step / 2},${y(c[key])}` : null))
+      .filter(Boolean)
+      .join(' ');
+    return points || null;
+  };
+
+  const active = hover != null ? data[hover] : data[data.length - 1];
+  const gridLines = Array.from({ length: 5 }, (_, i) => {
+    const value = bounds.max - (i / 4) * (bounds.max - bounds.min);
+    return { value, y: y(value) };
+  });
+
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 px-3 py-2 rounded-lg bg-[#0B0D12] border border-[#1C202E] text-[11px] font-mono">
+        <span className="text-zinc-400">
+          {shortTime(active.timestamp)} · O <strong className="text-zinc-200">{fmtPrice(active.open, digits)}</strong>
+        </span>
+        <span className="text-zinc-400">H <strong className="text-emerald-400">{fmtPrice(active.high, digits)}</strong></span>
+        <span className="text-zinc-400">L <strong className="text-rose-400">{fmtPrice(active.low, digits)}</strong></span>
+        <span className="text-zinc-400">C <strong className="text-violet-300">{fmtPrice(active.close, digits)}</strong></span>
+        <span className="text-zinc-500">hover the bars to inspect</span>
+      </div>
+
+      <div className="w-full overflow-x-auto bg-[#0B0D12] border border-[#1C202E] rounded-lg p-2">
+        <svg viewBox={`0 0 ${width} ${height}`} className="w-full min-w-[520px] select-none" role="img" aria-label="Candlestick chart">
+          {gridLines.map((line) => (
+            <g key={line.value}>
+              <line x1="44" y1={line.y} x2={chartRight} y2={line.y} stroke="#191D2A" strokeDasharray="3 3" />
+              <text x={chartRight + 6} y={line.y + 3} fill="#71717A" fontSize="9.5" fontFamily="monospace">
+                {fmtPrice(line.value, digits)}
+              </text>
+            </g>
+          ))}
+
+          {[entry, stop, target].map((level, index) => {
+            if (!Number.isFinite(Number(level))) return null;
+            const colour = index === 0 ? '#C4B5FD' : index === 1 ? '#FB7185' : '#34D399';
+            const label = index === 0 ? 'ENTRY' : index === 1 ? 'STOP' : 'TARGET';
+            return (
+              <g key={label}>
+                <line x1="44" y1={y(Number(level))} x2={chartRight} y2={y(Number(level))} stroke={colour} strokeWidth="1" strokeDasharray="6 3" opacity="0.8" />
+                <text x="48" y={y(Number(level)) - 3} fill={colour} fontSize="9" fontFamily="monospace">
+                  {label} {fmtPrice(level, digits)}
+                </text>
+              </g>
+            );
+          })}
+
+          {overlays.ema20 && lineFor('ema20') ? <polyline fill="none" stroke="#A78BFA" strokeWidth="1.5" points={lineFor('ema20')} /> : null}
+          {overlays.ema50 && lineFor('ema50') ? <polyline fill="none" stroke="#38BDF8" strokeWidth="1.5" points={lineFor('ema50')} /> : null}
+          {overlays.ema200 && lineFor('ema200') ? (
+            <polyline fill="none" stroke="#F59E0B" strokeWidth="1.5" strokeDasharray="4 2" points={lineFor('ema200')} />
+          ) : null}
+
+          {data.map((candle, index) => {
+            const cx = 48 + index * step + step / 2;
+            const bull = candle.close >= candle.open;
+            const colour = bull ? '#10B981' : '#F43F5E';
+            const topY = y(Math.max(candle.open, candle.close));
+            const bodyHeight = Math.max(2, Math.abs(y(Math.min(candle.open, candle.close)) - topY));
+            return (
+              <g key={candle.timestamp || index} onMouseEnter={() => setHover(index)} className="cursor-crosshair">
+                <rect x={cx - step / 2} y={top} width={step} height={plot} fill={hover === index ? 'rgba(139,92,246,0.08)' : 'transparent'} />
+                <line x1={cx} y1={y(candle.high)} x2={cx} y2={y(candle.low)} stroke={colour} strokeWidth="1.2" />
+                <rect x={cx - bodyWidth / 2} y={topY} width={bodyWidth} height={bodyHeight} fill={colour} rx="1" />
+              </g>
+            );
+          })}
+
+          {[0, Math.floor(data.length / 2), data.length - 1].map((index) => (
+            <text key={index} x={48 + index * step + step / 2} y={height - 8} textAnchor="middle" fill="#9CA3AF" fontSize="9.5" fontFamily="monospace">
+              {shortTime(data[index].timestamp)}
+            </text>
+          ))}
+        </svg>
+      </div>
+
+      <div className="flex flex-wrap gap-3 text-[10px] text-zinc-500 font-mono">
+        <span className="text-violet-400">— EMA20</span>
+        <span className="text-sky-400">— EMA50</span>
+        <span className="text-amber-400">-- EMA200</span>
+        <span>candles: {data.length} shown of {candles.length}</span>
+      </div>
+    </div>
+  );
+}
+
+export function EquityArea({ data, dataKey = 'equity', colour = '#8B5CF6', height = 200 }) {
+  if (!data?.length) {
+    return <div className="h-48 grid place-items-center text-xs text-zinc-500">No equity history yet.</div>;
+  }
+  return (
+    <div style={{ height }} className="w-full">
+      <ResponsiveContainer width="100%" height="100%">
+        <AreaChart data={data}>
+          <defs>
+            <linearGradient id={`grad-${dataKey}`} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="5%" stopColor={colour} stopOpacity={0.35} />
+              <stop offset="95%" stopColor={colour} stopOpacity={0} />
+            </linearGradient>
+          </defs>
+          <CartesianGrid strokeDasharray="3 3" stroke="#1C202E" />
+          <XAxis dataKey="label" stroke="#71717A" fontSize={10} />
+          <YAxis stroke="#71717A" fontSize={10} domain={['auto', 'auto']} width={64} />
+          <Tooltip contentStyle={TOOLTIP_STYLE} />
+          <Area type="monotone" dataKey={dataKey} stroke={colour} strokeWidth={2} fill={`url(#grad-${dataKey})`} />
+        </AreaChart>
+      </ResponsiveContainer>
+    </div>
+  );
+}
+
+export function SignedBars({ data, dataKey = 'value', labelKey = 'label', height = 200 }) {
+  if (!data?.length) {
+    return <div className="h-48 grid place-items-center text-xs text-zinc-500">No daily P&amp;L yet.</div>;
+  }
+  return (
+    <div style={{ height }} className="w-full">
+      <ResponsiveContainer width="100%" height="100%">
+        <BarChart data={data}>
+          <CartesianGrid strokeDasharray="3 3" stroke="#1C202E" />
+          <XAxis dataKey={labelKey} stroke="#71717A" fontSize={10} />
+          <YAxis stroke="#71717A" fontSize={10} width={56} />
+          <Tooltip contentStyle={TOOLTIP_STYLE} />
+          <ReferenceLine y={0} stroke="#3F3F46" />
+          <Bar dataKey={dataKey} radius={[3, 3, 0, 0]}>
+            {data.map((entry, index) => (
+              <Cell key={index} fill={Number(entry[dataKey]) >= 0 ? '#10B981' : '#F43F5E'} />
+            ))}
+          </Bar>
+        </BarChart>
+      </ResponsiveContainer>
+    </div>
+  );
+}
+
+export function SimpleLine({ data, dataKey, labelKey = 'label', colour = '#38BDF8', height = 200 }) {
+  if (!data?.length) {
+    return <div className="h-48 grid place-items-center text-xs text-zinc-500">No series to plot.</div>;
+  }
+  return (
+    <div style={{ height }} className="w-full">
+      <ResponsiveContainer width="100%" height="100%">
+        <LineChart data={data}>
+          <CartesianGrid strokeDasharray="3 3" stroke="#1C202E" />
+          <XAxis dataKey={labelKey} stroke="#71717A" fontSize={10} />
+          <YAxis stroke="#71717A" fontSize={10} width={56} domain={['auto', 'auto']} />
+          <Tooltip contentStyle={TOOLTIP_STYLE} />
+          <Line type="monotone" dataKey={dataKey} stroke={colour} strokeWidth={2} dot={false} />
+        </LineChart>
+      </ResponsiveContainer>
+    </div>
+  );
+}
