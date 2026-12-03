@@ -26,12 +26,16 @@ into an audited `rejected` ledger row and a `RiskLimitBreached`.
 | Risk per trade | `RISK_PER_TRADE_PCT=0.25` | budget = equity × pct; `planned_loss ≤ budget` or reject |
 | Daily loss limit | `DAILY_LOSS_LIMIT_PCT=1.0` | realised P&L vs day opening balance (broker-reconciled) |
 | Weekly loss limit | `WEEKLY_LOSS_LIMIT_PCT=3.0` | realised P&L since Monday, from the daily ledger rows |
+| Monthly loss limit | `MONTHLY_LOSS_LIMIT_PCT=8.0` | realised P&L since the 1st of the month |
 | Max drawdown | `MAX_DRAWDOWN_PCT=10.0` | equity vs high-water mark (daily peak ∪ weekly peak) |
 | Consecutive losses | `MAX_CONSECUTIVE_LOSSES=4` | closed positions in a row with negative realised P&L |
 | Max daily trades | `MAX_DAILY_TRADES=6` | durable counter (`execution_control`), survives restart |
 | Max open positions | `MAX_OPEN_POSITIONS=3` | broker/paper positions |
 | Max open risk | `MAX_OPEN_RISK_PCT=1.0` | Σ planned loss of open positions + new ≤ equity × pct |
 | Currency concentration | `MAX_POSITIONS_PER_CURRENCY=2` | count of open symbols sharing base/quote |
+| Positions per symbol | `MAX_POSITIONS_PER_SYMBOL=1` | count of open positions on the same instrument |
+| Trading session | `sessions.enforce` (default **off**) | optional UTC window + session + weekday filter |
+| Missing candles | `market_data.missing_candle_policy` (default `report`) | `block` refuses entries while a gap exists |
 | Min reward:risk | `MIN_REWARD_RISK=1.5` | target distance / stop distance |
 | Spread allowance | `MAX_SPREAD_PIPS=2.0` | executable quote spread |
 | Bar freshness | `MAX_DATA_AGE_MULTIPLE=3.0` | newest bar age ≤ 3 × timeframe |
@@ -82,6 +86,21 @@ can lose, **including** spread and round-trip commission. Open risk uses
   separate, explicitly authorised action.
 
 ---
+
+## 3b. Runtime-configurable vs deployment-fixed
+
+Every limit above is editable in **Settings → Risk management** (and sessions /
+market data in their own tabs). Validation is server-side and cross-field:
+
+* `daily ≤ weekly ≤ monthly`;
+* `risk per trade ≤ total open risk`;
+* `min R:R ≤ strategy reward target` (otherwise every signal would be rejected).
+
+What is **not** editable, in any tab or any request body: trading mode, the
+execution layer, live authorisation, dual execution, credentials, account
+balances. The deployment remains the ceiling and a runtime value can only
+restrict behaviour. A restriction switch (`restrictions.paused`) and the kill
+switch can stop orders; nothing in the console can start them.
 
 ## 4. Data-integrity precondition
 

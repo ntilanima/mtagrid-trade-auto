@@ -135,9 +135,30 @@ is absent, and the adapters refuse a live account.
 * `execution_control` — who/when the switch moved, and the day's trade count.
 * `tracked_positions` / `broker_daily_state` — broker truth for P&L and drawdown.
 * `signals` — every evaluated setup with the gate verdict and the data source.
+* `settings_audit` — every runtime-settings change (accepted **and** rejected):
+  group, redacted old/new values, actor, source, validation result, timestamp.
+  Secrets are never part of the settings document, so they cannot appear here.
 * Structured logs with `X-Request-ID`, `event`, `broker`, `client_order_id`.
 
 ---
+
+## 7b. Runtime settings surface
+
+`/api/settings` lets an operator change behaviour without editing `.env`. It is
+protected by the same authentication and rate limiter as every other `/api`
+route, and constrained by design:
+
+* the schema contains **no** execution-enabling field and **no** credential;
+* two independent validations run server-side (typed bounds, then cross-group
+  rules), so a caller that bypasses the browser still cannot store an unsafe
+  value;
+* a request naming a safety key is rejected with `UNKNOWN_SETTING`;
+* routing may only target a broker the deployment already authorises;
+* every attempt is audited, and a rejected attempt is audited too;
+* a stored group that fails validation on load falls back to defaults, logs and
+  audits the rejection — it never half-applies;
+* the execution tab's group is named `restrictions` so its URL cannot collide
+  with the forbidden-path guard for order/execution routes.
 
 ## 8. Known gaps
 
