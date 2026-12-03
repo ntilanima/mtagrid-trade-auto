@@ -183,11 +183,12 @@ def status_summary(db: Session = Depends(get_db)) -> dict:
     try:
         paper = PaperTradingService(db, settings)
         account = paper.account_summary()
-        week_pnl, peak_equity, streak = paper._risk_history(paper.get_account())
+        week_pnl, month_pnl, peak_equity, streak = paper._risk_history(paper.get_account())
         paper_summary = {
             "available": True,
             "account": account,
             "week_realised_pnl": week_pnl,
+            "month_realised_pnl": month_pnl,
             "peak_equity": peak_equity,
             "consecutive_losses": streak,
         }

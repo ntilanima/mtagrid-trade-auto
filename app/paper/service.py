@@ -27,7 +27,7 @@ from app.risk.sizing import quote_to_account_rate
 from app.observability import metrics
 from app.observability.notifications import notify
 from app.services.analysis import persist_signal
-from app.strategies import EmaTrendStrategy
+from app.strategies.factory import build_strategy
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +49,7 @@ class PaperTradingService:
         self.session = session
         self.config = config or settings
         self.market = MarketDataService(session, self.config, provider)
-        self.strategy = EmaTrendStrategy()
+        self.strategy = build_strategy()
 
     # --- account -------------------------------------------------------
     def get_account(self) -> PaperAccount:
@@ -127,7 +127,9 @@ class PaperTradingService:
         account: PaperAccount,
         spread_pips: float,
         *,
+        symbol: str | None = None,
         bar_age_minutes: float | None = None,
+        data_gap_count: int | None = None,
     ) -> RiskContext:
         start_of_day = datetime.now(timezone.utc).replace(
             hour=0, minute=0, second=0, microsecond=0
@@ -145,7 +147,24 @@ class PaperTradingService:
             )
         ).scalar_one()
         positions = self.open_positions(account)
-        week_pnl, peak_equity, streak = self._risk_history(account)
+        week_pnl, month_pnl, peak_equity, streak = self._risk_history(account)
+
+        session_ok: bool | None = None
+        session_reason = ""
+        block_on_gaps = False
+        try:
+            from app.runtime_config.service import runtime
+
+            session_ok, session_reason = runtime.session_ok()
+            block_on_gaps = runtime.market_data().missing_candle_policy == "block"
+        except Exception:  # pragma: no cover - settings store unavailable
+            session_ok = None
+
+        symbol_open = (
+            sum(1 for position in positions if position.symbol == symbol)
+            if symbol is not None
+            else None
+        )
         return RiskContext(
             equity=self.equity(account),
             starting_balance=float(account.starting_balance),
@@ -156,25 +175,32 @@ class PaperTradingService:
             symbol_has_open_position=False,
             spread_pips=spread_pips,
             week_realized_pnl=week_pnl,
+            month_realized_pnl=month_pnl,
             peak_equity=peak_equity,
             consecutive_losses=streak,
             bar_age_minutes=bar_age_minutes,
             open_symbols=tuple(position.symbol for position in positions),
+            symbol_open_count=symbol_open,
+            session_ok=session_ok,
+            session_reason=session_reason,
+            data_gap_count=data_gap_count,
+            block_on_data_gaps=block_on_gaps,
         )
 
     def _risk_history(
         self, account: PaperAccount
-    ) -> tuple[float, float, int]:
-        """Weekly realised P&L, equity high-water mark and the loss streak.
+    ) -> tuple[float, float, float, int]:
+        """Weekly and monthly realised P&L, equity high-water mark, loss streak.
 
-        All three are derived from the paper ledger itself, so a restart cannot
-        reset them: the trades are the record.
+        All of them are derived from the paper ledger itself, so a restart
+        cannot reset them: the trades are the record.
         """
 
         start_of_week = datetime.now(timezone.utc).replace(
             hour=0, minute=0, second=0, microsecond=0
         )
         start_of_week -= timedelta(days=start_of_week.weekday())
+        start_of_month = start_of_week.replace(day=1)
         trades = list(
             self.session.execute(
                 select(PaperTrade)
@@ -190,6 +216,14 @@ class PaperTradingService:
             ),
             2,
         )
+        month_pnl = round(
+            sum(
+                float(trade.pnl)
+                for trade in trades
+                if _utc(trade.closed_at) >= start_of_month
+            ),
+            2,
+        )
         running = float(account.starting_balance)
         peak = running
         for trade in trades:
@@ -202,7 +236,7 @@ class PaperTradingService:
                 streak += 1
             else:
                 break
-        return week_pnl, round(peak, 2), streak
+        return week_pnl, month_pnl, round(peak, 2), streak
 
     # --- lifecycle -----------------------------------------------------
     def _close_position(
@@ -304,9 +338,16 @@ class PaperTradingService:
                 )
         return closed
 
-    def tick(self, symbol: str, timeframe: str, limit: int = 400) -> dict:
+    def tick(self, symbol: str, timeframe: str, limit: int | None = None) -> dict:
         symbol = normalise_symbol(symbol)
         timeframe = normalise_timeframe(timeframe)
+        if limit is None:
+            try:
+                from app.runtime_config.service import runtime
+
+                limit = runtime.market_data().history_bars
+            except Exception:  # pragma: no cover - settings store unavailable
+                limit = 400
         bundle = self.market.get_candles(symbol, timeframe, limit=limit)
         frame = bundle.frame
         account = self.get_account()
@@ -332,7 +373,11 @@ class PaperTradingService:
                 else float(bundle.quality.get("last_bar_age_minutes") or 0.0)
             )
             context = self._day_context(
-                account, spread_pips, bar_age_minutes=bar_age_minutes
+                account,
+                spread_pips,
+                symbol=symbol,
+                bar_age_minutes=bar_age_minutes,
+                data_gap_count=int(bundle.quality.get("missing_bars") or 0),
             )
             context = RiskContext(
                 equity=context.equity,
@@ -347,10 +392,16 @@ class PaperTradingService:
                 ),
                 spread_pips=spread_pips,
                 week_realized_pnl=context.week_realized_pnl,
+                month_realized_pnl=context.month_realized_pnl,
                 peak_equity=context.peak_equity,
                 consecutive_losses=context.consecutive_losses,
                 bar_age_minutes=context.bar_age_minutes,
                 open_symbols=context.open_symbols,
+                symbol_open_count=context.symbol_open_count,
+                session_ok=context.session_ok,
+                session_reason=context.session_reason,
+                data_gap_count=context.data_gap_count,
+                block_on_data_gaps=context.block_on_data_gaps,
             )
             # The fill is modelled at the latest close +/- half spread, so the
             # gate sizes the position against that price: the stop distance (and

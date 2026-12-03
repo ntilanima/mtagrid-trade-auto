@@ -330,6 +330,35 @@ class PositionTracker:
         finally:
             session.close()
 
+    def month_to_date(self, broker: str, now: datetime | None = None) -> dict[str, Any] | None:
+        """Realised P&L since the first day of the current calendar month."""
+
+        moment = now or datetime.now(timezone.utc)
+        today = moment.date()
+        first = today.replace(day=1)
+        session = self._session()
+        try:
+            rows = list(
+                session.execute(
+                    select(BrokerDailyState)
+                    .where(
+                        BrokerDailyState.broker == broker,
+                        BrokerDailyState.day >= first,
+                        BrokerDailyState.day <= today,
+                    )
+                    .order_by(BrokerDailyState.day)
+                ).scalars()
+            )
+            if not rows:
+                return None
+            return {
+                "month_start": first.isoformat(),
+                "opening_balance": round(float(rows[0].opening_balance), 2),
+                "realised_pnl": round(sum(float(row.realised_pnl or 0.0) for row in rows), 2),
+            }
+        finally:
+            session.close()
+
     def consecutive_losses(self, broker: str, limit: int = 20) -> int:
         """How many of the most recently closed positions lost money in a row."""
 

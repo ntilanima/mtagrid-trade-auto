@@ -144,6 +144,26 @@ With `API_AUTH_ENABLED=true` the shell loads, `/api/*` answers `401`, and the
 console prompts for `X-API-Key`; the key is kept in `sessionStorage` and is never
 rendered into the page.
 
+### Settings centre
+
+**Settings** in the console is a 12-tab configuration centre backed by a
+server-side runtime configuration service:
+
+General · Broker connections · Account management · Trading mode · Broker routing ·
+Risk management · Strategy configuration · Market data · Trading sessions ·
+Execution permissions · Notifications · Security & audit
+
+* Every value is validated and persisted by the API (`/api/settings`), never by
+  editing Python or `.env`.
+* The deployment remains the ceiling: trading mode, execution/live flags, dual
+  execution and credentials are read-only, and a runtime value can only
+  **restrict** behaviour.
+* Changes are audited (redacted old/new values, actor, result) and appear under
+  **Security & audit**.
+* See [docs/SETTINGS_USER_GUIDE.md](docs/SETTINGS_USER_GUIDE.md) for each tab and
+  [docs/FRONTEND_SETTINGS_IMPLEMENTATION.md](docs/FRONTEND_SETTINGS_IMPLEMENTATION.md)
+  for the API, schema and limits.
+
 ---
 
 ## 4. Docker (PostgreSQL)
@@ -424,6 +444,9 @@ recovery).
 | [docs/TRADING_RISK_POLICY.md](docs/TRADING_RISK_POLICY.md) | every money limit the code enforces, sizing maths, kill-switch semantics |
 | [docs/BROKER_ADAPTER_STATUS.md](docs/BROKER_ADAPTER_STATUS.md) | per-broker capability matrix, what is simulated vs verified |
 | [docs/BACKTEST_VALIDATION.md](docs/BACKTEST_VALIDATION.md) | what the backtester guarantees, its limitations, and what would be required before any profitability claim |
+| [docs/FRONTEND_SETTINGS_AUDIT.md](docs/FRONTEND_SETTINGS_AUDIT.md) | what was configurable before this upgrade, the gaps and the design decisions |
+| [docs/FRONTEND_SETTINGS_IMPLEMENTATION.md](docs/FRONTEND_SETTINGS_IMPLEMENTATION.md) | settings service, API, migration, validation rules, tests, restart/reconnect matrix |
+| [docs/SETTINGS_USER_GUIDE.md](docs/SETTINGS_USER_GUIDE.md) | how to operate every settings tab |
 | [docs/DEPLOYMENT_GUIDE.md](docs/DEPLOYMENT_GUIDE.md) | Ubuntu VPS, Docker Compose, TLS, firewall, backups, upgrades |
 | [docs/OPERATIONS_RUNBOOK.md](docs/OPERATIONS_RUNBOOK.md) | daily checks, emergency stop, triage, restore, incidents |
 

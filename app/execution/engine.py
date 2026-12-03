@@ -571,6 +571,42 @@ class ExecutionEngine:
                 halted=True,
             )
 
+        # Runtime restrictions.  These can only stop orders, never start them.
+        try:
+            from app.runtime_config.service import runtime
+
+            if runtime.execution_paused():
+                return ExecutionReport(
+                    accepted=False,
+                    mode=self.mode.value,
+                    rejections=(
+                        BrokerRejection(
+                            "*",
+                            "EXECUTION_PAUSED",
+                            "order submission is paused by the runtime settings",
+                        ),
+                    ),
+                    halted=True,
+                )
+            if runtime.routing().mode == "research_only":
+                return ExecutionReport(
+                    accepted=False,
+                    mode=self.mode.value,
+                    rejections=(
+                        BrokerRejection(
+                            "*",
+                            "RESEARCH_ONLY",
+                            "routing is set to research_only: no broker order will be sent",
+                        ),
+                    ),
+                    halted=False,
+                )
+        except Exception:  # pragma: no cover - settings store unavailable
+            logger.warning(
+                "Runtime restrictions could not be read; the deployment gates still apply",
+                extra={"event": "settings_unavailable_at_submit"},
+            )
+
         self.authorisation.require(self.mode)
 
         results: list[OrderResult] = []
@@ -886,6 +922,22 @@ class ExecutionEngine:
             realised = float(self._realised_pnl(adapter.name))
 
         positions = adapter.positions()
+        month_realised: float | None = None
+        if self.tracker is not None:
+            month = self.tracker.month_to_date(adapter.name)
+            if month is not None:
+                month_realised = float(month["realised_pnl"])
+
+        session_ok: bool | None = None
+        session_reason = ""
+        try:
+            from app.runtime_config.service import runtime
+
+            session_ok, session_reason = runtime.session_ok()
+        except Exception:  # pragma: no cover - defaults keep the previous behaviour
+            session_ok = None
+
+        symbol_open = sum(1 for position in positions if position.symbol == symbol)
         quote_time = quote.time
         if quote_time.tzinfo is None:  # pragma: no cover - defensive
             quote_time = quote_time.replace(tzinfo=timezone.utc)
@@ -903,10 +955,14 @@ class ExecutionEngine:
             symbol_has_open_position=bool(adapter.positions_for(symbol)),
             spread_pips=quote.spread_pips(spec),
             week_realized_pnl=week_realised,
+            month_realized_pnl=month_realised,
             peak_equity=peak_equity,
             consecutive_losses=consecutive,
             quote_age_minutes=quote_age,
             open_symbols=tuple(position.symbol for position in positions),
+            symbol_open_count=symbol_open,
+            session_ok=session_ok,
+            session_reason=session_reason,
         )
 
     def _open_risk(self, adapter: BrokerAdapter) -> float:

@@ -41,8 +41,19 @@ class RiskContext:
     week_realized_pnl: float | None = None
     #: Account equity high-water mark, for the drawdown circuit breaker.
     peak_equity: float | None = None
+    #: Realised P&L for the current calendar month, from the same ledger.
+    month_realized_pnl: float | None = None
     #: Consecutive realised losses, most recent first.
     consecutive_losses: int | None = None
+    #: How many positions are already open on this symbol.  When provided it
+    #: replaces the legacy boolean duplicate check with a configurable cap.
+    symbol_open_count: int | None = None
+    #: Result of the optional trading-session filter (None = not evaluated).
+    session_ok: bool | None = None
+    session_reason: str = ""
+    #: Missing-candle count behind the signal, and whether policy blocks on it.
+    data_gap_count: int | None = None
+    block_on_data_gaps: bool = False
     #: Age of the newest closed bar behind the signal, in minutes.
     bar_age_minutes: float | None = None
     #: Age of the executable quote handed to the gate, in minutes.
@@ -185,6 +196,16 @@ def evaluate_signal(
             drawdown_pct < cfg.max_drawdown_pct,
             f"Drawdown {drawdown_pct:.2f}% reached the {cfg.max_drawdown_pct:.2f}% limit",
         )
+    if context.month_realized_pnl is not None:
+        month_limit = context.starting_balance * cfg.monthly_loss_limit_pct / 100.0
+        check(
+            "MONTHLY_LOSS_LIMIT",
+            context.month_realized_pnl > -month_limit,
+            (
+                f"Monthly loss limit reached ({context.month_realized_pnl:.2f} vs "
+                f"-{month_limit:.2f})"
+            ),
+        )
     if context.consecutive_losses is not None:
         check(
             "CONSECUTIVE_LOSSES",
@@ -203,6 +224,19 @@ def evaluate_signal(
                 f"Newest {signal.timeframe} bar is {context.bar_age_minutes:.0f} minutes "
                 f"old (limit {max_age:.0f}); stale data never trades"
             ),
+        )
+    if context.session_ok is not None:
+        check(
+            "TRADING_SESSION",
+            context.session_ok,
+            f"Outside the allowed trading session ({context.session_reason or 'filtered'})",
+        )
+    if context.block_on_data_gaps:
+        gaps = int(context.data_gap_count or 0)
+        check(
+            "DATA_GAPS",
+            gaps == 0,
+            f"{gaps} missing candle(s) in the analysed range and the policy blocks on gaps",
         )
     if context.quote_age_minutes is not None:
         check(
@@ -239,11 +273,21 @@ def evaluate_signal(
         context.open_positions < cfg.max_open_positions,
         f"Open position limit reached ({cfg.max_open_positions})",
     )
-    check(
-        "DUPLICATE_SYMBOL",
-        not context.symbol_has_open_position,
-        f"A paper position is already open on {signal.symbol} {signal.timeframe}",
-    )
+    if context.symbol_open_count is not None:
+        check(
+            "MAX_POSITIONS_PER_SYMBOL",
+            context.symbol_open_count < cfg.max_positions_per_symbol,
+            (
+                f"{context.symbol_open_count} position(s) already open on "
+                f"{signal.symbol}; the limit is {cfg.max_positions_per_symbol}"
+            ),
+        )
+    else:
+        check(
+            "DUPLICATE_SYMBOL",
+            not context.symbol_has_open_position,
+            f"A paper position is already open on {signal.symbol} {signal.timeframe}",
+        )
 
     # Costs are risk: a stop-out pays the stop distance *plus* the spread and
     # the round-trip commission, so they are budgeted before lots are chosen.

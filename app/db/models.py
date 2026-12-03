@@ -343,3 +343,48 @@ class ExecutionControl(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utc_now, onupdate=_utc_now
     )
+
+
+class AppSetting(Base):
+    """One runtime-configurable setting group, stored as JSON.
+
+    Only settings an operator may change live in this table. Deployment safety
+    controls (trading mode, live flags, credentials) are deliberately absent:
+    they stay in the environment, where a database compromise cannot re-arm
+    trading.
+    """
+
+    __tablename__ = "app_settings"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[dict] = mapped_column(JSON, default=dict)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, onupdate=_utc_now
+    )
+    updated_by: Mapped[str] = mapped_column(String(64), default="system")
+
+
+class SettingsAudit(Base):
+    """Append-only record of configuration changes.
+
+    ``old_value``/``new_value`` are redacted JSON: sensitive keys are replaced
+    before the row is written, so an audit export can be shared safely.
+    """
+
+    __tablename__ = "settings_audit"
+    __table_args__ = (
+        Index("ix_settings_audit_created", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    setting: Mapped[str] = mapped_column(String(96), index=True)
+    old_value: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    new_value: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    actor: Mapped[str] = mapped_column(String(64), default="operator")
+    source: Mapped[str] = mapped_column(String(32), default="api")
+    validation: Mapped[str] = mapped_column(String(16), default="ok")
+    detail: Mapped[str] = mapped_column(String(240), default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now
+    )

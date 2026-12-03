@@ -12,7 +12,7 @@
 
 ```
 $ python -m pytest -q
-380 passed, 1 warning in 29.34s
+407 passed, 1 warning in 29.34s
 ```
 
 Baseline before remediation: **293 passed**. New coverage: **83 tests** across

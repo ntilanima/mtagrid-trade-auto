@@ -113,6 +113,9 @@ class Settings(BaseSettings):
     #: Rolling ISO-week realised-loss limit, measured from the week's opening
     #: balance.  It is a second, slower circuit breaker behind the daily one.
     weekly_loss_limit_pct: float = 3.0
+    #: Calendar-month realised-loss limit.  The slowest of the three horizon
+    #: breakers (daily < weekly < monthly by validation).
+    monthly_loss_limit_pct: float = 8.0
     #: Equity drawdown from the account high-water mark at which new orders
     #: stop.  Existing positions keep their protective management.
     max_drawdown_pct: float = 10.0
@@ -126,6 +129,9 @@ class Settings(BaseSettings):
     #: signal.  EURUSD + GBPUSD + EURGBP are one USD/EUR/GBP cluster, not
     #: three independent bets.
     max_positions_per_currency: int = 2
+    #: Positions allowed on the same instrument.  1 keeps the original
+    #: one-per-symbol rule.
+    max_positions_per_symbol: int = 1
     min_reward_risk: float = 1.5
     max_spread_pips: float = 2.0
     #: A signal is refused when its bar is older than
@@ -283,6 +289,20 @@ class Settings(BaseSettings):
     def _drawdown_range(cls, value: float) -> float:
         if not 0 < value <= 100:
             raise ValueError("max_drawdown_pct must be greater than 0 and at most 100")
+        return value
+
+    @field_validator("monthly_loss_limit_pct")
+    @classmethod
+    def _monthly_loss_range(cls, value: float) -> float:
+        if not 0 < value <= 50:
+            raise ValueError("monthly_loss_limit_pct must be greater than 0 and at most 50")
+        return value
+
+    @field_validator("max_positions_per_symbol")
+    @classmethod
+    def _per_symbol_range(cls, value: int) -> int:
+        if not 1 <= value <= 10:
+            raise ValueError("max_positions_per_symbol must be between 1 and 10")
         return value
 
     @field_validator("max_consecutive_losses", "max_positions_per_currency")
@@ -650,6 +670,8 @@ class Settings(BaseSettings):
             "max_open_positions": self.max_open_positions,
             "max_open_risk_pct": self.max_open_risk_pct,
             "max_positions_per_currency": self.max_positions_per_currency,
+            "max_positions_per_symbol": self.max_positions_per_symbol,
+            "monthly_loss_limit_pct": self.monthly_loss_limit_pct,
             "min_reward_risk": self.min_reward_risk,
             "max_spread_pips": self.max_spread_pips,
             "max_data_age_multiple": self.max_data_age_multiple,

@@ -18,6 +18,7 @@ from app.api import (
     routes_market,
     routes_paper,
     routes_research,
+    routes_settings,
     routes_system,
 )
 from app.api.middleware import SafetyMiddleware
@@ -44,6 +45,24 @@ def create_app() -> FastAPI:
     quarantined = prepare_database(engine)
     if quarantined:
         logger.warning("Legacy tables quarantined: %s", ", ".join(quarantined))
+
+    # Load persisted runtime settings and push them onto the live configuration.
+    # A failure here falls back to the deployment values rather than stopping the
+    # app: an unreadable settings row must not take trading controls offline.
+    try:
+        from app.runtime_config.service import runtime
+
+        document = runtime.load()
+        logger.info(
+            "Runtime settings loaded (version %s)",
+            document.version,
+            extra={"event": "settings_loaded", "count": document.version},
+        )
+    except Exception as exc:  # pragma: no cover - schema not ready on first boot
+        logger.error(
+            "Runtime settings could not be loaded; deployment defaults are in force",
+            extra={"event": "settings_load_failed", "reason": type(exc).__name__},
+        )
     logger.info(
         "Starting %s %s in %s mode (live trading disabled)",
         settings.app_name,
@@ -139,6 +158,7 @@ def create_app() -> FastAPI:
             )
 
     application.include_router(routes_system.router)
+    application.include_router(routes_settings.router)
     application.include_router(routes_market.router)
     application.include_router(routes_research.router)
     application.include_router(routes_paper.router)
@@ -202,6 +222,7 @@ def create_app() -> FastAPI:
             "endpoints": [
                 "/api/meta",
                 "/api/status",
+                "/api/settings",
                 "/api/candles",
                 "/api/market-data/sync",
                 "/api/market-data/quality",

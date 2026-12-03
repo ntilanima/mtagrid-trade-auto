@@ -110,10 +110,26 @@ class Notifier:
             )
         return response.status_code < 300
 
+    def _allowed_by_policy(self, event: str) -> bool:
+        """Respect the operator's event selection; never fail because of it."""
+
+        try:
+            from app.runtime_config.service import runtime
+
+            return runtime.notifications_allowed(event)
+        except Exception:  # pragma: no cover - settings store unavailable
+            return True
+
     def send(self, event: str, message: str, **fields: Any) -> bool:
         """Send one event.  Returns ``True`` only when it was delivered."""
 
         if not self.enabled:
+            return False
+        if not self._allowed_by_policy(event):
+            logger.debug(
+                "Notification suppressed by policy",
+                extra={"event": "notification_policy_skipped", "reason": event},
+            )
             return False
         if self._rate_limited():
             logger.warning(

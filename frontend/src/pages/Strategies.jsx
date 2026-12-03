@@ -61,9 +61,14 @@ export default function Strategies({ meta, navigate, notify }) {
         subtitle="One deterministic strategy is implemented and tested. Everything else on this page is an unevaluated concept."
         badge={<Badge variant="success">1 IMPLEMENTED</Badge>}
         right={
-          <Button variant="secondary" onClick={() => navigate('backtesting')}>
-            Open backtesting lab
-          </Button>
+          <div className="flex items-center gap-2">
+            <Button variant="secondary" onClick={() => navigate('settings')}>
+              Configure in settings
+            </Button>
+            <Button variant="secondary" onClick={() => navigate('backtesting')}>
+              Open backtesting lab
+            </Button>
+          </div>
         }
       />
 

@@ -20,11 +20,13 @@ export class AuthRequiredError extends Error {
 }
 
 export class ApiError extends Error {
-  constructor(message, status, code) {
+  constructor(message, status, code, errors = null) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
+    /** Field-level validation rows: [{field, message}]. */
+    this.errors = errors;
   }
 }
 
@@ -85,10 +87,12 @@ async function request(path, options = {}) {
     throw new AuthRequiredError(detailMessage(body));
   }
   if (!response.ok) {
+    const detail = body?.detail;
     throw new ApiError(
       detailMessage(body) || `${response.status} ${response.statusText}`,
       response.status,
-      body?.detail?.code || body?.code
+      detail?.code || body?.code,
+      Array.isArray(detail?.errors) ? detail.errors : null
     );
   }
   return body;
@@ -98,6 +102,8 @@ export const api = {
   get: (path) => request(path),
   post: (path, body) =>
     request(path, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) }),
+  put: (path, body) =>
+    request(path, { method: 'PUT', body: body === undefined ? undefined : JSON.stringify(body) }),
 };
 
 /* --- typed-ish endpoint helpers ------------------------------------------ */
@@ -143,4 +149,13 @@ export const endpoints = {
     ),
   syncMarketData: (symbol, timeframe, limit = 300) =>
     api.post('/api/market-data/sync', { symbol, timeframe, limit }),
+
+  // --- runtime settings -------------------------------------------------
+  settings: () => api.get('/api/settings'),
+  settingsEffective: () => api.get('/api/settings/effective'),
+  updateSettings: (section, values) => api.put(`/api/settings/${section}`, values),
+  resetSettings: (section) => api.post(`/api/settings/${section}/reset`),
+  settingsAudit: (limit = 100) => api.get(`/api/settings/audit?limit=${limit}`),
+  testNotification: () => api.post('/api/settings/notifications/test'),
+  testBroker: (broker) => api.post(`/api/settings/brokers/${broker}/test`),
 };

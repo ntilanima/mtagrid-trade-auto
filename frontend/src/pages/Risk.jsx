@@ -1,10 +1,12 @@
 /** Risk management: the policy the server enforces, plus live consumption. */
+import { Sliders } from 'lucide-react';
+import { Button } from '../components/ui.jsx';
 import { useApi } from '../lib/hooks.js';
 import { endpoints } from '../lib/api.js';
 import { Badge, Callout, Card, ErrorNote, Loading, SectionHeader, StatTile } from '../components/ui.jsx';
 import { money, pct, signedMoney, titleCase } from '../lib/format.js';
 
-export default function Risk({ status }) {
+export default function Risk({ status, navigate }) {
   const autotrader = useApi(() => endpoints.autotrader(), [], { pollMs: 20000 });
   const policy = status?.risk_policy;
   const paper = status?.paper?.account;
@@ -16,6 +18,11 @@ export default function Risk({ status }) {
         title="Risk management"
         subtitle="Server-enforced limits. This page reports them; it cannot change them, and no request can bypass them."
         badge={<Badge variant="success">ENFORCED SERVER-SIDE</Badge>}
+        right={
+          <Button variant="secondary" onClick={() => navigate('settings')}>
+            <Sliders className="w-3.5 h-3.5" /> Open settings
+          </Button>
+        }
       />
 
       <ErrorNote error={autotrader.error} onRetry={autotrader.refresh} />
