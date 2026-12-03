@@ -1,0 +1,969 @@
+"""One execution engine for both brokers.
+
+The engine is the only place that turns a strategy signal into a broker
+order.  It is responsible for everything that must not differ per broker:
+
+* **Routing.** ``MT5_ONLY``, ``CTRADER_ONLY`` or ``HYBRID``.  A signal is
+  never sent to both brokers unless ``HYBRID_DUAL_EXECUTION`` is enabled,
+  and each broker always sees the same deterministic idempotency key.
+* **Rebasing.** Prices come from that broker's quote, never from the other
+  platform's price.  Only the signal's risk and reward *distances* carry
+  across adapters.
+* **Independent risk.** Each broker has its own equity, open risk and daily
+  counters; a rejection on one account does not resize the other.
+* **Idempotency.** The ledger reserves the key before the broker is
+  contacted, so a retry or restart cannot duplicate an order.
+* **Kill switch.** Halted means no new order, while protective management
+  (stops, break-even, closes) keeps working.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from datetime import date, datetime, timedelta, timezone
+
+from app.broker.base import BrokerAdapter
+from app.broker.errors import (
+    BrokerConnectionError,
+    BrokerError,
+    BrokerNotConfigured,
+    BrokerRejected,
+    RiskLimitBreached,
+)
+from app.broker.models import (
+    AccountInfo,
+    ExecutionMode,
+    OrderRequest,
+    OrderResult,
+    OrderSide,
+    OrderStatus,
+    OrderType,
+    PendingOrder,
+    Position,
+    Quote,
+    ReconciliationReport,
+    RoutingMode,
+)
+from app.config import Settings, settings
+from app.execution.authorisation import ExecutionAuthorisation
+from app.execution.state import ExecutionStore, LedgerEntry
+from app.execution.tracker import PositionTracker, SyncResult
+from app.risk.gate import RiskContext, RiskDecision, evaluate_signal
+from app.risk.sizing import pip_value_per_lot
+from app.strategies.base import TradeSignal
+
+__all__ = [
+    "BrokerRejection",
+    "ExecutionEngine",
+    "ExecutionReport",
+    "ManagementAction",
+    "ManagementRules",
+    "build_adapters",
+]
+
+logger = logging.getLogger(__name__)
+
+
+def build_adapters(config: Settings | None = None) -> dict[str, BrokerAdapter]:
+    """Create the adapters the configured routing needs.
+
+    The import of the cTrader execution adapter is local so that a research
+    process that never trades never imports the order path.
+    """
+
+    cfg = config or settings
+    adapters: dict[str, BrokerAdapter] = {}
+    if cfg.broker_routing in ("mt5_only", "hybrid"):
+        from app.broker.mt5 import MT5Adapter
+
+        adapters["mt5"] = MT5Adapter(cfg)
+    if cfg.broker_routing in ("ctrader_only", "hybrid"):
+        from app.broker.ctrader_execution import CTraderExecutionAdapter
+
+        adapters["ctrader"] = CTraderExecutionAdapter(cfg)
+    return adapters
+
+
+def _side(direction: str) -> OrderSide:
+    value = (direction or "").strip().upper()
+    if value == "BUY":
+        return OrderSide.BUY
+    if value == "SELL":
+        return OrderSide.SELL
+    raise BrokerRejected(
+        f"direction {direction!r} cannot be executed", code="INVALID_DIRECTION"
+    )
+
+
+def _signal_id(signal: TradeSignal) -> str:
+    return (
+        f"{signal.strategy}:{signal.symbol}:{signal.timeframe}:"
+        f"{signal.bar_time.isoformat()}"
+    )
+
+
+def _client_order_id(signal_id: str, broker: str) -> str:
+    """Deterministic idempotency key: same signal and broker, same key."""
+
+    digest = hashlib.sha256(f"{signal_id}|{broker}".encode()).hexdigest()
+    return f"sg-{digest[:37]}"
+
+
+@dataclass(frozen=True)
+class BrokerRejection:
+    broker: str
+    code: str
+    message: str
+
+    def to_dict(self) -> dict:
+        return {"broker": self.broker, "code": self.code, "message": self.message}
+
+
+@dataclass(frozen=True)
+class ExecutionReport:
+    accepted: bool
+    mode: str
+    results: tuple[OrderResult, ...] = ()
+    rejections: tuple[BrokerRejection, ...] = ()
+    decision: RiskDecision | None = None
+    duplicates: tuple[str, ...] = ()
+    halted: bool = False
+
+    def to_dict(self) -> dict:
+        return {
+            "accepted": self.accepted,
+            "mode": self.mode,
+            "halted": self.halted,
+            "results": [result.to_dict() for result in self.results],
+            "rejections": [item.to_dict() for item in self.rejections],
+            "duplicates": list(self.duplicates),
+            "risk": (
+                None
+                if self.decision is None
+                else {
+                    "approved": self.decision.approved,
+                    "status": self.decision.status,
+                    "codes": list(self.decision.codes),
+                    "lots": self.decision.lots,
+                    "planned_loss": self.decision.planned_loss,
+                }
+            ),
+        }
+
+
+@dataclass(frozen=True)
+class ManagementRules:
+    """Break-even, trailing, partial profit taking and holding limits.
+
+    Every threshold is expressed in R (multiples of the position's own risk),
+    so the rules mean the same thing for both brokers.
+    """
+
+    break_even_at_r: float = 1.0
+    trail_at_r: float = 1.5
+    trail_distance_r: float = 0.5
+    partial_at_r: float = 1.0
+    partial_fraction: float = 0.5
+    max_holding_hours: float = 48.0
+
+    def __post_init__(self) -> None:
+        for name, value in (
+            ("break_even_at_r", self.break_even_at_r),
+            ("trail_at_r", self.trail_at_r),
+            ("trail_distance_r", self.trail_distance_r),
+            ("partial_at_r", self.partial_at_r),
+            ("partial_fraction", self.partial_fraction),
+            ("max_holding_hours", self.max_holding_hours),
+        ):
+            if value <= 0:
+                raise ValueError(f"{name} must be greater than 0")
+        if not 0 < self.partial_fraction < 1:
+            raise ValueError("partial_fraction must be between 0 and 1")
+
+
+@dataclass(frozen=True)
+class ManagementAction:
+    broker: str
+    position_id: str
+    action: str
+    detail: str
+    result: OrderResult | None = None
+
+    def to_dict(self) -> dict:
+        return {
+            "broker": self.broker,
+            "position_id": self.position_id,
+            "action": self.action,
+            "detail": self.detail,
+            "accepted": None if self.result is None else self.result.accepted,
+        }
+
+
+@dataclass
+class _BrokerState:
+    day: date
+    baseline: float
+    trades: int = 0
+
+
+class ExecutionEngine:
+    """Route a signal to one broker, with independent risk and idempotency."""
+
+    def __init__(
+        self,
+        adapters: Mapping[str, BrokerAdapter] | None = None,
+        *,
+        store: ExecutionStore | None = None,
+        authorisation: ExecutionAuthorisation | None = None,
+        config: Settings | None = None,
+        mode: ExecutionMode | None = None,
+        realised_pnl_provider: Callable[[str], float] | None = None,
+        tracker: PositionTracker | None = None,
+    ) -> None:
+        self.config = config or settings
+        self.authorisation = authorisation or ExecutionAuthorisation.from_settings(
+            self.config
+        )
+        if store is None:
+            raise ValueError(
+                "an ExecutionStore is required: duplicate protection must survive a "
+                "restart, so there is no implicit in-memory default"
+            )
+        self.store = store
+        self.adapters: dict[str, BrokerAdapter] = dict(
+            adapters if adapters is not None else build_adapters(self.config)
+        )
+        if not self.adapters:
+            raise BrokerNotConfigured(
+                f"no broker adapter matches BROKER_ROUTING={self.config.broker_routing}"
+            )
+
+        if mode is None:
+            mode = (
+                ExecutionMode.LIVE
+                if self.authorisation.live_allowed
+                else ExecutionMode.DEMO
+                if self.authorisation.demo_allowed
+                else ExecutionMode.PAPER
+            )
+        self.mode = mode
+        # The tracker, when present, is the authority for realised P&L and
+        # therefore for the daily loss limit.  The callable is the legacy
+        # research hook and is only consulted without a tracker.
+        self.tracker = tracker
+        self._realised_pnl = realised_pnl_provider
+        self._halted = False
+        self._halt_reason = ""
+        self._state: dict[str, _BrokerState] = {}
+
+    # --- lifecycle ----------------------------------------------------
+    @property
+    def halted(self) -> bool:
+        return self._halted
+
+    @property
+    def halt_reason(self) -> str:
+        return self._halt_reason
+
+    def daily_state(self) -> dict[str, dict]:
+        """Per-broker day baseline and order count, without side effects."""
+
+        today = datetime.now(timezone.utc).date()
+        result: dict[str, dict] = {}
+        for name, adapter in self.adapters.items():
+            if not adapter.is_connected:
+                continue
+            state = self._state.get(name)
+            fresh = state is not None and state.day == today
+            baseline = (
+                float(state.baseline)
+                if fresh and state is not None
+                else float(adapter.account_info().equity)
+            )
+            daily = self.tracker.daily(name) if self.tracker is not None else None
+            result[name] = {
+                "day": today.isoformat(),
+                "baseline_equity": round(baseline, 2),
+                "trades_today": int(state.trades) if fresh and state else 0,
+                "opening_balance": None if daily is None else daily["opening_balance"],
+                "realised_pnl": None if daily is None else daily["realised_pnl"],
+                "peak_equity": None if daily is None else daily["peak_equity"],
+                "source": "reconciled" if daily is not None else "unavailable",
+            }
+        return result
+
+    def connect_all(self) -> dict[str, AccountInfo]:
+        """Connect every configured adapter and report which ones came up."""
+
+        connected: dict[str, AccountInfo] = {}
+        for name, adapter in self.adapters.items():
+            try:
+                connected[name] = adapter.connect()
+            except BrokerError as exc:
+                logger.warning(
+                    "Broker did not connect",
+                    extra={
+                        "event": "broker_connect_failed",
+                        "broker": name,
+                        "code": exc.code,
+                    },
+                )
+        if self.tracker is not None:
+            # Establish the day's realised-P&L baseline as soon as an account
+            # is reachable; a submission fails closed if this did not happen.
+            for name in connected:
+                try:
+                    self.sync(name)
+                except Exception as exc:  # pragma: no cover - broker or schema
+                    # Connecting stays possible; submission fails closed until
+                    # a baseline exists, so this cannot hide the limit.
+                    logger.warning(
+                        "Position tracking failed after connect",
+                        extra={
+                            "event": "tracking_failed",
+                            "broker": name,
+                            "error": type(exc).__name__,
+                        },
+                    )
+        return connected
+
+    def disconnect_all(self) -> None:
+        for adapter in self.adapters.values():
+            try:
+                adapter.disconnect()
+            except BrokerError:  # pragma: no cover - best effort teardown
+                logger.warning(
+                    "Broker did not disconnect cleanly",
+                    extra={"event": "broker_disconnect_failed"},
+                )
+
+    def kill_switch(self, reason: str = "manual") -> None:
+        """Stop all new orders.  Protective management keeps working."""
+
+        self._halted = True
+        self._halt_reason = reason
+        logger.warning(
+            "Execution kill switch engaged",
+            extra={"event": "kill_switch", "reason": reason},
+        )
+
+    def release_kill_switch(self) -> None:
+        self._halted = False
+        self._halt_reason = ""
+
+    # --- read surface -------------------------------------------------
+    def accounts(self) -> dict[str, dict]:
+        """Dashboard-safe account payloads, keyed by adapter name."""
+
+        return {
+            name: adapter.account_info().to_public_dict()
+            for name, adapter in self.adapters.items()
+            if adapter.is_connected
+        }
+
+    def quotes(self, symbol: str) -> dict[str, Quote]:
+        result: dict[str, Quote] = {}
+        for name, adapter in self.adapters.items():
+            if not adapter.is_connected:
+                continue
+            try:
+                result[name] = adapter.quote(symbol)
+            except BrokerError:  # pragma: no cover - one broker may be down
+                continue
+        return result
+
+    def positions(self, broker: str | None = None) -> list[Position]:
+        names = [broker] if broker else list(self.adapters)
+        positions: list[Position] = []
+        for name in names:
+            adapter = self.adapters.get(name)
+            if adapter is not None and adapter.is_connected:
+                positions.extend(adapter.positions())
+        return positions
+
+    def pending_orders(self, broker: str | None = None) -> list[PendingOrder]:
+        names = [broker] if broker else list(self.adapters)
+        orders: list[PendingOrder] = []
+        for name in names:
+            adapter = self.adapters.get(name)
+            if adapter is not None and adapter.is_connected:
+                orders.extend(adapter.pending_orders())
+        return orders
+
+    def status(self) -> dict:
+        return {
+            "mode": self.mode.value,
+            "halted": self._halted,
+            "halt_reason": self._halt_reason,
+            "authorisation": self.authorisation.describe(),
+            "brokers": sorted(self.adapters),
+            "connected": sorted(
+                name for name, adapter in self.adapters.items() if adapter.is_connected
+            ),
+            "open_positions": len(self.positions()),
+            "pending_orders": len(self.pending_orders()),
+        }
+
+    # --- submission ---------------------------------------------------
+    def submit(
+        self,
+        signal: TradeSignal | None,
+        *,
+        confidence: float | None = None,
+        min_confidence: float = 0.0,
+        quotes: Mapping[str, Quote] | None = None,
+    ) -> ExecutionReport:
+        """Execute one signal on the configured broker(s)."""
+
+        if signal is None:
+            raise ValueError("submit requires a signal; use evaluate_signal for HOLD")
+        if confidence is not None and confidence < min_confidence:
+            return ExecutionReport(
+                accepted=False,
+                mode=self.mode.value,
+                rejections=(
+                    BrokerRejection(
+                        "*",
+                        "LOW_CONFIDENCE",
+                        f"confidence {confidence:.2f} is below {min_confidence:.2f}",
+                    ),
+                ),
+                halted=self._halted,
+            )
+        if self._halted:
+            return ExecutionReport(
+                accepted=False,
+                mode=self.mode.value,
+                rejections=(
+                    BrokerRejection(
+                        "*",
+                        "KILL_SWITCH",
+                        f"trading is halted ({self._halt_reason or 'manual'})",
+                    ),
+                ),
+                halted=True,
+            )
+
+        self.authorisation.require(self.mode)
+
+        results: list[OrderResult] = []
+        rejections: list[BrokerRejection] = []
+        duplicates: list[str] = []
+        decision: RiskDecision | None = None
+
+        for adapter in self._targets():
+            try:
+                result, decision, duplicate = self._submit_one(
+                    adapter, signal, quotes
+                )
+            except RiskLimitBreached as exc:
+                rejections.append(
+                    BrokerRejection(adapter.name, exc.code, str(exc))
+                )
+            except BrokerError as exc:
+                rejections.append(
+                    BrokerRejection(adapter.name, exc.code, str(exc))
+                )
+            else:
+                if duplicate:
+                    duplicates.append(adapter.name)
+                if result is not None:
+                    results.append(result)
+
+        return ExecutionReport(
+            accepted=any(result.accepted for result in results),
+            mode=self.mode.value,
+            results=tuple(results),
+            rejections=tuple(rejections),
+            decision=decision,
+            duplicates=tuple(duplicates),
+            halted=self._halted,
+        )
+
+    def _targets(self) -> list[BrokerAdapter]:
+        routing = self.authorisation.routing
+        if routing is RoutingMode.MT5_ONLY:
+            names = ["mt5"]
+        elif routing is RoutingMode.CTRADER_ONLY:
+            names = ["ctrader"]
+        else:
+            primary = self.config.hybrid_primary
+            secondary = "ctrader" if primary == "mt5" else "mt5"
+            names = [primary]
+            # Dual execution has to be opted into: a single signal is never
+            # sent to both platforms by default.
+            if self.authorisation.dual_execution:
+                names.append(secondary)
+
+        selected = [
+            self.adapters[name] for name in names if name in self.adapters
+        ]
+        if not selected:
+            raise BrokerNotConfigured(
+                f"routing {routing.value} needs an adapter that is not configured"
+            )
+        return selected
+
+    def _submit_one(
+        self,
+        adapter: BrokerAdapter,
+        signal: TradeSignal,
+        quotes: Mapping[str, Quote] | None,
+    ) -> tuple[OrderResult | None, RiskDecision | None, bool]:
+        if not adapter.is_connected:
+            raise BrokerConnectionError(f"{adapter.name} is not connected")
+
+        signal_id = _signal_id(signal)
+        client_order_id = _client_order_id(signal_id, adapter.name)
+        now = datetime.now(timezone.utc)
+        reservation = LedgerEntry(
+            client_order_id=client_order_id,
+            broker=adapter.name,
+            symbol=signal.symbol,
+            signal_id=signal_id,
+            side=(signal.direction or "").strip().lower(),
+            status="reserved",
+            mode=self.mode.value,
+            request={
+                "strategy": signal.strategy,
+                "bar_time": signal.bar_time.isoformat(),
+            },
+            created_at=now,
+            updated_at=now,
+        )
+        # The reservation is committed *before* the broker is contacted.  If
+        # the outcome is ambiguous the reservation stays open, so a retry
+        # reconciles instead of resending the same signal.
+        if not self.store.reserve(reservation):
+            return adapter.order_result(client_order_id), None, True
+
+        spec = adapter.instrument(signal.symbol)
+        side = _side(signal.direction)
+        quote = (quotes or {}).get(adapter.name) or adapter.quote(signal.symbol)
+
+        # Only distances travel between platforms: the entry comes from this
+        # broker's own quote, never from the other platform's price.
+        risk_distance = abs(float(signal.entry_price) - float(signal.stop_price))
+        reward_distance = abs(float(signal.target_price) - float(signal.entry_price))
+        sign = side.sign
+        entry = quote.entry_price(side)
+        stop = spec.normalise_price(entry - sign * risk_distance)
+        target = spec.normalise_price(entry + sign * reward_distance)
+
+        rebased = replace(
+            signal,
+            entry_price=spec.normalise_price(entry),
+            stop_price=stop,
+            target_price=target,
+        )
+
+        if self.tracker is not None:
+            # The daily loss limit is only meaningful against a reconciled
+            # baseline, so refuse rather than trade with an unknown P&L.
+            try:
+                self.sync(adapter.name)
+            except Exception as exc:
+                message = (
+                    "the daily P&L baseline could not be reconciled, so the "
+                    "daily loss limit cannot be enforced"
+                )
+                self._reject(reservation, "DAILY_STATE_UNAVAILABLE", message)
+                raise RiskLimitBreached(
+                    message, codes=("DAILY_STATE_UNAVAILABLE",)
+                ) from exc
+
+        context = self._risk_context(adapter, spec, quote, signal.symbol)
+        decision = evaluate_signal(rebased, context, self.config)
+        if not decision.approved or decision.sizing is None:
+            self._reject(
+                reservation,
+                "RISK_LIMIT",
+                "risk gate blocked the trade: " + "; ".join(decision.reasons),
+            )
+            raise RiskLimitBreached(
+                "risk gate blocked the trade: " + "; ".join(decision.reasons),
+                codes=decision.codes,
+            )
+
+        volume = spec.normalise_volume(decision.sizing.lots)
+        if volume <= 0:
+            self._reject(
+                reservation,
+                "POSITION_SIZE",
+                f"sized volume {decision.sizing.lots:.4f} is below the "
+                f"{adapter.name} minimum of {spec.volume_min}",
+            )
+            raise RiskLimitBreached(
+                f"sized volume {decision.sizing.lots:.4f} is below the "
+                f"{adapter.name} minimum of {spec.volume_min}",
+                codes=("POSITION_SIZE",),
+            )
+
+        request = OrderRequest(
+            client_order_id=client_order_id,
+            signal_id=signal_id,
+            symbol=spec.symbol,
+            side=side,
+            order_type=OrderType.MARKET,
+            volume=volume,
+            stop_price=stop,
+            target_price=target,
+            reference_price=spec.normalise_price(entry),
+            strategy=signal.strategy,
+            comment=(signal.strategy or "autotrader")[:31],
+        )
+
+        try:
+            result = adapter.submit_market_order(request)
+        except BrokerRejected as exc:
+            # A deterministic refusal is safe to retry on a later bar; a
+            # connection failure is not, and leaves the reservation open.
+            self._reject(reservation, exc.code, str(exc))
+            raise
+        self.store.update(
+            LedgerEntry.from_request(
+                request, broker=adapter.name, mode=self.mode.value
+            ).with_result(result)
+        )
+        self._state_for(adapter).trades += 1
+
+        logger.info(
+            "Order submitted",
+            extra={
+                "event": "order_submitted",
+                "broker": adapter.name,
+                "mode": self.mode.value,
+                "symbol": spec.symbol,
+                "status": result.status.value,
+                "client_order_id": client_order_id,
+            },
+        )
+        if not result.accepted:
+            raise BrokerRejected(
+                result.message or "the broker rejected the order",
+                code=result.code or "REJECTED",
+            )
+        return result, decision, False
+
+    def _reject(self, reservation: LedgerEntry, code: str, message: str) -> None:
+        """Close a reservation with a reason instead of leaving it ambiguous."""
+
+        self.store.update(
+            replace(
+                reservation,
+                status="rejected",
+                code=code,
+                message=message,
+                updated_at=datetime.now(timezone.utc),
+            )
+        )
+
+    # --- closing ------------------------------------------------------
+    def _state_for(self, adapter: BrokerAdapter) -> _BrokerState:
+        today = datetime.now(timezone.utc).date()
+        state = self._state.get(adapter.name)
+        if state is None or state.day != today:
+            account = adapter.account_info()
+            state = _BrokerState(day=today, baseline=float(account.equity))
+            self._state[adapter.name] = state
+        return state
+
+    def _risk_context(
+        self,
+        adapter: BrokerAdapter,
+        spec,
+        quote: Quote,
+        symbol: str,
+    ) -> RiskContext:
+        account = adapter.account_info()
+        state = self._state_for(adapter)
+        starting_balance = max(float(state.baseline), 1e-9)
+        realised = 0.0
+        daily = self.tracker.daily(adapter.name) if self.tracker is not None else None
+        if daily is not None:
+            # Realised P&L is the broker's own balance movement, and the
+            # baseline is the balance at the day's first reconciliation.
+            starting_balance = max(float(daily["opening_balance"]), 1e-9)
+            realised = float(daily["realised_pnl"])
+        elif self._realised_pnl is not None:
+            realised = float(self._realised_pnl(adapter.name))
+        return RiskContext(
+            equity=float(account.equity),
+            starting_balance=starting_balance,
+            open_positions=len(adapter.positions()),
+            open_risk_amount=self._open_risk(adapter),
+            day_realized_pnl=realised,
+            trades_today=state.trades,
+            symbol_has_open_position=bool(adapter.positions_for(symbol)),
+            spread_pips=quote.spread_pips(spec),
+        )
+
+    def _open_risk(self, adapter: BrokerAdapter) -> float:
+        """Open risk in account currency, per broker account.
+
+        Uses pip value rather than notional so the figure is comparable with
+        the per-trade budget the sizing layer produces.
+        """
+
+        total = 0.0
+        for position in adapter.positions():
+            risk_distance = position.risk_distance
+            if not risk_distance:
+                continue
+            try:
+                spec = adapter.instrument(position.symbol)
+            except BrokerError:  # pragma: no cover - unknown instrument
+                continue
+            risk_pips = risk_distance / spec.pip_size
+            total += (
+                risk_pips
+                * pip_value_per_lot(position.symbol, self.config)
+                * float(position.volume)
+            )
+        return round(total, 4)
+
+    # --- management ---------------------------------------------------
+    def manage(
+        self,
+        broker: str,
+        rules: ManagementRules | None = None,
+        *,
+        now: datetime | None = None,
+    ) -> list[ManagementAction]:
+        """Break-even, trail, take partial profit and time out positions.
+
+        Management stays available while the kill switch is engaged, because
+        protecting or closing an open position reduces risk.
+        """
+
+        adapter = self.adapters.get(broker)
+        if adapter is None or not adapter.is_connected:
+            raise BrokerConnectionError(f"{broker} is not connected")
+        rules = rules or ManagementRules()
+        moment = now or datetime.now(timezone.utc)
+        actions: list[ManagementAction] = []
+
+        for position in adapter.positions():
+            spec = adapter.instrument(position.symbol)
+            if not position.protected:
+                actions.append(
+                    ManagementAction(
+                        broker=broker,
+                        position_id=position.position_id,
+                        action="UNPROTECTED",
+                        detail="the broker holds no stop loss for this position",
+                    )
+                )
+                continue
+
+            risk = position.risk_distance or 0.0
+            if risk <= 0:  # pragma: no cover - protected implies a stop
+                continue
+
+            quote = adapter.quote(position.symbol)
+            price = quote.bid if position.side is OrderSide.BUY else quote.ask
+            sign = position.side.sign
+            r_multiple = (price - position.entry_price) * sign / risk
+            current_stop = position.stop_price or 0.0
+
+            if r_multiple >= rules.break_even_at_r:
+                candidate = position.entry_price
+                if (candidate - current_stop) * sign > 1e-12:
+                    result = adapter.set_stop_loss(position.position_id, candidate)
+                    actions.append(
+                        ManagementAction(
+                            broker,
+                            position.position_id,
+                            "BREAK_EVEN",
+                            f"moved the stop to the entry at {r_multiple:.2f}R",
+                            result,
+                        )
+                    )
+                    current_stop = candidate
+
+            if r_multiple >= rules.trail_at_r:
+                candidate = price - sign * risk * rules.trail_distance_r
+                if (candidate - current_stop) * sign > 1e-12:
+                    result = adapter.set_stop_loss(position.position_id, candidate)
+                    actions.append(
+                        ManagementAction(
+                            broker,
+                            position.position_id,
+                            "TRAILING_STOP",
+                            f"trailed the stop at {r_multiple:.2f}R",
+                            result,
+                        )
+                    )
+
+            if (
+                r_multiple >= rules.partial_at_r
+                and float(position.volume) > spec.volume_min
+            ):
+                volume = spec.normalise_volume(
+                    float(position.volume) * rules.partial_fraction
+                )
+                if volume > 0:
+                    result = adapter.close_position(position.position_id, volume)
+                    actions.append(
+                        ManagementAction(
+                            broker,
+                            position.position_id,
+                            "PARTIAL_PROFIT",
+                            f"closed {volume:.2f} lots at {r_multiple:.2f}R",
+                            result,
+                        )
+                    )
+
+            if position.opened_at is not None:
+                held = moment - position.opened_at
+                if held > timedelta(hours=rules.max_holding_hours):
+                    result = adapter.close_position(position.position_id)
+                    actions.append(
+                        ManagementAction(
+                            broker,
+                            position.position_id,
+                            "TIME_EXIT",
+                            f"held for {held.total_seconds() / 3600.0:.1f}h",
+                            result,
+                        )
+                    )
+
+        if self.tracker is not None and any(
+            action.action in ("PARTIAL_PROFIT", "TIME_EXIT")
+            and action.result is not None
+            and action.result.accepted
+            for action in actions
+        ):
+            # A realised close moves the balance, so refresh the day's figure
+            # before the next signal is measured against the loss limit.
+            self.sync(broker)
+
+        return actions
+
+    def close_position(
+        self, broker: str, position_id: str, volume: float | None = None
+    ) -> OrderResult:
+        """Close a position and mark its reservation closed when it is flat."""
+
+        adapter = self.adapters.get(broker)
+        if adapter is None or not adapter.is_connected:
+            raise BrokerConnectionError(f"{broker} is not connected")
+        result = adapter.close_position(position_id, volume)
+        if volume is None and result.accepted:
+            for entry in self.store.open_entries(broker):
+                if entry.broker_order_id == position_id:
+                    self.store.update(
+                        replace(
+                            entry,
+                            status="closed",
+                            updated_at=datetime.now(timezone.utc),
+                        )
+                    )
+                    break
+            if self.tracker is not None:
+                try:
+                    self.tracker.record_close(
+                        broker, position_id, result.average_price
+                    )
+                except Exception:  # pragma: no cover - audit only
+                    logger.warning(
+                        "Could not record the exit for auditing",
+                        extra={"event": "tracked_exit_failed", "broker": broker},
+                    )
+        return result
+
+    def sync(self, broker: str) -> SyncResult:
+        """Reconcile the broker's positions into the position tracker.
+
+        This is the only write path for realised P&L, so calling it after a
+        close and before every signal is what keeps the daily loss limit a
+        broker fact rather than a provider's number.
+        """
+
+        adapter = self.adapters.get(broker)
+        if adapter is None or not adapter.is_connected:
+            raise BrokerConnectionError(f"{broker} is not connected")
+        if self.tracker is None:
+            raise BrokerNotConfigured("no position tracker is configured")
+        # The cached snapshot predates any close, so refresh the balance before
+        # deriving the day's realised P&L from it.
+        account = adapter.refresh_account()
+        return self.tracker.sync(broker, adapter.positions(), account)
+
+    def reconcile(
+        self,
+        broker: str,
+        local_positions: Sequence[Position] | None = None,
+    ) -> ReconciliationReport:
+        """Compare the broker's live positions with the local ledger."""
+
+        adapter = self.adapters.get(broker)
+        if adapter is None or not adapter.is_connected:
+            raise BrokerConnectionError(f"{broker} is not connected")
+
+        sync_result = self.sync(broker) if self.tracker is not None else None
+        broker_positions = {item.position_id: item for item in adapter.positions()}
+        tracked = (
+            [entry for entry in self.store.open_entries(broker)]
+            if local_positions is None
+            else [
+                LedgerEntry(
+                    client_order_id=item.position_id,
+                    broker=broker,
+                    symbol=item.symbol,
+                    status="submitted",
+                    broker_order_id=item.position_id,
+                    volume=float(item.volume),
+                )
+                for item in local_positions
+            ]
+        )
+        local_ids = {
+            entry.broker_order_id
+            for entry in tracked
+            if entry.broker_order_id
+        }
+
+        matched = tuple(
+            sorted(item for item in broker_positions if item in local_ids)
+        )
+        broker_only = tuple(
+            sorted(item for item in broker_positions if item not in local_ids)
+        )
+        local_only = tuple(
+            sorted(
+                entry.client_order_id
+                for entry in tracked
+                if entry.broker_order_id
+                and entry.broker_order_id not in broker_positions
+            )
+        )
+        unprotected = tuple(
+            sorted(
+                item.position_id
+                for item in broker_positions.values()
+                if not item.protected
+            )
+        )
+        report = ReconciliationReport(
+            broker=broker,
+            matched=matched,
+            broker_only=broker_only,
+            local_only=local_only,
+            unprotected=unprotected,
+            daily=None if sync_result is None else sync_result.to_dict(),
+        )
+        if not report.clean:
+            logger.warning(
+                "Broker and local state disagree",
+                extra={
+                    "event": "reconcile_mismatch",
+                    "broker": broker,
+                    "broker_only": len(broker_only),
+                    "local_only": len(local_only),
+                },
+            )
+        return report

@@ -1,0 +1,39 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: mtaagrid
+      POSTGRES_USER: mtaagrid
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_this_password}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - mtaagrid_pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mtaagrid -d mtaagrid"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  app:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      APP_ENV: production
+      DATABASE_URL: postgresql+psycopg://mtaagrid:${POSTGRES_PASSWORD:-change_this_password}@db:5432/mtaagrid
+      TRADING_MODE: paper
+      LIVE_TRADING_ENABLED: "false"
+      EXECUTION_ENABLED: "false"
+      MARKET_DATA_PROVIDER: synthetic
+      ACCOUNT_CURRENCY: USD
+      ACCOUNT_BALANCE: "10000"
+    ports:
+      - "127.0.0.1:8000:8000"
+    command: ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"]
+
+volumes:
+  mtaagrid_pg:

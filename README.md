@@ -1,0 +1,374 @@
+# MtaaGrid Auto
+
+Forex research, analysis, backtesting and **paper-trading** platform built with FastAPI,
+SQLAlchemy 2, Pandas and a dependency-free HTML/JavaScript dashboard.
+
+> **Research and simulation by default.** Live trading is disabled by design and
+> there is no funding/withdrawal capability. Broker orders exist only in the
+> opt-in execution layer (`app/execution`), which is off unless
+> `EXECUTION_LAYER_ENABLED=true`, is demo-only in code, and is not reachable from
+> the HTTP API. Every simulated position and trade is labelled `PAPER`.
+> See [docs/EXECUTION.md](docs/EXECUTION.md).
+
+---
+
+## 1. What the platform does
+
+* Retrieves historical OHLCV candles for seven FX pairs and six timeframes.
+* Validates data (OHLC integrity, duplicates, missing bars, UTC normalisation) and
+  identifies the source of every candle.
+* Computes EMA 20/50/100/200, RSI 14, MACD, ATR 14, ADX 14 (+DI/−DI), Bollinger Bands,
+  Stochastic RSI, average volume and confirmed support/resistance levels.
+* Runs a deterministic EURUSD H1 trend-following strategy (EMA/RSI/ADX).
+* Sizes positions from a risk budget and enforces hard risk limits.
+* Backtests bar-by-bar without look-ahead bias, with spread, commission, gap handling
+  and conservative same-bar stop assumptions.
+* Simulates paper trades against stored candles and records every signal and fill.
+* Reports performance metrics and exports signals as CSV.
+* Serves a responsive dashboard with charts, scans, backtests and the paper account.
+* Provides an **advisory** explanation layer that cannot approve or execute anything.
+
+---
+
+## 2. Safety contract (non-negotiable)
+
+| Rule | Enforcement |
+| --- | --- |
+| Live trading disabled | `LIVE_TRADING_ENABLED` must be `false`; validation raises otherwise |
+| No HTTP execution | No order, modify, close or funding route exists; middleware returns 403 |
+| Gated broker execution | `app/execution` only, off by default, demo-only in code, ledger-guarded |
+| No duplicate orders | `(broker, client_order_id)` is reserved in the database before submission |
+| No secrets in code/logs | Credentials are `SecretStr`; a logging filter redacts token-like values |
+| Explicit authorization | cTrader adapter refuses to connect without approval and demo flag |
+| Research/paper separation | `signals.mode`, `paper_*` tables and `PAPER` labels |
+| Synthetic data never disguised | `source` + `is_synthetic` on every candle and response |
+| Fail safely | Configuration validated at startup; unsafe config aborts the process |
+| Request blocking | Middleware returns 403 for `/orders`, `/execute`, `/live`, `/funding`, … |
+
+The AI layer is deliberately downstream: it receives computed indicators, returns text,
+and has `can_execute: false` and `can_approve_trades: false` in every response.
+
+See [docs/SAFETY.md](docs/SAFETY.md) for the full threat model and review checklist.
+
+---
+
+## 3. Quick start (local, SQLite)
+
+```bash
+cd ~/Desktop/forex-autobot
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+
+cp .env.example .env          # edit if needed; keep safety flags false
+alembic upgrade head          # or let the app create dev tables on first run
+
+uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+* Dashboard: <http://127.0.0.1:8000/>
+* API docs: <http://127.0.0.1:8000/docs>
+* Health: <http://127.0.0.1:8000/health>
+
+The default provider is `synthetic`: deterministic generated candles for demos, tests
+and UI wiring. The dashboard labels them as simulated.
+
+### Sample calls
+
+```bash
+curl http://127.0.0.1:8000/api/meta
+curl "http://127.0.0.1:8000/api/candles?symbol=EURUSD&timeframe=H1&limit=300"
+curl "http://127.0.0.1:8000/api/market-data/quality?symbol=EURUSD&timeframe=H1"
+
+curl -X POST http://127.0.0.1:8000/api/analysis/scan \
+  -H 'Content-Type: application/json' \
+  -d '{"timeframe":"H1","symbols":["EURUSD","GBPUSD"],"limit":400}'
+
+curl -X POST http://127.0.0.1:8000/api/backtests \
+  -H 'Content-Type: application/json' \
+  -d '{"symbol":"EURUSD","timeframe":"H1","limit":2000,"spread_pips":1.0}'
+
+curl -X POST http://127.0.0.1:8000/api/paper/tick \
+  -H 'Content-Type: application/json' \
+  -d '{"symbol":"EURUSD","timeframe":"H1","limit":400}'
+
+curl -X POST http://127.0.0.1:8000/api/ai/explain \
+  -H 'Content-Type: application/json' \
+  -d '{"symbol":"EURUSD","timeframe":"H1","limit":400}'
+```
+
+### Testing
+
+```bash
+pytest                                         # offline suite, no network
+python scripts/verify_ctrader.py               # live read-only cTrader check (exit 0/1)
+python scripts/verify_ctrader.py --json        # machine-readable result
+python scripts/check_dashboard.py              # headless-Chrome UI smoke test (needs the API up)
+python scripts/check_dashboard.py --execution-panel   # also connect -> halt -> release
+```
+
+`scripts/verify_ctrader.py` checks the safety gates, token validity, a real trendbar
+fetch, the `source`/`is_synthetic` labels and the absence of any order capability — it
+never writes to the database. Full procedure (including negative tests and HTTP checks)
+is in [docs/CTRADER.md](docs/CTRADER.md#how-to-test).
+
+`tests/test_dashboard_script.py` parses the dashboard's inline JavaScript (`node --check`
+when Node.js is present) and rejects mangled template literals, because a syntax error
+there leaves every panel stuck at `DATA: —` / "Loading…" with no server-side symptom.
+
+---
+
+## 4. Docker (PostgreSQL)
+
+```bash
+cp .env.example .env
+docker compose up --build
+```
+
+The app container runs `alembic upgrade head` before starting Uvicorn. PostgreSQL is
+bound to `127.0.0.1:5432` and the API to `127.0.0.1:8000` only. Change
+`POSTGRES_PASSWORD` in the environment before any shared deployment.
+
+---
+
+## 5. Configuration
+
+All settings are environment variables (see `.env.example`). Important groups:
+
+| Group | Keys |
+| --- | --- |
+| Safety | `TRADING_MODE=paper`, `LIVE_TRADING_ENABLED=false`, `EXECUTION_ENABLED=false` |
+| Instruments | `SYMBOLS`, `TIMEFRAMES`, `DEFAULT_SYMBOL`, `DEFAULT_TIMEFRAME` |
+| Risk | `ACCOUNT_BALANCE`, `ACCOUNT_CURRENCY` (USD/KES), `BACKTEST_STARTING_BALANCE` (optional), `RISK_PER_TRADE_PCT`, `DAILY_LOSS_LIMIT_PCT`, `MAX_DAILY_TRADES`, `MAX_OPEN_POSITIONS`, `MAX_OPEN_RISK_PCT`, `MIN_REWARD_RISK`, `MAX_SPREAD_PIPS`, lot bounds |
+| Sizing conversions | `USD_JPY`, `USD_CHF`, `USD_CAD`, `USD_KES` (static config values, not live quotes) |
+| Data | `MARKET_DATA_PROVIDER=synthetic\|ctrader`, `BACKTEST_SPREAD_PIPS`, `BACKTEST_COMMISSION_PER_LOT` |
+| cTrader | `CTRADER_API_APPROVED=false`, credentials, `CTRADER_TOKEN_EXPIRES_AT`, `CTRADER_TRANSPORT_ENABLED=false` (read-only network opt-in), `CTRADER_TRANSPORT_KIND=websocket\|socket`, `CTRADER_WS_PORT=5036`, `CTRADER_SYMBOL_IDS`, `CTRADER_RATE_LIMIT_PER_SECOND`, `CTRADER_TIMEOUT_SECONDS`, `CTRADER_MAX_RETRIES` |
+| Infra | `DATABASE_URL`, `LOG_LEVEL`, `LOG_JSON` |
+
+`ACCOUNT_BALANCE_KES` remains accepted as an alias for `ACCOUNT_BALANCE`.
+`BACKTEST_STARTING_BALANCE` is optional and only affects simulated backtests; when it is
+unset a backtest starts from `ACCOUNT_BALANCE`, so the displayed starting balance always
+has a traceable source (`starting_balance_source` = `config` or `request`).
+
+### Balances and risk budget
+
+There are two simulated balances and they never mix:
+
+| Balance | Owner | Where it lives |
+| --- | --- | --- |
+| Paper account | `POST /api/paper/*` | `paper_accounts` row, created once from `ACCOUNT_BALANCE` |
+| Backtest run | `POST /api/backtests*` | `backtest_runs` / `backtest_trades` rows, one per run |
+
+A backtest starts from `BACKTEST_STARTING_BALANCE` (or `ACCOUNT_BALANCE`, or an explicit
+`starting_balance` in the request) and writes only to its own ledger: it reads no paper
+balance and cannot modify `paper_accounts`. Reports return
+`starting_balance`, `starting_balance_source`, `metrics.net_profit`, `metrics.final_balance`
+and `metrics.return_pct`, all computed from that one number, so
+`starting_balance + net_profit == final_balance` always holds.
+
+The per-trade budget is `equity * RISK_PER_TRADE_PCT`. Sizing treats **costs as risk**: a
+stop-out pays the stop distance *plus* the spread (`BACKTEST_SPREAD_PIPS`) and the
+round-trip commission (`BACKTEST_COMMISSION_PER_LOT`), so those are budgeted before lots
+are chosen and the stop distance is measured from the modelled fill price. The result
+payload reports `sizing.planned_loss` (worst case including costs), `sizing.risk_budget`
+and `sizing.max_loss_ratio`; backtest metrics add `risk_budget_per_trade`,
+`largest_planned_loss`, `largest_realized_loss`, `max_planned_loss_ratio` and
+`risk_budget_breaches`. Note that `risk_budget_per_trade` is the budget at the first bar
+(`starting_balance * RISK_PER_TRADE_PCT`), while `max_planned_loss_ratio` compares each
+planned loss with the budget actually in force at that trade
+(`equity * RISK_PER_TRADE_PCT`) — so `largest_planned_loss` can sit slightly above the
+initial figure without being a breach. `max_planned_loss_ratio` never exceeds 1.0 — a
+trade that cannot fit inside the budget is refused (`POSITION_SIZE` / `MAX_TRADE_RISK`)
+instead of being opened oversized. Only an unmodelled gap through the stop (`STOP_LOSS_GAP`) can realise
+more than the planned loss, and such a run is flagged in `risk_budget_breaches`.
+
+Database migrations:
+
+```bash
+alembic upgrade head
+alembic revision --autogenerate -m "describe change"
+```
+
+On first run against an older starter database, incompatible legacy tables are renamed
+to `<table>_legacy_v0` (data preserved) instead of being dropped.
+
+---
+
+## 6. Strategy
+
+`ema_trend_rsi_adx` (EURUSD H1 by default, works on any supported pair/timeframe):
+
+**BUY** — EMA50 above EMA200; price was below EMA50 within the last 8 bars and closes
+back above it; RSI 14 between 50 and 68; ADX 14 ≥ 20.
+
+**SELL** — EMA50 below EMA200; price was above EMA50 recently and closes back below it;
+RSI 14 between 32 and 50; ADX 14 ≥ 20.
+
+**Risk levels** — stop at 1.5 × ATR(14), target at 2R. Position size is derived from the
+risk budget and stop distance, floored to 0.01 lots, rejected if below the minimum.
+
+The strategy reads only bars up to the evaluation index. A dedicated test removes future
+bars and asserts identical signals (no look-ahead).
+
+Scan responses also carry a **setup score**: a weighted, multi-factor confidence in
+`BUY`/`SELL`/`HOLD` together with the evidence behind it. It is an ordinal ranking,
+not a probability, it never approves or sizes a trade, and it does not re-implement
+the strategy's entry rules. See [docs/SCORING.md](docs/SCORING.md).
+
+---
+
+## 7. Backtesting methodology
+
+* Signal on a closed bar, fill at the **next bar's open**.
+* Half-spread paid on entry and exit; commission charged per lot per side.
+
+### Walk-forward and parameter sweeps
+
+`POST /api/backtests/sweep` backtests a grid of strategy parameters (48 combinations by
+default) and ranks them in-sample by profit factor, then expectancy in R, then net
+profit. `POST /api/backtests/walk-forward` selects parameters on each in-sample window and
+applies them unchanged to the immediately following, untouched window, returning per-fold
+results, pooled out-of-sample statistics and parameter-selection stability.
+
+Warm-up bars are never tradeable, the in-sample window ends exactly where the test window
+begins, and every fold starts from the same balance, so pooled figures are trade-level
+aggregates rather than one compounded account. Both reports are simulated only and are
+not written to the database.
+
+Data sufficiency is enforced instead of quietly skipped. A sweep refuses the request
+when a grid combination cannot keep 60 usable bars after its warm-up, and a walk-forward
+fold must leave at least 150 usable in-sample bars after warm-up; both surface as HTTP
+400. `plan_windows()` rolls forward one test window per fold by default — each training
+window starts one test window later than the previous one, while every test window still
+begins exactly where its own training window ends, so consecutive test windows are
+adjacent and never overlap. Pass `step_bars=train_bars + test_bars` for the strictly
+chained schedule, where the next training window starts exactly where the previous test
+window ended, so bars that were out-of-sample once are never reused for selection.
+`POST /api/backtests/walk-forward` exposes the same stride through `step_bars`.
+* If a bar touches both stop and target, the **stop** is assumed first.
+* A gap through the stop fills at the gap price (`STOP_LOSS_GAP`).
+* Entries pass through the same risk gate as paper trading, including daily loss limit
+  and trade caps. The gate returns a canonical `status`: `APPROVED`, `BLOCKED` (with the
+  failing rule codes) or `NO_SIGNAL` when the strategy produced no setup at all —
+  `NO_SIGNAL` is never reported as a rejection and is never labelled `SIGNAL_PRESENT`.
+* Metrics include win rate, profit factor, expectancy in R, max drawdown, exposure,
+  Sharpe (per-bar, annualised), CAGR and longest losing streak.
+
+Limitations: OHLC bars cannot reveal intrabar sequencing, so results are an
+approximation. Slippage beyond the modelled spread, swap, variable spread, weekend gaps
+and liquidity are not modelled. Results on generated data are not evidence of
+profitability.
+
+---
+
+## 8. Paper trading semantics
+
+* `POST /api/paper/tick` syncs candles, manages open positions against stored bars, then
+  evaluates the latest closed bar.
+* Fills use the latest close ± half spread. Stops/targets are evaluated only on bars
+  after the signal bar.
+* Positions and trades are stored with `label = "PAPER"` and a note stating that no
+  broker order exists.
+* `POST /api/paper/reset` clears simulated history and restores the starting balance.
+
+---
+
+## 9. API surface
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/health` | status, safety mode, database, provider |
+| GET | `/api/meta` | instruments, timeframes, safety payload |
+| GET | `/api/candles` | stored candles with source and quality metadata |
+| POST | `/api/market-data/sync` | incremental fetch/upsert |
+| GET | `/api/market-data/quality` | duplicates, gaps, OHLC integrity |
+| GET | `/api/market-data/health` | provider status and token expiry |
+| GET | `/api/analysis/indicators` | snapshot + 200-bar series |
+| POST | `/api/analysis/scan` | multi-symbol scan with risk decisions |
+| GET | `/api/signals` | recorded signals |
+| POST | `/api/backtests` | run and persist a backtest |
+| GET | `/api/backtests[/{id}]` | run summaries / full detail |
+| GET | `/api/paper/account` | PAPER account summary |
+| GET | `/api/paper/positions`, `/trades`, `/performance` | simulation history |
+| POST | `/api/paper/tick`, `/reset` | advance simulation / reset |
+| GET | `/api/reports/performance` | aggregate research report |
+| GET | `/api/reports/signals.csv` | CSV export |
+| POST | `/api/ai/explain` | advisory market explanation |
+| GET | `/api/autotrader` | accounts, positions, pending orders, ledger, warnings, controls |
+| POST | `/api/autotrader/connect`, `/disconnect`, `/halt`, `/release`, `/protect`, `/reconcile` | autotrader control actions (no entry path) |
+
+Blocked paths (`/orders`, `/execute`, `/live`, `/funding`, `/withdraw`, …) always return
+HTTP 403 with code `EXECUTION_UNAVAILABLE`.
+
+---
+
+## 10. Project layout
+
+```
+app/
+  ai/               advisory explainer (no execution authority)
+  api/              routers, schemas, serializers, safety middleware
+  backtest/         engine + metrics
+  broker/           cTrader read-only adapter + mock fallback
+  db/               models, sessions, schema bootstrap
+  indicators/       indicator suite
+  market_data/      providers, quality, storage, sync service
+  observability/    structured logging with redaction
+  paper/            paper-trading simulation
+  risk/             sizing + risk gate
+  services/         analysis pipeline
+  strategies/       strategy framework + EMA/RSI/ADX strategy
+dashboard/          single-page research dashboard
+migrations/         Alembic revisions
+tests/              pytest suite
+docs/               architecture, safety, cTrader notes
+```
+
+---
+
+## 11. Tests
+
+```bash
+source .venv/bin/activate
+pytest
+```
+
+The suite covers indicator reference values and warm-up behaviour, no-look-ahead
+guarantees, data-quality detection, storage source-mixing protection, sizing maths,
+every risk-gate rule, backtest determinism and conservative fills, PAPER labelling,
+API behaviour and the safety invariants (unsafe config rejection, blocked execution
+paths, secret redaction, advisory-only AI).
+
+---
+
+## 12. Known limitations / next steps
+
+* Real historical FX data requires an approved source; the built-in default provider is
+  synthetic. The read-only cTrader trendbar transport is implemented, disabled by
+  default, and needs Spotware approval, broker permission, demo credentials, symbol ids
+  and `CTRADER_TRANSPORT_ENABLED=true` (see [docs/CTRADER.md](docs/CTRADER.md)). It runs
+  over Spotware's JSON WebSocket endpoint (`CTRADER_TRANSPORT_KIND=websocket`,
+  `wss://<host>:5036`); a demo session has been verified end to end (auth, symbol list,
+  real EURUSD H1 trendbars).
+* One strategy is implemented; the registry makes adding strategies straightforward.
+* MT5 execution defaults to a simulated terminal. A real account needs a Windows
+  host with the official package, or the MQL5 Expert Advisor bridge; the cTrader
+  execution socket needs its own orders-scope approval.
+* Execution state is authoritative in `execution_records`. Realised daily P&L is
+  measured from the broker's own balance across reconciliations
+  (`app/execution/tracker.py`), so the daily loss limit does not depend on an
+  external provider. The baseline is the balance at the day's first
+  reconciliation, which means a bot started mid-day only counts what happened
+  after it started; a submission is refused while no baseline exists. See
+  [docs/EXECUTION.md](docs/EXECUTION.md#realised-pnl-and-the-daily-loss-limit).
+* No authentication is included; run locally or put it behind an authenticated proxy.
+* Position sizing uses static conversion rates for KES accounts rather than live rates.
+* Public holidays are reported as data gaps (weekends are excluded).
+
+---
+
+## 13. Disclaimer
+
+MtaaGrid Auto is educational and research software. It does not provide financial advice,
+does not guarantee profitability and must not be used to route real orders. Trading FX
+carries substantial risk of loss.

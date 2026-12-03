@@ -1,0 +1,226 @@
+"""cTrader Open API integration surface (read-only).
+
+Design constraints:
+
+* The adapter is **read-only**.  It exposes market data and account health
+  only; there are no order, position-modification or funding methods, and
+  none may be added without a deliberate product decision and broker
+  authorization.
+* Spotware API approval and broker permission are separate requirements.
+  Until both exist, :class:`CTraderMockProvider` supplies clearly labelled
+  simulated candles so the rest of the platform can be developed and tested.
+* Fetching real candles needs a third opt-in, ``CTRADER_TRANSPORT_ENABLED``,
+  because it opens a network session.  It is not an execution switch: the
+  transport can only send application/account auth and trendbar requests.
+* Tokens are held as ``SecretStr`` and never returned by :meth:`health`.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from datetime import datetime, timezone
+
+import pandas as pd
+
+from app.broker.ctrader_protocol import (
+    CTraderAPIError,
+    CTraderError,
+    CTraderNotAuthorised,
+    CTraderProtocolError,
+    CTraderTimeout,
+    CTraderTransportUnavailable,
+    build_trendbars_frame,
+    drop_unclosed_bars,
+)
+from app.broker.ctrader_transport import CTraderJSONTransport
+from app.broker.ctrader_ws_transport import CTraderWebSocketTransport
+from app.config import Settings, settings
+from app.market_data.base import MarketDataProvider, ProviderHealth
+from app.market_data.instruments import get_instrument, normalise_symbol, normalise_timeframe
+from app.market_data.quality import normalise_candles
+from app.market_data.synthetic import generate_synthetic_candles
+
+__all__ = [
+    "CTraderAPIError",
+    "CTraderError",
+    "CTraderJSONTransport",
+    "CTraderMockProvider",
+    "CTraderNotAuthorised",
+    "CTraderProtocolError",
+    "CTraderReadOnlyProvider",
+    "CTraderTimeout",
+    "CTraderTransportUnavailable",
+    "CTraderWebSocketTransport",
+]
+
+logger = logging.getLogger(__name__)
+
+
+class CTraderMockProvider(MarketDataProvider):
+    """Simulated feed used while Spotware/broker approval is pending."""
+
+    name = "ctrader-mock"
+    is_synthetic = True
+    description = (
+        "SIMULATED cTrader feed. No broker connection is made and no account data is read."
+    )
+
+    def __init__(self, config: Settings | None = None) -> None:
+        self.config = config or settings
+
+    def fetch_candles(
+        self,
+        symbol: str,
+        timeframe: str,
+        limit: int = 300,
+        end: datetime | None = None,
+    ) -> pd.DataFrame:
+        frame = generate_synthetic_candles(symbol, timeframe, limit, end=end, source=self.name)
+        return normalise_candles(frame, symbol, timeframe, source=self.name)
+
+    def health(self) -> ProviderHealth:
+        return ProviderHealth(
+            name=self.name,
+            healthy=True,
+            simulated=True,
+            detail=self.description,
+        )
+
+
+class CTraderReadOnlyProvider(MarketDataProvider):
+    """Read-only adapter for an approved cTrader Open API application.
+
+    Real candles are only fetched when all of the following hold: Spotware
+    approval is recorded, credentials are present, the account is demo, the
+    transport is explicitly enabled and a symbol id is configured.  Otherwise
+    the provider fails with a clear error rather than pretending to be
+    connected or generating candles of its own.
+    """
+
+    name = "ctrader"
+    is_synthetic = False
+    description = "cTrader Open API, read-only trendbars (no order capability)"
+    SUPPORTS_ORDER_PLACEMENT = False
+    REQUIRED_SCOPES = ("trendbars",)
+
+    def __init__(
+        self,
+        config: Settings | None = None,
+        transport: CTraderJSONTransport | None = None,
+    ) -> None:
+        self.config = config or settings
+        if not self.config.ctrader_api_approved:
+            raise CTraderNotAuthorised(
+                "cTrader API approval is required before connecting. "
+                "Keep CTRADER_API_APPROVED=false to use the mock feed."
+            )
+        if not self.config.ctrader_credentials_present:
+            raise CTraderNotAuthorised(
+                "cTrader credentials are incomplete. Set client id, client secret and access token "
+                "in the environment, never in source code."
+            )
+        if not self.config.ctrader_is_demo:
+            raise CTraderNotAuthorised(
+                "Only demo accounts are supported. Live accounts are outside the safety scope."
+            )
+        self._transport = transport
+        self._transport_lock = threading.Lock()
+
+    @property
+    def transport(self) -> CTraderJSONTransport | CTraderWebSocketTransport:
+        """The lazily created transport, gated by an explicit network opt-in."""
+
+        if not self.config.ctrader_transport_enabled:
+            raise CTraderTransportUnavailable(
+                "The cTrader read-only transport is disabled. Set "
+                "CTRADER_TRANSPORT_ENABLED=true only after Spotware approval and broker "
+                "permission; it can request trendbars and nothing else."
+            )
+        with self._transport_lock:
+            if self._transport is None:
+                self._transport = self._build_transport()
+        return self._transport
+
+    def _build_transport(self) -> CTraderJSONTransport | CTraderWebSocketTransport:
+        """Pick the wire format.
+
+        Spotware serves JSON only over the WebSocket endpoint (5036); JSON on
+        the protobuf port (5035) is dropped by the proxy.  ``socket`` is kept
+        for the protobuf-framed path and for injected test transports.
+        """
+
+        if self.config.ctrader_transport_kind == "websocket":
+            return CTraderWebSocketTransport(self.config)
+        return CTraderJSONTransport(self.config)
+
+    def _symbol_id(self, symbol: str) -> int:
+        try:
+            mapping = self.config.ctrader_symbol_map
+        except ValueError as exc:
+            raise CTraderError(f"Invalid CTRADER_SYMBOL_IDS: {exc}") from exc
+        symbol_id = mapping.get(symbol)
+        if symbol_id is None:
+            raise CTraderError(
+                f"No cTrader symbol id configured for {symbol}. Set CTRADER_SYMBOL_IDS "
+                'using ids from your broker symbol list, e.g. "EURUSD=1,GBPUSD=2".'
+            )
+        return symbol_id
+
+    def fetch_candles(
+        self,
+        symbol: str,
+        timeframe: str,
+        limit: int = 300,
+        end: datetime | None = None,
+    ) -> pd.DataFrame:
+        symbol = normalise_symbol(symbol)
+        timeframe = normalise_timeframe(timeframe)
+        if limit < 1:
+            raise ValueError("limit must be at least 1")
+
+        symbol_id = self._symbol_id(symbol)
+        transport = self.transport
+        bars = transport.get_trendbars(symbol_id, timeframe, limit=limit, end=end)
+
+        digits = get_instrument(symbol).digits
+        frame = build_trendbars_frame(bars, symbol, timeframe, self.name, digits)
+        frame = drop_unclosed_bars(frame, timeframe, datetime.now(timezone.utc))
+        if frame.empty:
+            raise CTraderError(
+                f"cTrader returned no closed {symbol} {timeframe} candles. "
+                "Check the symbol id and period; no candles are fabricated."
+            )
+
+        logger.info(
+            "Fetched cTrader trendbars",
+            extra={
+                "symbol": symbol,
+                "timeframe": timeframe,
+                "event": "ctrader_trendbars",
+            },
+        )
+        return normalise_candles(frame, symbol, timeframe, source=self.name)
+
+    def token_status(self) -> dict:
+        expires_at = self.config.ctrader_token_expires_at
+        if expires_at is None:
+            return {"token_valid": None, "token_expires_in_seconds": None}
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        remaining = int((expires_at - datetime.now(timezone.utc)).total_seconds())
+        return {"token_valid": remaining > 0, "token_expires_in_seconds": remaining}
+
+    def health(self) -> ProviderHealth:
+        token = self.token_status()
+        detail = self.description
+        if not self.config.ctrader_transport_enabled:
+            detail += " (transport disabled: set CTRADER_TRANSPORT_ENABLED=true to fetch)"
+        return ProviderHealth(
+            name=self.name,
+            healthy=True,
+            simulated=False,
+            detail=detail,
+            token_valid=token["token_valid"],
+            token_expires_in_seconds=token["token_expires_in_seconds"],
+        )

@@ -1,0 +1,801 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MtaaGrid Auto — Research &amp; Paper Trading</title>
+<style>
+:root{
+  color-scheme:dark;
+  --bg:#070b16; --panel:#0e1626; --panel-2:#121c30; --line:#22304a;
+  --text:#e6ebf5; --muted:#93a1bd; --accent:#7c9cff; --accent-2:#38d5a5;
+  --warn:#f5b942; --danger:#ff6b81; --paper:#4ad2ff;
+  font-family:"Inter",system-ui,-apple-system,Segoe UI,sans-serif;
+}
+*{box-sizing:border-box}
+body{margin:0;background:radial-gradient(1200px 600px at 20% -10%,#152244 0%,var(--bg) 55%);color:var(--text);min-height:100vh}
+header{display:flex;flex-wrap:wrap;gap:16px;align-items:center;justify-content:space-between;padding:22px 28px;border-bottom:1px solid var(--line)}
+.brand{display:flex;align-items:center;gap:12px}
+.logo{width:38px;height:38px;border-radius:11px;background:linear-gradient(135deg,var(--accent),var(--accent-2));display:grid;place-items:center;font-weight:800;color:#07101f;font-size:18px}
+h1{font-size:19px;margin:0;letter-spacing:.2px}
+.sub{color:var(--muted);font-size:12px;margin-top:3px}
+.badges{display:flex;gap:8px;flex-wrap:wrap}
+.badge{font-size:11px;font-weight:700;letter-spacing:.6px;padding:6px 10px;border-radius:999px;border:1px solid var(--line);background:var(--panel);color:var(--muted)}
+.badge.paper{color:var(--paper);border-color:#1c4f63;background:#0a2230}
+.badge.safe{color:var(--accent-2);border-color:#1d4f42;background:#0a2a24}
+.badge.warn{color:var(--warn);border-color:#4f3f1d;background:#2a210c}
+main{padding:22px 28px 48px;display:grid;gap:18px;grid-template-columns:repeat(auto-fit,minmax(340px,1fr))}
+.panel{background:linear-gradient(180deg,var(--panel),var(--panel-2));border:1px solid var(--line);border-radius:16px;padding:18px;min-width:0}
+.panel.wide{grid-column:1/-1}
+.panel h2{font-size:13px;text-transform:uppercase;letter-spacing:1.1px;color:var(--muted);margin:0 0 14px}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+label{font-size:11px;color:var(--muted);display:block;margin-bottom:4px;text-transform:uppercase;letter-spacing:.6px}
+select,input{background:#0a1222;border:1px solid var(--line);color:var(--text);padding:9px 10px;border-radius:9px;font-size:13px;min-width:0}
+select:focus,input:focus,button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+button{background:linear-gradient(180deg,#4f74ff,#3f5fe0);color:#fff;border:0;padding:9px 14px;border-radius:9px;font-size:13px;font-weight:600;cursor:pointer}
+button.secondary{background:#17233a;border:1px solid var(--line);color:var(--text)}
+button:disabled{opacity:.55;cursor:not-allowed}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px}
+.kpi{background:#0a1322;border:1px solid var(--line);border-radius:12px;padding:12px}
+.kpi span{display:block;color:var(--muted);font-size:10.5px;text-transform:uppercase;letter-spacing:.7px}
+.kpi strong{display:block;font-size:19px;margin-top:5px;font-variant-numeric:tabular-nums}
+.kpi small{color:var(--muted);font-size:11px}
+#chart{height:420px;width:100%}
+.chart-note{color:var(--muted);font-size:11px;margin-top:8px}
+.indicators{display:grid;grid-template-columns:repeat(auto-fit,minmax(96px,1fr));gap:8px}
+.ind{background:#0a1322;border:1px solid var(--line);border-radius:10px;padding:9px}
+.ind span{font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.6px}
+.ind b{display:block;font-size:13px;margin-top:4px;font-variant-numeric:tabular-nums}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+th{position:sticky;top:0;background:#0b1424;text-align:left;color:var(--muted);font-weight:600;font-size:10.5px;letter-spacing:.7px;text-transform:uppercase;padding:8px 8px;border-bottom:1px solid var(--line)}
+td{padding:8px;border-bottom:1px solid #18243a;white-space:nowrap;font-variant-numeric:tabular-nums}
+tr:last-child td{border-bottom:0}
+.buy{color:var(--accent-2)} .sell{color:var(--danger)} .muted{color:var(--muted)}
+.tag{font-size:10px;font-weight:700;padding:3px 7px;border-radius:999px;border:1px solid var(--line);color:var(--muted);letter-spacing:.4px}
+.tag.ok{color:var(--accent-2);border-color:#1d4f42}
+.tag.no{color:var(--warn);border-color:#4f3f1d}
+pre{background:#080f1c;border:1px solid var(--line);border-radius:10px;padding:12px;font-size:11.5px;overflow:auto;max-height:260px;color:#c9d4ea}
+.scroll{max-height:280px;overflow:auto}
+/* Keep the gate verdict readable and visible: compact cells so the full table
+   fits at desktop width, plus a sticky verdict column on narrow viewports. */
+.table-gate{font-size:12px}
+.table-gate th,.table-gate td{padding:6px 5px}
+.table-gate th:last-child,.table-gate td:last-child{position:sticky;right:0;background:#0b1424;box-shadow:-6px 0 8px -6px #000a}
+.table-gate td:last-child{background:#0a1222}
+.metric{display:flex;justify-content:space-between;gap:10px;padding:6px 0;border-bottom:1px dashed #1a2740;font-size:12.5px}
+.metric:last-child{border-bottom:0}
+.metric span{color:var(--muted)}
+.notice{border:1px solid #4f3f1d;background:#241d0c;color:var(--warn);padding:10px 12px;border-radius:10px;font-size:12px;margin-bottom:12px}
+.footer{padding:0 28px 32px;color:var(--muted);font-size:11.5px;line-height:1.6}
+.toast{position:fixed;right:18px;bottom:18px;background:#12203a;border:1px solid var(--line);padding:10px 14px;border-radius:10px;font-size:12.5px;opacity:0;transform:translateY(6px);transition:.2s;max-width:min(420px,90vw)}
+.toast.show{opacity:1;transform:none}
+@media (max-width:640px){
+  main{padding:16px}
+  header{padding:16px}
+  #chart{height:320px}
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <div class="logo">MG</div>
+    <div>
+      <h1>MtaaGrid Auto</h1>
+      <div class="sub">Forex research · backtesting · paper trading</div>
+    </div>
+  </div>
+  <div class="badges">
+    <div class="badge safe">LIVE TRADING DISABLED</div>
+    <div class="badge paper">PAPER MODE</div>
+    <div class="badge" id="providerBadge">DATA: —</div>
+  </div>
+</header>
+
+<main>
+  <section class="panel wide">
+    <div class="notice" id="dataNotice">Candles shown here are generated test data unless the source badge says otherwise. Simulated results only.</div>
+    <div class="row" style="justify-content:space-between">
+      <div class="row">
+        <div><label for="symbol">Symbol</label><select id="symbol"></select></div>
+        <div><label for="timeframe">Timeframe</label><select id="timeframe"></select></div>
+        <div><label for="limit">Bars</label><input id="limit" type="number" value="600" min="120" max="5000" style="width:100px"></div>
+        <div style="align-self:flex-end"><button id="loadBtn">Load market</button></div>
+      </div>
+      <div class="badges" style="align-self:flex-end">
+        <div class="badge" id="sourceBadge">source: —</div>
+        <div class="badge" id="qualityBadge">quality: —</div>
+      </div>
+    </div>
+    <div id="chart" style="margin-top:16px"></div>
+    <div class="chart-note" id="chartNote">Candles with EMA 50 / EMA 200 overlay. Chart library loads from a CDN.</div>
+  </section>
+
+  <section class="panel">
+    <h2>Latest indicators</h2>
+    <div class="indicators" id="indicators"><div class="muted">Load market data to compute indicators.</div></div>
+  </section>
+
+  <section class="panel">
+    <h2>Research scan</h2>
+    <p class="muted" style="font-size:12px;margin-top:-6px">Runs the deterministic EMA/RSI/ADX strategy and the risk gate on the latest closed bar.</p>
+    <div class="row"><button id="scanBtn">Scan all symbols</button><span class="muted" id="scanMeta"></span></div>
+    <div class="scroll" style="margin-top:12px"><table class="table-gate">
+      <thead><tr><th>Symbol</th><th>Dir</th><th>Entry</th><th>Stop</th><th>Target</th><th>R:R</th><th>Risk</th><th>Gate</th></tr></thead>
+      <tbody id="scanBody"><tr><td colspan="8" class="muted">No scan yet.</td></tr></tbody>
+    </table></div>
+  </section>
+
+  <section class="panel">
+    <h2>Backtest</h2>
+    <div class="row" style="align-items:flex-end">
+      <div><label for="btLimit">History bars</label><input id="btLimit" type="number" value="2000" min="300" max="20000" style="width:110px"></div>
+      <div><label for="btSpread">Spread (pips)</label><input id="btSpread" type="number" value="1.0" min="0" max="20" step="0.1" style="width:100px"></div>
+      <div><label for="btBalance">Balance <span class="muted" id="btBalanceHint">(config)</span></label><input id="btBalance" type="number" min="100" step="100" style="width:110px"></div>
+      <div><button id="btBtn">Run backtest</button></div>
+    </div>
+    <div class="chart-note" id="btNote">Results are labelled with the instrument they were run on.</div>
+    <div class="kpis" style="margin-top:14px" id="btKpis"></div>
+    <div class="scroll" style="margin-top:12px"><table>
+      <thead><tr><th>#</th><th>Dir</th><th>Entry</th><th>Exit</th><th>Lots</th><th>P&amp;L</th><th>R</th><th>Reason</th></tr></thead>
+      <tbody id="btTrades"><tr><td colspan="8" class="muted">No backtest yet.</td></tr></tbody>
+    </table></div>
+  </section>
+
+  <section class="panel">
+    <h2>Paper account</h2>
+    <div class="kpis" id="paperKpis"></div>
+    <div class="row" style="margin-top:12px">
+      <button id="tickBtn">Process newest bar</button>
+      <button class="secondary" id="refreshPaper">Refresh</button>
+      <button class="secondary" id="resetPaper">Reset</button>
+    </div>
+    <div class="scroll" style="margin-top:12px"><table>
+      <thead><tr><th>Symbol</th><th>Dir</th><th>Lots</th><th>Entry</th><th>uP&amp;L</th><th>Label</th></tr></thead>
+      <tbody id="paperPositions"><tr><td colspan="6" class="muted">No open positions.</td></tr></tbody>
+    </table></div>
+    <div class="scroll" style="margin-top:12px"><table>
+      <thead><tr><th>Symbol</th><th>Dir</th><th>P&amp;L</th><th>R</th><th>Exit</th><th>Label</th></tr></thead>
+      <tbody id="paperTrades"><tr><td colspan="6" class="muted">No closed paper trades yet.</td></tr></tbody>
+    </table></div>
+  </section>
+
+  <section class="panel wide">
+    <h2>Autotrader control panel</h2>
+    <p class="muted" style="font-size:12px;margin-top:-6px">
+      Broker execution is opt-in. This panel shows accounts, positions and the execution ledger,
+      and can halt trading, run protective management, reconcile and disconnect. It cannot open a
+      position: entries come from the strategy loop.
+    </p>
+    <div class="row" id="atTags" style="margin-bottom:12px"><span class="muted">Loading…</span></div>
+    <div class="kpis" id="atKpis"></div>
+    <div class="notice" id="atWarnings" style="margin-top:12px;display:none"></div>
+    <div class="row" style="margin-top:12px;align-items:flex-end">
+      <div><label for="atReason">Halt reason</label><input id="atReason" value="operator" style="width:170px"></div>
+      <button id="atConnect">Connect</button>
+      <button class="secondary" id="atHalt">Halt</button>
+      <button class="secondary" id="atRelease">Release halt</button>
+      <button class="secondary" id="atProtect">Protective pass</button>
+      <button class="secondary" id="atReconcile">Reconcile</button>
+      <button class="secondary" id="atDisconnect">Disconnect</button>
+      <button class="secondary" id="atRefresh">Refresh</button>
+    </div>
+    <div class="muted" id="atControlsNote" style="font-size:11.5px;margin-top:8px"></div>
+    <div class="scroll" style="margin-top:12px"><table>
+      <thead><tr><th>Broker</th><th>Env</th><th>State</th><th>Balance</th><th>Equity</th><th>Free margin</th><th>Trades today</th><th>Realised today</th><th>Daily loss</th><th>Drawdown</th></tr></thead>
+      <tbody id="atBrokers"><tr><td colspan="7" class="muted">Nothing connected.</td></tr></tbody>
+    </table></div>
+    <div class="scroll" style="margin-top:12px"><table>
+      <thead><tr><th>Broker</th><th>Symbol</th><th>Dir</th><th>Lots</th><th>Entry</th><th>Stop</th><th>Target</th><th>uP&amp;L</th></tr></thead>
+      <tbody id="atPositions"><tr><td colspan="8" class="muted">No open broker positions.</td></tr></tbody>
+    </table></div>
+    <div class="muted" id="atPending" style="font-size:12px;margin-top:10px">No pending orders.</div>
+    <div id="atValidation" style="font-size:12px;margin-top:12px"></div>
+    <div class="scroll" style="margin-top:12px"><table>
+      <thead><tr><th>Time</th><th>Broker</th><th>Symbol</th><th>Status</th><th>Lots</th><th>Broker id</th><th>Message</th></tr></thead>
+      <tbody id="atHistory"><tr><td colspan="7" class="muted">No execution records yet.</td></tr></tbody>
+    </table></div>
+  </section>
+
+  <section class="panel wide">
+    <h2>AI market explanation (advisory only)</h2>
+    <p class="muted" style="font-size:12px;margin-top:-6px">
+      The assistant explains indicators. It cannot approve, modify or execute anything.
+    </p>
+    <div class="row"><button id="aiBtn">Explain current market</button></div>
+    <div id="aiBox" class="scroll" style="margin-top:12px"><div class="muted">No explanation yet.</div></div>
+  </section>
+</main>
+
+<div class="footer">
+  MtaaGrid Auto is research and paper-trading software. Broker orders exist only in the opt-in
+  execution layer, which is off by default and demo-only; live trading stays locked and no funding or
+  withdrawal capability exists. Simulated figures are not financial advice and do not imply future
+  performance. Data marked <b>synthetic</b> or <b>mock</b> is generated, not market data.
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script src="https://unpkg.com/lightweight-charts@4.1.3/dist/lightweight-charts.standalone.production.js"></script>
+<script>
+const state = { meta: null, chart: null, candleSeries: null, ema50: null, ema200: null, symbol: "EURUSD", timeframe: "H1", lastBacktest: null, autotrader: null };
+
+const $ = (sel) => document.querySelector(sel);
+const fmt = (value, digits = 2) => (value === null || value === undefined || Number.isNaN(value)) ? "—" : Number(value).toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits });
+const pct = (value) => value === null || value === undefined ? "—" : `${fmt(value, 2)}%`;
+
+// The gate reports a canonical status. NO_SIGNAL means the strategy found no
+// setup at all, which is not a rejection and must never be rendered as the
+// inverted "SIGNAL_PRESENT" check name.
+function gateBadge(risk) {
+  const status = (risk && risk.status) || (risk && risk.approved ? "APPROVED" : "BLOCKED");
+  if (status === "APPROVED") return '<span class="tag ok">APPROVED</span>';
+  if (status === "NO_SIGNAL") return '<span class="tag">NO_SIGNAL</span>';
+  const code = (risk && (risk.display_code || (risk.codes || [])[0])) || "BLOCKED";
+  return `<span class="tag no">${code}</span>`;
+}
+
+function toast(message) {
+  const el = $("#toast");
+  el.textContent = message;
+  el.classList.add("show");
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => el.classList.remove("show"), 4200);
+}
+
+async function api(path, options = {}) {
+  const response = await fetch(path, { headers: { "Content-Type": "application/json" }, ...options });
+  const text = await response.text();
+  let body;
+  try { body = text ? JSON.parse(text) : {}; } catch { body = { detail: text }; }
+  if (!response.ok) {
+    const detail = body.detail;
+    const message = typeof detail === "string"
+      ? detail
+      : (detail && (detail.message || detail.code)) || `${response.status} ${response.statusText}`;
+    throw new Error(message);
+  }
+  return body;
+}
+
+async function loadMeta() {
+  try {
+    const meta = await api("/api/meta");
+    state.meta = meta;
+    const symbolSelect = $("#symbol");
+    const timeframeSelect = $("#timeframe");
+    symbolSelect.innerHTML = meta.symbols.map((s) => `<option value="${s}">${s}</option>`).join("");
+    timeframeSelect.innerHTML = meta.timeframes.map((t) => `<option value="${t}">${t}</option>`).join("");
+    symbolSelect.value = meta.default_symbol;
+    timeframeSelect.value = meta.default_timeframe;
+    state.symbol = meta.default_symbol;
+    state.timeframe = meta.default_timeframe;
+    $("#providerBadge").textContent = `MODE: ${meta.safety.mode.toUpperCase()} · ${meta.provider.toUpperCase()}`;
+    applyAccountDefaults(meta);
+  } catch (error) {
+    toast(`Could not load metadata: ${error.message}`);
+  }
+}
+
+function applyAccountDefaults(meta) {
+  state.account = meta.account || null;
+  if (!state.account) return;
+  const balanceInput = $("#btBalance");
+  state.backtestBalanceDefault = Number(state.account.backtest_starting_balance);
+  balanceInput.value = state.backtestBalanceDefault;
+  balanceInput.placeholder = "config";
+  $("#btBalanceHint").textContent = `(from ${state.account.backtest_starting_balance_source})`;
+  balanceInput.title = `Default backtest balance from configuration. Paper account starts at ${fmt(state.account.paper_starting_balance)} ${state.account.currency}; risk budget ${fmt(state.account.risk_budget_per_trade)} per trade.`;
+}
+
+function ensureChart() {
+  if (state.chart) return true;
+  const container = $("#chart");
+  const lib = window.LightweightCharts;
+  if (!lib) {
+    container.innerHTML = '<div class="muted" style="padding:18px">Chart library unavailable offline. Tables and analysis still work.</div>';
+    return false;
+  }
+  container.innerHTML = "";
+  const chart = lib.createChart(container, {
+    layout: { background: { color: "transparent" }, textColor: "#93a1bd" },
+    grid: { vertLines: { color: "#17243a" }, horzLines: { color: "#17243a" } },
+    rightPriceScale: { borderColor: "#22304a" },
+    timeScale: { borderColor: "#22304a", timeVisible: true },
+    crosshair: { mode: lib.CrosshairMode.Normal },
+    autoSize: true,
+  });
+  state.chart = chart;
+  state.candleSeries = chart.addCandlestickSeries({
+    upColor: "#38d5a5", downColor: "#ff6b81", borderUpColor: "#38d5a5",
+    borderDownColor: "#ff6b81", wickUpColor: "#38d5a5", wickDownColor: "#ff6b81",
+  });
+  state.ema50 = chart.addLineSeries({ color: "#7c9cff", lineWidth: 1.6, title: "EMA50" });
+  state.ema200 = chart.addLineSeries({ color: "#f5b942", lineWidth: 1.6, title: "EMA200" });
+  return true;
+}
+
+function toUnix(iso) { return Math.floor(new Date(iso).getTime() / 1000); }
+
+async function loadMarket() {
+  const symbol = $("#symbol").value;
+  const timeframe = $("#timeframe").value;
+  const limit = Math.max(60, Math.min(5000, Number($("#limit").value) || 600));
+  state.symbol = symbol;
+  state.timeframe = timeframe;
+  const button = $("#loadBtn");
+  button.disabled = true;
+  try {
+    const [candleData, indicatorData] = await Promise.all([
+      api(`/api/candles?symbol=${symbol}&timeframe=${timeframe}&limit=${limit}`),
+      api(`/api/analysis/indicators?symbol=${symbol}&timeframe=${timeframe}&limit=${limit}`),
+    ]);
+    state.last = { candleData, indicatorData };
+    $("#sourceBadge").textContent = `source: ${candleData.source}${candleData.is_synthetic ? " (SIMULATED)" : ""}`;
+    $("#qualityBadge").textContent = `quality: ${candleData.quality.validation_ok ? "ok" : "issues"} · gaps ${candleData.quality.missing_bars}`;
+    $("#dataNotice").textContent = candleData.is_synthetic
+      ? "SIMULATED DATA: these candles are generated for research and testing. They are not broker quotes."
+      : "Candles are imported historical data. Verify licensing and accuracy before relying on them.";
+    $("#dataNotice").style.borderColor = candleData.is_synthetic ? "#4f3f1d" : "#1d4f42";
+    $("#dataNotice").style.color = candleData.is_synthetic ? "#f5b942" : "#38d5a5";
+
+    if (ensureChart()) {
+      state.candleSeries.setData(candleData.candles.map((c) => ({
+        time: toUnix(c.timestamp), open: c.open, high: c.high, low: c.low, close: c.close,
+      })));
+      const series = indicatorData.series || [];
+      state.ema50.setData(series.filter((r) => r.ema50 !== null).map((r) => ({ time: toUnix(r.timestamp), value: r.ema50 })));
+      state.ema200.setData(series.filter((r) => r.ema200 !== null).map((r) => ({ time: toUnix(r.timestamp), value: r.ema200 })));
+      state.chart.timeScale().fitContent();
+    }
+    renderIndicators(indicatorData.indicators);
+    $("#chartNote").textContent = `${symbol} ${timeframe} · ${candleData.rows} bars · source ${candleData.source} · ${candleData.quality.issues.length ? candleData.quality.issues.join("; ") : "no data-quality issues detected"}`;
+  } catch (error) {
+    toast(`Market load failed: ${error.message}`);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function renderIndicators(ind) {
+  if (!ind) return;
+  const items = [
+    ["Close", fmt(ind.close, 5)],
+    ["EMA 20", fmt(ind.ema20, 5)],
+    ["EMA 50", fmt(ind.ema50, 5)],
+    ["EMA 200", fmt(ind.ema200, 5)],
+    ["RSI 14", fmt(ind.rsi14, 2)],
+    ["ADX 14", fmt(ind.adx14, 2)],
+    ["ATR 14", fmt(ind.atr14, 5)],
+    ["MACD hist", fmt(ind.macd_hist, 6)],
+    ["BB width", fmt(ind.bb_width, 4)],
+    ["Stoch RSI %K", fmt(ind.stoch_rsi_k, 2)],
+    ["Support", fmt(ind.support, 5)],
+    ["Resistance", fmt(ind.resistance, 5)],
+  ];
+  $("#indicators").innerHTML = items.map(([label, value]) => `<div class="ind"><span>${label}</span><b>${value}</b></div>`).join("");
+}
+
+async function scan() {
+  const button = $("#scanBtn");
+  button.disabled = true;
+  $("#scanMeta").textContent = "Scanning…";
+  try {
+    const payload = { timeframe: $("#timeframe").value, limit: 400 };
+    const data = await api("/api/analysis/scan", { method: "POST", body: JSON.stringify(payload) });
+    $("#scanMeta").textContent = `${data.scanned} symbols · ${data.signals} setups · ${data.no_signal ?? 0} no signal · ${data.approved} passed the risk gate`;
+    const rows = data.results.map((result) => {
+      const signal = result.signal;
+      const direction = signal ? signal.direction : "—";
+      const cls = direction === "BUY" ? "buy" : direction === "SELL" ? "sell" : "muted";
+      const gate = gateBadge(result.risk);
+      return `<tr>
+        <td>${result.symbol}</td>
+        <td class="${cls}">${direction}</td>
+        <td>${signal ? fmt(signal.entry_price, 5) : "—"}</td>
+        <td>${signal ? fmt(signal.stop_price, 5) : "—"}</td>
+        <td>${signal ? fmt(signal.target_price, 5) : "—"}</td>
+        <td>${signal ? fmt(signal.reward_risk, 2) : "—"}</td>
+        <td>${result.risk.lots ? fmt(result.risk.lots, 2) : "—"}</td>
+        <td>${gate}</td>
+      </tr>`;
+    }).join("");
+    $("#scanBody").innerHTML = rows || '<tr><td colspan="8" class="muted">No results.</td></tr>';
+  } catch (error) {
+    toast(`Scan failed: ${error.message}`);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function renderBacktest(data) {
+  const m = data.metrics;
+  const starting = data.starting_balance ?? m.starting_balance;
+  const source = data.starting_balance_source ? ` (${data.starting_balance_source})` : "";
+  const kpis = [
+    ["Starting balance", `${fmt(starting)}${source}`],
+    ["Trades", m.total_trades],
+    ["Win rate", pct(m.win_rate_pct)],
+    ["Net P&L", fmt(m.net_profit)],
+    ["Return", pct(m.return_pct)],
+    ["Profit factor", m.profit_factor === null ? "—" : fmt(m.profit_factor, 2)],
+    ["Expectancy R", fmt(m.expectancy_r, 3)],
+    ["Max DD", `${fmt(m.max_drawdown_pct)}%`],
+    ["Risk budget / trade (initial)", m.risk_budget_per_trade === null ? "—" : fmt(m.risk_budget_per_trade)],
+    ["Largest planned loss", m.largest_planned_loss === null ? "—" : fmt(m.largest_planned_loss)],
+    ["Worst planned loss vs budget", m.max_planned_loss_ratio === null || m.max_planned_loss_ratio === undefined ? "—" : `${fmt(m.max_planned_loss_ratio, 2)}×`],
+    ["Budget breaches", m.risk_budget_breaches ?? "—"],
+    ["Final balance", fmt(m.final_balance)],
+  ];
+  $("#btKpis").innerHTML = kpis.map(([label, value]) => `<div class="kpi"><span>${label}</span><strong>${value}</strong></div>`).join("");
+  const rows = (data.trades || []).slice(-60).map((trade, index) => `<tr>
+    <td>${index + 1}</td>
+    <td class="${trade.direction === "BUY" ? "buy" : "sell"}">${trade.direction}</td>
+    <td>${fmt(trade.entry_price, 5)}</td>
+    <td>${fmt(trade.exit_price, 5)}</td>
+    <td>${fmt(trade.lots, 2)}</td>
+    <td class="${trade.pnl >= 0 ? "buy" : "sell"}">${fmt(trade.pnl)}</td>
+    <td>${fmt(trade.r_multiple, 2)}</td>
+    <td class="muted">${trade.exit_reason}</td>
+  </tr>`).join("");
+  $("#btTrades").innerHTML = rows || '<tr><td colspan="8" class="muted">No trades were generated by this configuration.</td></tr>';
+}
+
+// Backtest results outlive the controls that produced them, so they are always
+// labelled with the symbol/timeframe they were run on. Changing the selector
+// afterwards makes the tables stale — say so instead of letting the numbers
+// look like they belong to the newly selected instrument.
+function updateBacktestNote() {
+  const note = $("#btNote");
+  if (!note) return;
+  const run = state.lastBacktest;
+  const currentSymbol = $("#symbol").value;
+  const currentTimeframe = $("#timeframe").value;
+  if (!run) {
+    note.textContent = "Results are labelled with the instrument they were run on.";
+    note.style.color = "var(--muted)";
+    return;
+  }
+  const label = `${run.symbol} ${run.timeframe} · ${run.bars} bars · source ${run.data_source} · start ${fmt(run.starting_balance)} (${run.starting_balance_source})`;
+  if (run.symbol !== currentSymbol || run.timeframe !== currentTimeframe) {
+    note.textContent = `STALE — these results are for ${run.symbol} ${run.timeframe}, not the selected ${currentSymbol} ${currentTimeframe}. ${label}. Re-run to refresh.`;
+    note.style.color = "var(--warn)";
+  } else {
+    note.textContent = label;
+    note.style.color = "var(--muted)";
+  }
+}
+
+async function runBacktest() {
+  const button = $("#btBtn");
+  button.disabled = true;
+  try {
+    const requested = Number($("#btBalance").value);
+    const payload = {
+      symbol: $("#symbol").value,
+      timeframe: $("#timeframe").value,
+      limit: Math.max(300, Math.min(20000, Number($("#btLimit").value) || 2000)),
+      spread_pips: Math.max(0, Number($("#btSpread").value) || 0),
+    };
+    // Only send an explicit balance when the operator overrides the configured
+    // default, so the report's starting_balance_source stays truthful ("config"
+    // when untouched, "request" when typed).
+    if (Number.isFinite(requested) && requested > 0 && requested !== state.backtestBalanceDefault) {
+      payload.starting_balance = requested;
+    }
+    const data = await api("/api/backtests", { method: "POST", body: JSON.stringify(payload) });
+    renderBacktest(data);
+    state.lastBacktest = {
+      symbol: data.symbol,
+      timeframe: data.timeframe,
+      bars: data.bars,
+      data_source: data.data_source,
+      starting_balance: data.starting_balance,
+      starting_balance_source: data.starting_balance_source,
+    };
+    updateBacktestNote();
+    toast(`Backtest complete: ${data.symbol} ${data.timeframe} — ${data.metrics.total_trades} simulated trades on ${data.data_source} data (start ${fmt(data.starting_balance)}, ${data.starting_balance_source}).`);
+  } catch (error) {
+    toast(`Backtest failed: ${error.message}`);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function renderPaper(account) {
+  const kpis = [
+    ["Equity", `${fmt(account.equity)} ${account.currency}`],
+    ["Starting balance", fmt(account.starting_balance)],
+    ["Balance", fmt(account.balance)],
+    ["Open positions", account.open_positions],
+    ["Open risk", fmt(account.open_risk)],
+  ];
+  $("#paperKpis").innerHTML = kpis.map(([label, value]) => `<div class="kpi"><span>${label}</span><strong>${value}</strong></div>`).join("");
+}
+
+async function loadPaper() {
+  try {
+    const [account, positions, trades] = await Promise.all([
+      api("/api/paper/account"),
+      api("/api/paper/positions"),
+      api("/api/paper/trades?limit=25"),
+    ]);
+    renderPaper(account);
+    const positionRows = positions.open_positions.map((p) => `<tr>
+      <td>${p.symbol}</td><td class="${p.direction === "BUY" ? "buy" : "sell"}">${p.direction}</td>
+      <td>${fmt(p.lots, 2)}</td><td>${fmt(p.entry_price, 5)}</td>
+      <td class="${p.unrealised_pnl >= 0 ? "buy" : "sell"}">${fmt(p.unrealised_pnl)}</td>
+      <td><span class="tag ok">${p.label}</span></td>
+    </tr>`).join("");
+    $("#paperPositions").innerHTML = positionRows || '<tr><td colspan="6" class="muted">No open positions.</td></tr>';
+    const tradeRows = trades.trades.map((t) => `<tr>
+      <td>${t.symbol}</td><td class="${t.direction === "BUY" ? "buy" : "sell"}">${t.direction}</td>
+      <td class="${t.pnl >= 0 ? "buy" : "sell"}">${fmt(t.pnl)}</td><td>${fmt(t.r_multiple, 2)}</td>
+      <td class="muted">${t.exit_reason}</td><td><span class="tag ok">${t.label}</span></td>
+    </tr>`).join("");
+    $("#paperTrades").innerHTML = tradeRows || '<tr><td colspan="6" class="muted">No closed paper trades yet.</td></tr>';
+  } catch (error) {
+    toast(`Paper account unavailable: ${error.message}`);
+  }
+}
+
+async function tick() {
+  const button = $("#tickBtn");
+  button.disabled = true;
+  try {
+    const data = await api("/api/paper/tick", {
+      method: "POST",
+      body: JSON.stringify({ symbol: $("#symbol").value, timeframe: $("#timeframe").value, limit: 400 }),
+    });
+    renderPaper(data.account);
+    const parts = [];
+    if (data.opened) parts.push(`opened ${data.opened.direction} ${data.opened.symbol}`);
+    if (data.closed.length) parts.push(`closed ${data.closed.length} position(s)`);
+    if (data.signal && !data.opened) parts.push(`signal ${data.signal.direction} held by risk gate`);
+    toast(parts.length ? `Paper tick: ${parts.join(", ")}.` : "Paper tick processed: no new setup on the latest closed bar.");
+    await loadPaper();
+  } catch (error) {
+    toast(`Paper tick failed: ${error.message}`);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function resetPaper() {
+  if (!confirm("Reset the PAPER account? Simulated trades and positions will be deleted.")) return;
+  try {
+    await api("/api/paper/reset", { method: "POST" });
+    await loadPaper();
+    toast("Paper account reset. No broker account was touched.");
+  } catch (error) {
+    toast(`Reset failed: ${error.message}`);
+  }
+}
+
+async function explain() {
+  const button = $("#aiBtn");
+  button.disabled = true;
+  $("#aiBox").innerHTML = '<div class="muted">Generating explanation…</div>';
+  try {
+    const data = await api("/api/ai/explain", {
+      method: "POST",
+      body: JSON.stringify({ symbol: $("#symbol").value, timeframe: $("#timeframe").value, limit: 400 }),
+    });
+    $("#aiBox").innerHTML = `
+      <p style="margin:0 0 10px">${data.summary}</p>
+      <div class="row" style="margin-bottom:10px">
+        <span class="tag">trend: ${data.trend}</span>
+        <span class="tag">momentum: ${data.momentum}</span>
+        <span class="tag">volatility: ${data.volatility}</span>
+        <span class="tag">${data.is_synthetic ? "SIMULATED DATA" : "imported data"}</span>
+      </div>
+      <ul style="margin:0 0 10px 18px;padding:0;font-size:12.5px;line-height:1.65">
+        ${data.observations.map((item) => `<li>${item}</li>`).join("")}
+      </ul>
+      <div class="muted" style="font-size:11.5px">${data.disclaimer}</div>`;
+  } catch (error) {
+    $("#aiBox").innerHTML = `<div class="muted">Explanation failed: ${error.message}</div>`;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function renderAutotrader(data) {
+  const auth = data.authorisation || {};
+  const tag = (label, kind) => `<span class="tag ${kind || ""}">${label}</span>`;
+  $("#atTags").innerHTML = [
+    tag(`mode ${data.mode}`, data.mode === "live" ? "no" : ""),
+    tag(`layer ${auth.layer_enabled ? "enabled" : "disabled"}`, auth.layer_enabled ? "ok" : "no"),
+    tag(data.halted ? "HALTED" : "trading", data.halted ? "no" : "ok"),
+    tag(`routing ${auth.routing || "—"}`),
+    tag(`live ${auth.live_allowed ? "unlocked" : "locked"}`, auth.live_allowed ? "no" : "ok"),
+  ].join("");
+
+  const brokers = data.brokers || [];
+  const connected = brokers.filter((b) => b.connected);
+  const tradesToday = brokers.reduce((sum, b) => sum + ((b.daily && b.daily.trades_today) || 0), 0);
+  // Realised P&L is only shown when a reconciliation established it; a
+  // missing baseline renders as an em dash rather than as zero.
+  const realisedKnown = brokers.some((b) => b.daily && typeof b.daily.realised_pnl === "number");
+  const realised = brokers.reduce((sum, b) => sum + ((b.daily && typeof b.daily.realised_pnl === "number") ? b.daily.realised_pnl : 0), 0);
+  // Server-computed readout: daily loss against the configured limit, and
+  // equity below the day's high-water mark. Unknown renders as an em dash.
+  const risk = data.risk || {};
+  const riskDaily = risk.daily || {};
+  const riskDrawdown = risk.drawdown || {};
+  const dailyLossText = riskDaily.known
+    ? `${fmt(riskDaily.used)} / ${fmt(riskDaily.limit)}${typeof riskDaily.used_pct === "number" ? ` (${fmt(riskDaily.used_pct, 0)}%)` : ""}`
+    : "—";
+  const drawdownText = riskDrawdown.known ? `${fmt(riskDrawdown.pct, 2)}%` : "—";
+  const unprotected = (data.exposure && data.exposure.unprotected) || [];
+  const kpis = [
+    ["Connected", `${connected.length}/${brokers.length}`],
+    ["Open positions", (data.exposure && data.exposure.open_positions) || 0],
+    ["Open volume", fmt(data.exposure && data.exposure.open_volume, 2)],
+    ["Stops", unprotected.length ? `${unprotected.length} unprotected` : "protected"],
+    ["Trades today", tradesToday],
+    ["Realised today", realisedKnown ? fmt(realised) : "—"],
+    ["Daily loss", `${dailyLossText}${riskDaily.status === "breached" ? " · LIMIT" : ""}`],
+    ["Drawdown", drawdownText],
+    ["Ledger rows", (data.history || []).length],
+  ];
+  $("#atKpis").innerHTML = kpis.map(([label, value]) => `<div class="kpi"><span>${label}</span><strong style="font-size:15px">${value}</strong></div>`).join("");
+
+  const warnings = data.warnings || [];
+  const warningBox = $("#atWarnings");
+  warningBox.style.display = warnings.length ? "" : "none";
+  warningBox.innerHTML = warnings.map((note) => `• ${note}`).join("<br>");
+
+  $("#atBrokers").innerHTML = brokers.map((b) => {
+    const account = b.account || {};
+    return `<tr>
+      <td>${b.name}</td>
+      <td class="muted">${b.environment || "—"}</td>
+      <td>${b.connected ? '<span class="tag ok">connected</span>' : '<span class="tag">not connected</span>'}</td>
+      <td>${fmt(account.balance)}</td><td>${fmt(account.equity)}</td>
+      <td>${fmt(account.margin_available)}</td>
+      <td>${b.daily ? b.daily.trades_today : "—"}</td>
+      <td class="${(b.daily && b.daily.realised_pnl) >= 0 ? "buy" : "sell"}">${b.daily && typeof b.daily.realised_pnl === "number" ? fmt(b.daily.realised_pnl) : "—"}</td>
+      <td class="${b.risk && b.risk.daily.status === "breached" ? "sell" : ""}">${b.risk && b.risk.daily.known ? `${fmt(b.risk.daily.used)} / ${fmt(b.risk.daily.limit)}` : "—"}</td>
+      <td>${b.risk && b.risk.drawdown.known ? `${fmt(b.risk.drawdown.pct, 2)}%` : "—"}</td>
+    </tr>`;
+  }).join("") || '<tr><td colspan="10" class="muted">Nothing connected.</td></tr>';
+
+  $("#atPositions").innerHTML = (data.positions || []).map((p) => `<tr>
+    <td>${p.broker}</td><td>${p.symbol}</td>
+    <td class="${p.side === "buy" ? "buy" : "sell"}">${String(p.side).toUpperCase()}</td>
+    <td>${fmt(p.volume, 2)}</td><td>${fmt(p.entry_price, 5)}</td>
+    <td>${p.stop_price === null ? '<span class="tag no">NO STOP</span>' : fmt(p.stop_price, 5)}</td>
+    <td>${p.target_price === null ? "—" : fmt(p.target_price, 5)}</td>
+    <td class="${p.unrealised_pnl >= 0 ? "buy" : "sell"}">${fmt(p.unrealised_pnl)}</td>
+  </tr>`).join("") || '<tr><td colspan="8" class="muted">No open broker positions.</td></tr>';
+
+  $("#atPending").textContent = (data.pending || []).length
+    ? `Pending: ${data.pending.map((o) => `${o.broker} ${o.symbol} ${String(o.side).toUpperCase()} ${fmt(o.volume, 2)} @ ${fmt(o.price, 5)}`).join(" · ")}`
+    : "No pending orders.";
+
+  // Paper vs broker validation
+  const v = data.validation || {};
+  const atValidation = $("#atValidation");
+  if (v.available) {
+    const matched = v.diff.matched_positions;
+    const total = v.paper.open_positions.length + v.broker.open_positions.length - matched;
+    const labels = [
+      "Paper only: " + v.diff.paper_only.length,
+      "Broker only: " + v.diff.broker_only.length,
+      "Volume mismatch: " + v.diff.volume_mismatch.length,
+      "Entry mismatch: " + v.diff.entry_mismatch.length,
+    ];
+    atValidation.style.display = "";
+    atValidation.innerHTML = `<span class="tag">${matched} matched</span> ${total} diff. ${labels.join(" · ")}`;
+    if (!v.consistent) {
+      atValidation.style.color = "var(--error)";
+    } else {
+      atValidation.style.color = "";
+    }
+  } else {
+    atValidation.style.display = "";
+    atValidation.innerHTML = `unavailable: ${(v.reason || "—")}`;
+  }
+
+  $("#atHistory").innerHTML = (data.history || []).slice(0, 15).map((r) => `<tr>
+    <td class="muted">${String(r.updated_at || "").slice(11, 19)}</td>
+    <td>${r.broker}</td><td>${r.symbol}</td>
+    <td><span class="tag ${r.status === "rejected" ? "no" : "ok"}">${r.status}</span></td>
+    <td>${fmt(r.volume, 2)}</td><td class="muted">${r.broker_order_id || "—"}</td>
+    <td class="muted">${r.message || ""}</td>
+  </tr>`).join("") || '<tr><td colspan="7" class="muted">No execution records yet.</td></tr>';
+
+  const controls = data.controls || {};
+  $("#atConnect").disabled = !controls.connect;
+  $("#atHalt").disabled = !controls.halt;
+  $("#atRelease").disabled = !controls.release;
+  $("#atProtect").disabled = !controls.protect;
+  $("#atReconcile").disabled = !controls.reconcile;
+  $("#atDisconnect").disabled = !controls.disconnect;
+  $("#atControlsNote").textContent = data.notice || "";
+}
+
+async function loadAutotrader() {
+  try {
+    const data = await api("/api/autotrader");
+    state.autotrader = data;
+    renderAutotrader(data);
+    // Returned so callers can read the current mode (the release confirmation
+    // is the mode name). Returning nothing here once made "Release halt" a
+    // dead button: the handler dereferenced undefined and threw silently.
+    return data;
+  } catch (error) {
+    toast(`Autotrader panel unavailable: ${error.message}`);
+    return null;
+  }
+}
+
+async function autotraderAction(path, body, success) {
+  try {
+    const data = await api(path, { method: "POST", body: JSON.stringify(body || {}) });
+    toast(success(data));
+  } catch (error) {
+    toast(`Autotrader action failed: ${error.message}`);
+  } finally {
+    await loadAutotrader();
+  }
+}
+
+$("#atConnect").addEventListener("click", () => autotraderAction(
+  "/api/autotrader/connect", {},
+  (d) => `Connected: ${(d.connected || []).join(", ") || "none"}.`));
+$("#atDisconnect").addEventListener("click", () => {
+  if (!confirm("Disconnect the broker session? Open positions stay open at the broker.")) return;
+  autotraderAction("/api/autotrader/disconnect", {}, () => "Disconnected. No broker session is open.");
+});
+$("#atHalt").addEventListener("click", () => {
+  const reason = $("#atReason").value.trim() || "operator";
+  if (!confirm("Halt new broker orders? Protective management keeps running.")) return;
+  autotraderAction("/api/autotrader/halt", { reason }, (d) => `Trading halted (${d.reason}).`);
+});
+$("#atRelease").addEventListener("click", async () => {
+  if (!confirm("Release the kill switch? New orders will be allowed again.")) return;
+  // Prompt the operator to type the mode name that matches the halted mode.
+  const mode = (await loadAutotrader()) || state.autotrader;
+  const modeName = (mode && mode.mode) || "demo";
+  const confirmation = prompt(`Type the mode name ("${modeName}") to confirm the release.`);
+  if (confirmation == null) return; // user cancelled
+  if (confirmation.trim().toLowerCase() !== modeName.toLowerCase()) {
+    toast(`Confirmation failed: expected "${modeName}", got "${confirmation}". Release aborted.`);
+    return;
+  }
+  autotraderAction("/api/autotrader/release", { confirmation }, () => "Kill switch released.");
+});
+$("#atProtect").addEventListener("click", () => autotraderAction(
+  "/api/autotrader/protect", {},
+  (d) => (d.actions || []).length
+    ? `Protective pass on ${d.broker}: ${d.actions.map((a) => a.action).join(", ")}.`
+    : `Protective pass on ${d.broker}: nothing to do.`));
+$("#atReconcile").addEventListener("click", () => autotraderAction(
+  "/api/autotrader/reconcile", {},
+  (d) => d.clean
+    ? `Reconciled ${d.broker}: the ledger and the broker agree.`
+    : `Reconciled ${d.broker}: ${d.broker_only.length} broker-only, ${d.local_only.length} local-only.`));
+$("#atRefresh").addEventListener("click", loadAutotrader);
+
+$("#loadBtn").addEventListener("click", loadMarket);
+$("#symbol").addEventListener("change", updateBacktestNote);
+$("#timeframe").addEventListener("change", updateBacktestNote);
+$("#scanBtn").addEventListener("click", scan);
+$("#btBtn").addEventListener("click", runBacktest);
+$("#tickBtn").addEventListener("click", tick);
+$("#refreshPaper").addEventListener("click", loadPaper);
+$("#resetPaper").addEventListener("click", resetPaper);
+$("#aiBtn").addEventListener("click", explain);
+
+(async function init() {
+  await loadMeta();
+  updateBacktestNote();
+  await loadMarket();
+  await loadPaper();
+  await loadAutotrader();
+})();
+</script>
+</body>
+</html>

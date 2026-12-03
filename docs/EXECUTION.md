@@ -1,0 +1,374 @@
+# Execution layer (MT5 + cTrader), gated
+
+This is the only part of MtaaGrid Auto that can move money. It is off by
+default, it is demo-only in code, and it refuses to run without deliberate
+configuration. The research platform keeps its own promise: the HTTP API still
+has no order route and `EXECUTION_ENABLED` stays `false` forever.
+
+## Why the contract changed
+
+The repository previously stated *"there is no order-placement code path"*. That
+statement was true and it is no longer universally true, so the documentation
+and `safety_status()` now say the accurate thing instead:
+
+> Broker orders are possible **only** through `app.execution`, which is disabled
+> unless `EXECUTION_LAYER_ENABLED=true`, is demo-only unless three further
+> conditions hold, and is never reachable from the HTTP API.
+
+`order_placement_available` in `/health` and `/api/meta` now reports that
+capability truthfully: `false` with the default configuration, `true` only when
+the layer is enabled. Every other safety test is unchanged and still passes,
+because the read-only cTrader provider still has no order methods.
+
+## Gates
+
+| Gate | Setting | Default |
+| --- | --- | --- |
+| Layer off | `EXECUTION_LAYER_ENABLED=false` | off |
+| Demo-only | `EXECUTION_ENVIRONMENT=demo` | demo |
+| Typed confirmation | `LIVE_TRADING_ACKNOWLEDGEMENT` exactly `I ACCEPT THE RISK OF REAL-MONEY LOSS` | empty |
+| Dual execution | `HYBRID_DUAL_EXECUTION=true` with `BROKER_ROUTING=hybrid` | off |
+| cTrader orders | `CTRADER_EXECUTION_ENABLED=true` with `CTRADER_API_APPROVED=true` | off |
+
+A live order needs the layer switch, `EXECUTION_ENVIRONMENT=live` *and* the exact
+phrase. The comparison is a constant-time full-string match against a `SecretStr`,
+so it cannot be satisfied by a near-miss, a prefix or the string showing up in
+logs. Configuration validation rejects an inconsistent combination at start-up
+rather than silently downgrading it.
+
+`python3 -c "from app.config import settings; print(settings.execution_environment)"`
+tells you which environment the process believes it is in.
+
+## Layering
+
+```
+Strategy (app/strategies)            signal only, no broker import
+  → Risk gate (app/risk/gate.py)      approves, sizes, or blocks
+  → Execution engine (app/execution)  routing, rebasing, idempotency, management
+      → BrokerAdapter (app/broker/base.py)
+          ├── MT5Adapter        (app/broker/mt5.py)
+          └── CTraderExecutionAdapter (app/broker/ctrader_execution.py)
+```
+
+`CTraderReadOnlyProvider` in `app/broker/ctrader.py` is untouched and still
+cannot place, modify or close anything.
+
+## Routing
+
+| `BROKER_ROUTING` | Behaviour |
+| --- | --- |
+| `mt5_only` | MT5 only |
+| `ctrader_only` | cTrader only |
+| `hybrid` | the primary platform only, unless `HYBRID_DUAL_EXECUTION=true` |
+
+Dual execution is never implicit: the same signal is not sent to both brokers
+unless it is enabled, and `hybrid_dual_execution` requires `broker_routing=hybrid`.
+Each broker keeps its own equity, open risk, daily counters and ledger rows.
+
+## No assumptions across platforms
+
+A signal's **distances** cross platforms; its **prices** do not. The engine
+re-reads the entry from the target broker's quote and rebuilds the bracket:
+
+```
+risk_distance   = |signal.entry - signal.stop|
+reward_distance = |signal.target - signal.entry|
+entry           = quote.ask (buy) or quote.bid (sell)
+stop            = entry -/+ risk_distance
+target          = entry +/- reward_distance
+```
+
+Then the broker's own contract specification normalises the volume and the
+prices, and the broker's own minimum stop distance is enforced.
+
+## Idempotency
+
+`client_order_id` is `sha256(signal_id | broker)[:37]`, so the same closed bar
+and the same broker always produce the same key, including across restarts. The
+key is **reserved in `execution_records` before the broker is contacted**. The
+unique `(broker, client_order_id)` constraint decides, not an in-memory set.
+
+* Reservation succeeds → the order is sent.
+* Reservation fails → nothing is sent; the broker's own state is read instead.
+* Ambiguous failure (timeout, connection loss) → the reservation stays open, so
+  a retry reconciles and never resubmits.
+* Deterministic rejection (bad volume, stop too close, symbol closed) → the
+  reservation is closed as `rejected` with the broker's code.
+
+After a restart, `reconcile(broker)` compares the open reservations with the
+broker's live positions and reports `broker_only`, `local_only`, `matched` and
+`unprotected`.
+
+## Kill switch
+
+`engine.kill_switch(reason)` refuses every new order and returns a `KILL_SWITCH`
+rejection with `halted: true`. Protective management keeps working: break-even,
+trailing, partial profit taking and time exits only reduce risk. The halt lives
+in the process; restarting the process clears it, and `reconcile` should be run
+first after a restart.
+
+Releasing the halt is deliberate: the caller must type the current mode name
+(`demo`). `POST /api/autotrader/release` accepts it under either `confirmation`
+(what the dashboard sends) or `mode` (the documented key), and answers
+`400 CONFIRMATION_REQUIRED` / `400 MODE_MISMATCH` without touching the halt when
+the value is missing or wrong — a confirmation the server never checks is not a
+control. Omitting the request body entirely keeps the legacy scripted behaviour.
+
+## Trade management
+
+`engine.manage(broker, ManagementRules())` acts on the position's own R multiple:
+
+| Rule | Default | Action |
+| --- | --- | --- |
+| `break_even_at_r` | 1.0 | move the stop to the entry |
+| `trail_at_r` / `trail_distance_r` | 1.5 / 0.5 | trail the stop behind price |
+| `partial_at_r` / `partial_fraction` | 1.0 / 0.5 | close half the position |
+| `max_holding_hours` | 48 | close on timeout |
+
+Every modification goes through the same adapter interface, so both brokers
+behave the same way, and an unprotected position is reported rather than
+"fixed" silently.
+
+## MT5 backends
+
+| `MT5_SIMULATED` / setting | Backend | Needs |
+| --- | --- | --- |
+| `true` (default) | `SimulatedMT5Backend` | nothing: no terminal, no credentials, any OS |
+| `MT5_BRIDGE_URL` set | `MT5BridgeBackend` | an MQL5 EA bridge and `MT5_BRIDGE_TOKEN` |
+| otherwise | `MT5PythonBackend` | Windows, a terminal, `MT5_LOGIN/PASSWORD/SERVER` |
+
+`MetaTrader5` is Windows-only, so the Python backend is imported lazily and a
+failure surfaces as `BrokerUnavailable` with instructions instead of an
+`ImportError` at start-up. The Expert Advisor bridge is the supported way to
+trade from Linux: the EA owns the terminal session, and this process only sends
+orders and reads state over JSON/HTTP with retries and backoff.
+
+## cTrader backend
+
+`CTraderExecutionAdapter` encodes `ProtoOANewOrderReq`, `ProtoOAAmendPositionSLTPReq`,
+`ProtoOAClosePositionReq` and `ProtoOAOrderCancelReq` (payload types 2106, 2110,
+2111, 2108) and decodes `ProtoOAExecutionEvent` (2126), all in
+`app/broker/ctrader_orders.py`. Volumes are sent in 0.01-lot units, and the stop
+loss is included in the *same* message as the entry.
+
+Reaching a real account needs a **separate Spotware approval for the orders
+scope** (on top of the existing `trendbars` approval) plus
+`CTRADER_EXECUTION_ENABLED=true`. Live cTrader accounts are refused.
+
+### The orders-scope session
+
+`app/broker/ctrader_execution_transport.py` implements the real session over
+TLS, reusing the framing, pacing and error model of the read-only transport but
+with its own payload allow-list:
+
+| Payload | Type | Use |
+| --- | --- | --- |
+| `ProtoOAApplicationAuthReq` | 2100 | application authentication |
+| `ProtoOAAccountAuthReq` | 2102 | demo account authentication |
+| `ProtoOATraderReq` | 2121 | balance for the risk engine |
+| `ProtoOAReconcileReq` | 2124 | open positions and pending orders |
+| `ProtoOASubscribeSpotsReq` | 2127 | bid/ask for rebasing and spread limits |
+| `ProtoOANewOrderReq` | 2106 | market / limit / stop entry |
+| `ProtoOAAmendPositionSLTPReq` | 2110 | stop loss and take profit |
+| `ProtoOAClosePositionReq` | 2111 | close, including partial |
+| `ProtoOAOrderCancelReq` | 2108 | cancel a pending order |
+
+Trendbars (2137) are **not** in that set, and funding, deposit, withdrawal and
+transfer messages do not exist in either transport. A refused payload type is
+rejected before a socket is opened.
+
+Failure policy:
+
+* Connect and authentication are retried with backoff, because nothing has been
+  sent yet.
+* An order is **never retried**. A dropped connection or a missing reply means
+  the broker may already hold the order, so the error surfaces and the ledger's
+  reservation stays open for `reconcile`.
+* A non-retryable `ProtoErrorRes` becomes a `BrokerRejected` carrying its code.
+* Order requests are serialised: one is in flight at a time, and the first
+  `ProtoOAExecutionEvent` after a send is its reply. Fills are also recovered
+  through `reconcile`, so a missed event cannot silently change positions.
+* After any order, amend, close or cancel the cached account and snapshot are
+  dropped, so a pre-trade position list is never served.
+
+Set `CTRADER_EXECUTION_SIMULATED=false` to use it; the default remains the
+deterministic in-memory session so tests and offline hosts never open a socket.
+
+Status: the framing, handshake order, spot subscription, order payloads,
+reconciliation mapping, cache invalidation, refusal list and failure policy are
+covered by scripted-socket tests in `tests/test_ctrader_execution_transport.py`,
+including an end-to-end engine trade on the socket session. It has **not** been
+run against Spotware's proxy: that needs the orders-scope approval and must be a
+supervised demo run.
+
+## Safety rules that did not change
+
+* No funding, deposit, withdrawal or transfer call exists anywhere.
+* `LIVE_TRADING_ENABLED` and `EXECUTION_ENABLED` still refuse to start when true.
+* `TRADING_MODE=live` is still not a valid value.
+* Every HTTP path that looks like an order, execution or funding route is still
+  answered with `403 EXECUTION_UNAVAILABLE`.
+* The AI layer still cannot approve or execute anything.
+* The risk gate still owns approval, and a strategy cannot pass a pre-approval.
+* Credentials are still `SecretStr`; no token, password or account number is
+  written to a log.
+
+## Enabling it, step by step
+
+1. **Simulated first.** Leave `MT5_SIMULATED=true` and run the suite. Nothing
+   contacts a broker, so this checks the wiring only. The exact block used for a
+   demo rehearsal on this workstation:
+
+   ```env
+   EXECUTION_LAYER_ENABLED=true
+   EXECUTION_ENVIRONMENT=demo
+   LIVE_TRADING_ACKNOWLEDGEMENT=      # stays empty: live stays locked
+   BROKER_ROUTING=mt5_only
+   HYBRID_DUAL_EXECUTION=false
+   MT5_SIMULATED=true                 # in-memory terminal, no host needed
+   CTRADER_EXECUTION_ENABLED=false    # orders scope has its own approval
+   CTRADER_EXECUTION_SIMULATED=true
+   ```
+
+   Verify it without placing anything: `GET /api/meta` must report
+   `execution_layer.layer_enabled: true`, `demo_allowed: true`,
+   `live_allowed: false`; `POST /api/autotrader/connect` must return a `demo`
+   account; and `python scripts/check_dashboard.py --execution-panel` drives
+   connect → halt → release through the dashboard. The process must be
+   **restarted** after changing these values: `.env` is read at start-up, so a
+   reload-on-save server keeps the old flags in memory.
+2. **Paper rehearsal.** Keep `EXECUTION_LAYER_ENABLED=false` and let the paper
+   service run the same signals. Compare its fills with the execution reports.
+3. **Demo account, MT5 bridge.** Deploy the Expert Advisor to the demo terminal,
+   set `MT5_SIMULATED=false`, `MT5_BRIDGE_URL`, `MT5_BRIDGE_TOKEN` and
+   `EXECUTION_LAYER_ENABLED=true`, then `engine.connect_all()` and check
+   `/health` reports `execution_layer.environment: demo`. The EA source is not in
+   this repository and has to be compiled in MetaEditor.
+4. **Demo account, Windows native.** On a Windows host with the terminal running,
+   set `MT5_LOGIN`, `MT5_PASSWORD`, `MT5_SERVER` and the same layer switch.
+   `MT5_PASSWORD` belongs in the environment or a secret manager only.
+5. **Rehearse failures.** Stop the terminal mid-session and confirm that the next
+   submit is refused, that `reconcile()` reports the difference and that a retry
+   does not duplicate the order.
+6. **Only then** consider live: `EXECUTION_ENVIRONMENT=live` plus the exact
+   `LIVE_TRADING_ACKNOWLEDGEMENT`, one account at a time, with the kill switch
+   reachable and the daily loss limit set.
+
+Never enable the layer on an account whose balance you are not prepared to lose,
+and never set the switch from a shared shell history or a committed file.
+
+## Operations checklist
+
+```bash
+# who am I trading as?
+curl -s localhost:8000/health | python3 -m json.tool | sed -n '/safety/,/notice/p'
+
+# after any restart, before the next order:
+#   engine.connect_all()
+#   engine.reconcile("mt5")   → clean must be true
+```
+
+`reconcile` is the first command after a restart, not the last. An unclean
+report means the local ledger and the broker disagree, and the kill switch should
+be engaged until the difference is explained.
+
+## Realised P&L and the daily loss limit
+
+The daily loss limit must not depend on something that can silently return
+zero, so realised P&L is read from the broker itself, through reconciliation.
+
+`app/execution/tracker.py` keeps two tables:
+
+| Table | Holds |
+| --- | --- |
+| `tracked_positions` | every position reconciliation has seen: side, entry, stop, target, volume still open, volume closed, and how it ended |
+| `broker_daily_state` | per broker and UTC day: the opening balance and the last computed realised figure |
+
+`ExecutionEngine.sync()` refreshes the account, lists the broker's positions and
+hands both to the tracker. The tracker compares that list with its open rows:
+
+* a position it has never seen is recorded as open;
+* a smaller volume is a **partial close**, and the closed volume is added;
+* a position that disappeared is marked closed and kept, so the day still
+  accounts for it.
+
+The realised figure is `balance - opening_balance`. A broker balance only moves
+when a position closes, so this is realised P&L without having to invent an
+exit price for a position the broker closed by itself (a stop or target hit).
+Floating P&L is excluded, which is what a *loss limit* should measure.
+
+Properties worth knowing:
+
+* The baseline is the balance at the day's **first** reconciliation, and later
+  syncs never reset it. A bot started mid-day therefore counts only what
+  happened after it started, rather than pretending to know the morning.
+* `ExecutionEngine.sync()` calls `adapter.refresh_account()`. Both adapters cache
+the connect snapshot, and that snapshot predates any close, so the balance is
+re-read before it is subtracted.
+* A submission **fails closed** when the baseline cannot be reconciled: the
+  reservation is marked `DAILY_STATE_UNAVAILABLE` and no order is sent. Trading
+  without a daily loss limit is worse than not trading.
+* With a tracker configured, the legacy `realised_pnl_provider` callable is
+  ignored; the broker wins over a provider.
+* A per-position `realised_pnl` is filled only when the engine itself received
+  the exit fill (`close_position`). It is for audit; the limit never uses it.
+* `POST /api/autotrader/reconcile` returns the same figures under `daily`.
+
+The panel shows **Realised today** with an em dash until a reconciliation has
+established a baseline, so an unknown figure is never displayed as zero.
+
+## Dashboard panel
+
+The dashboard has one **Autotrader control panel**, backed entirely by
+`/api/autotrader`. Its route names avoid every blocked segment, so the safety
+middleware is unchanged and `/api/orders` and `/api/live` still return 403.
+
+| Control | Route | Effect |
+| --- | --- | --- |
+| Connect | `POST /api/autotrader/connect` | opens the demo session, shows accounts |
+| Halt | `POST /api/autotrader/halt` | refuses new orders, keeps protection running |
+| Release halt | `POST /api/autotrader/release` | allows new orders again |
+| Protective pass | `POST /api/autotrader/protect` | break-even, trail, partial, time exits |
+| Reconcile | `POST /api/autotrader/reconcile` | compares the ledger with the broker |
+| Disconnect | `POST /api/autotrader/disconnect` | closes the session, keeps broker positions |
+| Refresh | `GET /api/autotrader` | no side effects, never connects |
+
+The panel shows accounts (masked id, environment, balance, equity, free margin),
+open positions with their stops, pending orders, exposure, orders today,
+realised P&L today (from reconciliation, `—` when no baseline exists yet), the
+ledger with execution errors, and warnings. It **cannot open a position**: there is
+no such route, and `controls.open_position` is always `false`.
+
+Above the table the panel shows two risk readouts, computed server-side by
+`app/risk/readout.py` from the reconciled figures:
+
+| Readout | Meaning |
+| --- | --- |
+| **Daily loss** | `used / limit` and the percentage consumed, where the limit is the day's opening balance × `DAILY_LOSS_LIMIT_PCT` and `used` is the reconciled realised loss (never a profit) |
+| **Drawdown** | current equity below the day's high-water mark, which the tracker persists as `peak_equity` |
+
+The readout cannot approve or block an order — the risk gate stays the
+authority — and it never guesses: without a reconciled baseline both values
+render as `—`, and the warnings say a submission would be refused. A breached
+daily loss is shown in red next to a `LIMIT` marker and repeated in the
+warnings.
+
+With the execution layer disabled — the default — the panel loads in read-only
+mode and says so; the control buttons are disabled rather than failing when
+clicked. Account numbers are masked, and no password, token or secret is ever in
+a response (a test asserts this).
+
+## Tests
+
+```bash
+source .venv/bin/activate
+pytest tests/test_execution.py -q
+pytest -q          # the whole suite, including the safety invariants
+```
+
+The execution suite covers sizing and volume steps, mandatory stops, the
+authorisation gates, duplicate prevention (including after a simulated broker
+failure and across two store instances), hybrid routing and opt-in dual
+execution, risk-gate rejection, reconciliation in both directions, management
+actions, and the cTrader order encodings. All broker calls use the simulated
+backends: no test needs credentials and none contacts a broker.

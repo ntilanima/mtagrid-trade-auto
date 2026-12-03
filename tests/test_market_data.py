@@ -1,0 +1,111 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+import pandas as pd
+import pytest
+
+from app.db.models import CandleRecord
+from app.market_data.base import DataSourceConflict
+from app.market_data.instruments import SUPPORTED_SYMBOLS, SUPPORTED_TIMEFRAMES
+from app.market_data.quality import (
+    find_missing,
+    normalise_candles,
+    quality_report,
+    validate_ohlc,
+)
+from app.market_data.storage import load_candles, upsert_candles
+from app.market_data.synthetic import generate_synthetic_candles
+
+END = datetime(2025, 6, 1, tzinfo=timezone.utc)
+
+
+def test_synthetic_is_deterministic_and_ohlc_consistent():
+    first = generate_synthetic_candles("EURUSD", "H1", 200, end=END)
+    second = generate_synthetic_candles("EURUSD", "H1", 200, end=END)
+    pd.testing.assert_frame_equal(first, second)
+    assert validate_ohlc(first) == []
+    assert first["source"].unique().tolist() == ["synthetic"]
+    assert first["timestamp"].is_monotonic_increasing
+
+
+def test_synthetic_covers_every_symbol_and_timeframe():
+    for symbol in SUPPORTED_SYMBOLS:
+        for timeframe in SUPPORTED_TIMEFRAMES:
+            frame = generate_synthetic_candles(symbol, timeframe, 80, end=END)
+            assert len(frame) == 80
+            assert validate_ohlc(frame) == []
+
+
+def test_synthetic_weekends_are_excluded():
+    frame = generate_synthetic_candles("EURUSD", "H1", 200, end=END)
+    assert (frame["timestamp"].dt.dayofweek < 5).all()
+    assert quality_report(frame, "H1")["missing_bars"] == 0
+
+
+def test_quality_report_detects_missing_bars():
+    frame = generate_synthetic_candles("EURUSD", "H1", 200, end=END)
+    broken = frame.drop(index=50).reset_index(drop=True)
+    missing = find_missing(broken, "H1")
+    assert len(missing) == 1
+    report = quality_report(broken, "H1")
+    assert report["missing_bars"] == 1
+    assert report["validation_ok"] is True
+
+
+def test_validate_ohlc_flags_bad_candles():
+    frame = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(["2025-01-01T00:00Z", "2025-01-01T01:00Z"]),
+            "open": [1.1, 1.1],
+            "high": [1.05, 1.2],  # first high is below open/close
+            "low": [1.0, 1.15],  # second low is above open
+            "close": [1.1, 1.2],
+            "volume": [10, 10],
+            "source": ["test", "test"],
+        }
+    )
+    problems = validate_ohlc(frame)
+    assert any("high below open/close" in problem for problem in problems)
+    assert any("low above open/close" in problem for problem in problems)
+
+
+def test_normalisation_deduplicates_and_sorts():
+    frame = generate_synthetic_candles("EURUSD", "H1", 50, end=END)
+    duplicated = pd.concat([frame, frame.tail(2)], ignore_index=True)
+    clean = normalise_candles(duplicated, "EURUSD", "H1", source="synthetic")
+    assert clean["timestamp"].is_monotonic_increasing
+    assert not clean["timestamp"].duplicated().any()
+
+
+def test_storage_upserts_incrementally(session, clean_db):
+    frame = generate_synthetic_candles("EURUSD", "H1", 100, end=END)
+    first = upsert_candles(session, frame, "EURUSD", "H1", "synthetic")
+    session.commit()
+    assert first["inserted"] == 100
+    assert first["updated"] == 0
+
+    second = upsert_candles(session, frame, "EURUSD", "H1", "synthetic")
+    session.commit()
+    assert second["inserted"] == 0
+    assert second["updated"] == 0
+
+    extended = generate_synthetic_candles("EURUSD", "H1", 110, end=END)
+    third = upsert_candles(session, extended, "EURUSD", "H1", "synthetic")
+    session.commit()
+    assert third["inserted"] == 10
+
+    loaded = load_candles(session, "EURUSD", "H1", limit=110)
+    assert len(loaded) == 110
+    assert loaded["source"].unique().tolist() == ["synthetic"]
+    assert session.query(CandleRecord).count() == 110
+
+
+def test_storage_refuses_to_mix_synthetic_and_real_data(session, clean_db):
+    frame = generate_synthetic_candles("EURUSD", "H1", 50, end=END)
+    upsert_candles(session, frame, "EURUSD", "H1", "synthetic")
+    session.commit()
+
+    with pytest.raises(DataSourceConflict):
+        upsert_candles(session, frame, "EURUSD", "H1", "broker-feed")
+    session.rollback()

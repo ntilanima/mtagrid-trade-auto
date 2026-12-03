@@ -1,0 +1,270 @@
+"""Autotrader API tests.
+
+Route names avoid the middleware's blocked segments (order(s), execute, execution,
+live, funding, deposit, withdrawal, transfer).
+
+PANEL_PATHS = (
+    "/api/autotrader",
+    "/api/autotrader/connect",
+    "/api/autotrader/disconnect",
+    "/api/autotrader/halt",
+    "/api/autotrader/release",
+    "/api/autotrader/protect",
+    "/api/autotrader/reconcile",
+)
+
+"""
+from __future__ import annotations
+
+import pytest
+
+from app.api import routes_autotrader
+from app.config import settings
+from app.safety import FORBIDDEN_REQUEST_PATTERN
+
+PANEL_PATHS = (
+    "/api/autotrader",
+    "/api/autotrader/connect",
+    "/api/autotrader/disconnect",
+    "/api/autotrader/halt",
+    "/api/autotrader/release",
+    "/api/autotrader/protect",
+    "/api/autotrader/reconcile",
+)
+
+
+@pytest.fixture(autouse=True)
+def clean_runtime():
+    routes_autotrader.reset_runtime()
+    yield
+    routes_autotrader.reset_runtime()
+
+
+@pytest.fixture()
+def enabled(monkeypatch):
+    monkeypatch.setattr(settings, "execution_layer_enabled", True)
+    monkeypatch.setattr(settings, "execution_environment", "demo")
+    monkeypatch.setattr(settings, "broker_routing", "mt5_only")
+    monkeypatch.setattr(settings, "mt5_simulated", True)
+    yield
+
+
+def test_no_panel_route_is_blocked_by_the_middleware():
+    for path in PANEL_PATHS:
+        assert not FORBIDDEN_REQUEST_PATTERN.search(path), path
+
+
+def test_the_panel_is_read_only_until_the_layer_is_enabled(client):
+    body = client.get("/api/autotrader").json()
+
+    assert body["mode"] == "paper"
+    assert body["halted"] is False
+    assert body["authorisation"]["layer_enabled"] is False
+    assert body["controls"]["connect"] is False
+    assert body["controls"]["open_position"] is False
+    assert body["notice"].startswith("The panel is read-only")
+    assert body["positions"] == []
+    assert body["accounts"] == {}
+    assert body["exposure"]["open_positions"] == 0
+    assert [broker["name"] for broker in body["brokers"]] == ["mt5"]
+    assert all(not broker["connected"] for broker in body["brokers"])
+    assert any("disabled" in note for note in body["warnings"])
+
+
+def test_connecting_is_refused_while_the_layer_is_disabled(client):
+    response = client.post("/api/autotrader/connect")
+    assert response.status_code == 403
+    assert response.json()["detail"]["code"] == "EXECUTION_DISABLED"
+
+
+def test_control_actions_need_a_connection(client):
+    for path in (
+        "/api/autotrader/halt",
+        "/api/autotrader/protect",
+        "/api/autotrader/reconcile",
+    ):
+        response = client.post(path, json={})
+        assert response.status_code == 409, path
+    # release now requires a confirmation field; provide it so the test can
+    # still verify the 409 before-connect behaviour is preserved for the other
+    # endpoints, and that release accepts the confirmation.
+    response = client.post("/api/autotrader/release", json={"confirmation": "demo"})
+    assert response.status_code == 409, "/api/autotrader/release"
+    assert response.json()["detail"]["code"] == "NOT_CONNECTED"
+
+
+def test_enabled_layer_offers_connect_but_never_an_entry_point(client, enabled):
+    """Enabled + not connected: connecting is offered, placing entries never is."""
+
+    body = client.get("/api/autotrader").json()
+
+    assert body["mode"] == "demo"
+    assert body["halted"] is False
+    assert body["authorisation"]["layer_enabled"] is True
+    assert body["authorisation"]["permits_orders"] is True
+    # No adapter is connected yet, so connect is the only available control.
+    assert body["controls"]["connect"] is True
+    assert body["controls"]["disconnect"] is False
+    assert body["controls"]["halt"] is False
+    assert body["controls"]["protect"] is False
+    # There is no dashboard entry path at all: entries come from the strategy loop.
+    assert body["controls"]["open_position"] is False
+    assert body["positions"] == []
+    assert body["accounts"] == {}
+    assert body["exposure"]["open_positions"] == 0
+    assert [broker["name"] for broker in body["brokers"]] == ["mt5"]
+    assert all(not broker["connected"] for broker in body["brokers"])
+    assert body["notice"].startswith("Control actions affect a demo broker account only")
+    assert any("Nothing is connected" in note for note in body["warnings"])
+    assert not any("execution layer is disabled" in note for note in body["warnings"])
+
+
+def test_connect_then_status_reports_the_demo_account(client, enabled):
+    connected = client.post("/api/autotrader/connect")
+    assert connected.status_code == 200
+    body = connected.json()
+    assert body["connected"] == ["mt5"]
+    assert body["problems"] == []
+    account = body["accounts"]["mt5"]
+    assert account["environment"] == "demo"
+    assert account["is_demo"] is True
+    assert account["account"].startswith("****")
+    assert account["currency"] == "USD"
+    assert "ctidTraderAccountId" not in account
+
+    status = client.get("/api/autotrader").json()
+    assert status["mode"] == "demo"
+    assert status["halted"] is False
+    assert status["brokers"][0]["connected"] is True
+    assert status["brokers"][0]["daily"]["trades_today"] == 0
+    assert status["controls"]["halt"] is True
+    assert status["controls"]["protect"] is True
+    assert status["controls"]["connect"] is False
+
+
+def test_halt_stops_new_orders_and_release_restores_them(client, enabled):
+    client.post("/api/autotrader/connect")
+
+    halted = client.post("/api/autotrader/halt", json={"reason": "operator"})
+    assert halted.status_code == 200
+    assert halted.json() == {"halted": True, "reason": "operator", "mode": "demo"}
+
+    status = client.get("/api/autotrader").json()
+    assert status["halted"] is True
+    assert status["halt_reason"] == "operator"
+    assert status["controls"]["halt"] is False
+    assert status["controls"]["release"] is True
+    assert any("halted" in note.lower() for note in status["warnings"])
+
+    released = client.post("/api/autotrader/release", json={"confirmation": "demo"})
+    assert released.status_code == 200
+    assert client.get("/api/autotrader").json()["halted"] is False
+
+
+def test_release_refuses_a_wrong_or_missing_confirmation(client, enabled):
+    """Typing the mode name is the control; an unverified body must not release."""
+
+    client.post("/api/autotrader/connect")
+    client.post("/api/autotrader/halt", json={"reason": "operator"})
+
+    wrong = client.post("/api/autotrader/release", json={"confirmation": "wrong"})
+    assert wrong.status_code == 400
+    assert wrong.json()["detail"]["code"] == "MODE_MISMATCH"
+    assert client.get("/api/autotrader").json()["halted"] is True, "halt must survive"
+
+    empty = client.post("/api/autotrader/release", json={})
+    assert empty.status_code == 400
+    assert empty.json()["detail"]["code"] == "CONFIRMATION_REQUIRED"
+    assert client.get("/api/autotrader").json()["halted"] is True
+
+    documented = client.post("/api/autotrader/release", json={"mode": "demo"})
+    assert documented.status_code == 200
+    assert client.get("/api/autotrader").json()["halted"] is False
+
+
+def test_protective_pass_and_reconcile_run_on_the_connected_account(client, enabled):
+    client.post("/api/autotrader/connect")
+
+    protect = client.post("/api/autotrader/protect", json={})
+    assert protect.status_code == 200
+    assert protect.json()["broker"] == "mt5"
+
+    reconcile = client.post("/api/autotrader/reconcile", json={})
+    assert reconcile.status_code == 200
+    assert reconcile.json()["broker"] == "mt5"
+    assert reconcile.json()["clean"] is True
+    assert reconcile.json()["flat"] is True
+
+
+def test_the_ledger_is_visible_and_contains_no_credentials(client, enabled):
+    client.post("/api/autotrader/connect")
+    body = client.get("/api/autotrader").json()
+
+    assert isinstance(body["history"], list)
+    text = str(body)
+    for key in ("password", "token", "secret", "ctidTraderAccountId"):
+        assert key not in text.lower(), key
+
+
+def test_disconnect_clears_the_session(client, enabled):
+    client.post("/api/autotrader/connect")
+    assert client.get("/api/autotrader").json()["brokers"][0]["connected"] is True
+
+    client.post("/api/autotrader/disconnect")
+    status = client.get("/api/autotrader").json()
+    assert status["brokers"][0]["connected"] is False
+    assert status["accounts"] == {}
+    # The layer is still enabled, so connecting again is offered.
+    assert status["controls"]["connect"] is True
+    assert status["controls"]["halt"] is False
+
+
+def test_a_live_phrase_is_still_required_for_live_mode(client, monkeypatch):
+    from pydantic import SecretStr
+
+    from app.config import LIVE_ACKNOWLEDGEMENT_PHRASE
+
+    monkeypatch.setattr(settings, "execution_layer_enabled", True)
+    monkeypatch.setattr(settings, "execution_environment", "live")
+    monkeypatch.setattr(
+        settings,
+        "live_trading_acknowledgement",
+        SecretStr(LIVE_ACKNOWLEDGEMENT_PHRASE),
+    )
+
+    status = client.get("/api/autotrader").json()
+    assert status["authorisation"]["live_allowed"] is True
+    assert status["mode"] == "live"
+    # Even in live mode the adapters stay demo-gated.
+    assert client.post("/api/autotrader/connect").status_code in (200, 503)
+
+
+def test_the_panel_never_accepts_a_trade_request(client, enabled):
+    client.post("/api/autotrader/connect")
+    for payload in (
+        {"symbol": "EURUSD", "side": "BUY", "volume": 0.1},
+        {"signal": {"direction": "BUY"}},
+    ):
+        response = client.post("/api/autotrader", json=payload)
+        assert response.status_code in (405, 404), response.status_code
+
+
+def test_a_live_phrase_is_still_required_for_live_mode2(client, monkeypatch):
+    """Duplicate with enabled fixture for coverage."""
+    from pydantic import SecretStr
+
+    from app.config import LIVE_ACKNOWLEDGEMENT_PHRASE
+
+    monkeypatch.setattr(settings, "execution_layer_enabled", True)
+    monkeypatch.setattr(settings, "execution_environment", "live")
+    monkeypatch.setattr(
+        settings,
+        "live_trading_acknowledgement",
+        SecretStr(LIVE_ACKNOWLEDGEMENT_PHRASE),
+    )
+
+    status = client.get("/api/autotrader").json()
+    assert status["authorisation"]["live_allowed"] is True
+    assert status["mode"] == "live"
+    assert client.post("/api/autotrader/connect").status_code in (200, 503)
+

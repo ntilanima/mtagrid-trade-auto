@@ -1,0 +1,532 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+import pytest
+from pydantic import ValidationError
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.broker.ctrader_execution import (
+    CTraderExecutionAdapter,
+    SimulatedCTraderExecutionBackend,
+)
+from app.broker.ctrader_orders import (
+    decode_execution_event,
+    encode_new_order,
+    lots_to_volume_units,
+)
+from app.broker.errors import BrokerNotConfigured, BrokerRejected, ExecutionDisabled
+from app.broker.models import (
+    Environment,
+    ExecutionMode,
+    InstrumentSpec,
+    OrderRequest,
+    OrderSide,
+    OrderStatus,
+    OrderType,
+    RoutingMode,
+)
+from app.broker.mt5 import MT5Adapter, SimulatedMT5Backend
+from app.config import LIVE_ACKNOWLEDGEMENT_PHRASE, Settings
+from app.db.database import Base
+from app.db.models import ExecutionRecord  # noqa: F401 - registers the table
+from app.execution.authorisation import ExecutionAuthorisation
+from app.execution.engine import ExecutionEngine, ManagementRules
+from app.execution.state import (
+    DatabaseExecutionStore,
+    InMemoryExecutionStore,
+    LedgerEntry,
+)
+from app.safety import validate_safety
+from app.strategies.base import TradeSignal
+
+BAR_TIME = datetime(2025, 6, 2, 10, tzinfo=timezone.utc)
+
+
+def make_config(**overrides) -> Settings:
+    values = dict(
+        _env_file=None,
+        account_balance=10_000,
+        risk_per_trade_pct=0.5,
+        daily_loss_limit_pct=1.0,
+        max_daily_trades=10,
+        max_open_positions=3,
+        max_open_risk_pct=2.0,
+        min_reward_risk=1.5,
+        max_spread_pips=2.0,
+        min_lot_size=0.01,
+        lot_step=0.01,
+        max_lot_size=5.0,
+        execution_layer_enabled=True,
+        execution_environment="demo",
+        broker_routing="mt5_only",
+        mt5_simulated=True,
+    )
+    values.update(overrides)
+    return Settings(**values)
+
+
+def make_signal(direction: str = "BUY") -> TradeSignal:
+    entry = 1.10000
+    if direction == "BUY":
+        stop = entry - 0.0045
+        target = entry + 0.0090
+    else:
+        stop = entry + 0.0045
+        target = entry - 0.0090
+    return TradeSignal(
+        strategy="ema_trend_rsi_adx",
+        symbol="EURUSD",
+        timeframe="H1",
+        direction=direction,
+        bar_time=BAR_TIME,
+        entry_price=entry,
+        stop_price=stop,
+        target_price=target,
+        atr=0.0030,
+        rsi=55.0,
+        adx=28.0,
+        reasons=("unit-test",),
+    )
+
+
+def make_engine(
+    config: Settings | None = None,
+    *,
+    adapters=None,
+    store=None,
+) -> ExecutionEngine:
+    config = config or make_config()
+    if adapters is None:
+        adapters = {"mt5": MT5Adapter(config)}
+    for adapter in adapters.values():
+        adapter.connect()
+    return ExecutionEngine(
+        adapters,
+        store=store or InMemoryExecutionStore(),
+        authorisation=ExecutionAuthorisation.from_settings(config),
+        config=config,
+    )
+
+
+# --- models ---------------------------------------------------------
+def test_buy_stop_must_be_below_the_entry_price():
+    with pytest.raises(ValueError):
+        OrderRequest(
+            client_order_id="abc",
+            signal_id="sig",
+            symbol="EURUSD",
+            side=OrderSide.BUY,
+            volume=0.1,
+            stop_price=1.1050,
+            target_price=1.1100,
+            reference_price=1.1000,
+        )
+
+
+def test_a_market_order_cannot_carry_a_limit_price():
+    with pytest.raises(ValueError):
+        OrderRequest(
+            client_order_id="abc",
+            signal_id="sig",
+            symbol="EURUSD",
+            side=OrderSide.BUY,
+            volume=0.1,
+            stop_price=1.0950,
+            price=1.0990,
+            reference_price=1.1000,
+        )
+
+
+def test_volume_is_floored_to_the_broker_step():
+    spec = InstrumentSpec(
+        broker="mt5",
+        symbol="EURUSD",
+        broker_symbol="EURUSD",
+        digits=5,
+        pip_size=0.0001,
+        contract_size=100_000,
+        volume_min=0.01,
+        volume_max=5.0,
+        volume_step=0.01,
+    )
+    assert spec.normalise_volume(0.107) == pytest.approx(0.1)
+    assert spec.normalise_volume(0.004) == 0.0
+    assert spec.volume_min == pytest.approx(0.01)
+
+
+def test_a_stop_inside_the_broker_minimum_is_reported():
+    spec = InstrumentSpec(
+        broker="mt5",
+        symbol="EURUSD",
+        broker_symbol="EURUSD",
+        digits=5,
+        pip_size=0.0001,
+        contract_size=100_000,
+        volume_min=0.01,
+        volume_max=5.0,
+        volume_step=0.01,
+        min_stop_distance=0.0010,
+    )
+    assert spec.stop_distance_violation(1.1000, 1.0995) is not None
+    assert spec.stop_distance_violation(1.1000, 1.0950) is None
+
+
+# --- authorisation --------------------------------------------------
+def test_the_layer_is_off_by_default():
+    config = Settings(_env_file=None)
+    authorisation = ExecutionAuthorisation.from_settings(config)
+    assert authorisation.permits(ExecutionMode.DEMO) is False
+    assert authorisation.demo_allowed is False
+    assert authorisation.live_allowed is False
+
+
+def test_live_needs_the_exact_acknowledgement_phrase():
+    with pytest.raises(ValidationError):
+        make_config(execution_environment="live")
+    with pytest.raises(ValidationError):
+        make_config(
+            execution_environment="live",
+            live_trading_acknowledgement=LIVE_ACKNOWLEDGEMENT_PHRASE.lower(),
+        )
+    config = make_config(
+        execution_environment="live",
+        live_trading_acknowledgement=LIVE_ACKNOWLEDGEMENT_PHRASE,
+    )
+    authorisation = ExecutionAuthorisation.from_settings(config)
+    assert authorisation.live_allowed is True
+
+
+def test_live_environment_requires_the_layer_switch():
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            execution_layer_enabled=False,
+            execution_environment="live",
+            live_trading_acknowledgement=LIVE_ACKNOWLEDGEMENT_PHRASE,
+        )
+
+
+def test_dual_execution_requires_hybrid_routing():
+    with pytest.raises(ValidationError):
+        make_config(hybrid_dual_execution=True, broker_routing="mt5_only")
+
+
+def test_ctrader_execution_requires_the_orders_approval():
+    with pytest.raises(ValidationError):
+        make_config(ctrader_execution_enabled=True)
+
+
+def test_a_disabled_layer_keeps_the_safety_contract_unchanged():
+    status = validate_safety(make_config(execution_layer_enabled=False))
+    assert status["order_placement_available"] is False
+    assert status["simulated_only"] is True
+
+    enabled = validate_safety(make_config())
+    assert enabled["order_placement_available"] is True
+    assert enabled["simulated_only"] is False
+    assert enabled["execution_layer"]["live_allowed"] is False
+
+
+# --- engine ---------------------------------------------------------
+def test_engine_submits_one_order_sized_by_the_risk_budget():
+    engine = make_engine()
+    report = engine.submit(make_signal())
+
+    assert report.accepted is True
+    assert report.mode == "demo"
+    assert len(report.results) == 1
+    result = report.results[0]
+    assert result.broker == "mt5"
+    assert result.status is OrderStatus.FILLED
+    # 0.5% of 10,000 is 50; a 45-pip stop at 10 USD/pip plus costs fits
+    # exactly one 0.10 lot position.
+    assert result.filled_volume == pytest.approx(0.1)
+    assert len(engine.positions()) == 1
+    assert engine.positions()[0].protected is True
+
+
+def test_the_same_signal_is_never_submitted_twice():
+    engine = make_engine()
+    first = engine.submit(make_signal())
+    second = engine.submit(make_signal())
+
+    assert first.accepted is True
+    assert second.duplicates == ("mt5",)
+    assert len(engine.positions()) == 1
+
+
+def test_a_retry_after_a_broker_failure_does_not_resend():
+    config = make_config()
+    adapter = MT5Adapter(config)
+    backend = adapter._backend
+    assert isinstance(backend, SimulatedMT5Backend)
+    engine = make_engine(config, adapters={"mt5": adapter})
+
+    backend.fail_next = "send"
+    failed = engine.submit(make_signal())
+    assert failed.accepted is False
+    assert failed.rejections[0].code == "BROKER_CONNECTION_ERROR"
+
+    retried = engine.submit(make_signal())
+    assert retried.duplicates == ("mt5",)
+    assert retried.results == ()
+    assert engine.positions() == []
+
+
+def test_the_engine_refuses_when_the_layer_is_disabled():
+    config = make_config(execution_layer_enabled=False)
+    adapter = MT5Adapter(config)
+    adapter.connect()
+    engine = ExecutionEngine(
+        {"mt5": adapter},
+        store=InMemoryExecutionStore(),
+        authorisation=ExecutionAuthorisation.from_settings(config),
+        config=config,
+    )
+    with pytest.raises(ExecutionDisabled):
+        engine.submit(make_signal())
+    assert engine.positions() == []
+
+
+def test_the_kill_switch_blocks_new_orders_only():
+    engine = make_engine()
+    engine.submit(make_signal())
+    engine.kill_switch("operator")
+
+    blocked = engine.submit(make_signal())
+    assert blocked.halted is True
+    assert blocked.accepted is False
+    assert blocked.rejections[0].code == "KILL_SWITCH"
+    assert len(engine.positions()) == 1
+
+    # Protective management still runs while trading is halted.
+    actions = engine.manage("mt5")
+    assert isinstance(actions, list)
+
+
+def test_hybrid_routing_sends_to_the_primary_only():
+    config = make_config(broker_routing="hybrid", hybrid_primary="mt5")
+    adapters = {
+        "mt5": MT5Adapter(config),
+        "ctrader": CTraderExecutionAdapter(
+            make_config(
+                ctrader_execution_enabled=True,
+                ctrader_api_approved=True,
+                broker_routing="hybrid",
+            )
+        ),
+    }
+    engine = make_engine(config, adapters=adapters)
+    report = engine.submit(make_signal())
+
+    assert [result.broker for result in report.results] == ["mt5"]
+    assert engine.positions("ctrader") == []
+
+
+def test_dual_execution_is_opt_in():
+    config = make_config(
+        broker_routing="hybrid",
+        hybrid_primary="mt5",
+        hybrid_dual_execution=True,
+    )
+    adapters = {
+        "mt5": MT5Adapter(config),
+        "ctrader": CTraderExecutionAdapter(
+            make_config(
+                ctrader_execution_enabled=True,
+                ctrader_api_approved=True,
+                broker_routing="hybrid",
+                hybrid_primary="mt5",
+                hybrid_dual_execution=True,
+            )
+        ),
+    }
+    engine = make_engine(config, adapters=adapters)
+    report = engine.submit(make_signal())
+
+    assert sorted(result.broker for result in report.results) == ["ctrader", "mt5"]
+    assert len(engine.positions("mt5")) == 1
+    assert len(engine.positions("ctrader")) == 1
+
+
+def test_the_risk_gate_blocks_a_wide_spread_without_an_order():
+    config = make_config(max_spread_pips=0.5)
+    engine = make_engine(config)
+    report = engine.submit(make_signal())
+
+    assert report.accepted is False
+    assert report.rejections[0].code == "RISK_LIMIT_BREACHED"
+    assert engine.positions() == []
+
+
+def test_management_breaks_even_trails_and_takes_partial_profit():
+    config = make_config()
+    adapter = MT5Adapter(config)
+    backend = adapter._backend
+    engine = make_engine(config, adapters={"mt5": adapter})
+    engine.submit(make_signal())
+
+    position = engine.positions()[0]
+    backend.set_price("EURUSD", 1.1100)
+    actions = engine.manage("mt5", ManagementRules())
+
+    names = [action.action for action in actions]
+    assert "BREAK_EVEN" in names
+    assert "TRAILING_STOP" in names
+    assert "PARTIAL_PROFIT" in names
+
+    remaining = engine.positions()
+    assert len(remaining) == 1
+    assert remaining[0].volume == pytest.approx(0.05)
+    assert remaining[0].stop_price >= position.entry_price
+
+
+def test_reconciliation_reports_a_position_the_ledger_lost():
+    engine = make_engine()
+    report = engine.submit(make_signal())
+    position = engine.positions()[0]
+    engine.adapters["mt5"].close_position(position.position_id)
+
+    reconciliation = engine.reconcile("mt5")
+    assert reconciliation.clean is False
+    assert report.results[0].client_order_id in reconciliation.local_only
+
+
+def test_reconciliation_sees_a_position_the_ledger_never_reserved():
+    engine = make_engine()
+    engine.adapters["mt5"]._backend.send(
+        {
+            "action": "deal",
+            "symbol": "EURUSD",
+            "side": "buy",
+            "volume": 0.1,
+            "sl": 1.0950,
+            "tp": 1.1090,
+            "client_order_id": "manual-ticket",
+        }
+    )
+
+    reconciliation = engine.reconcile("mt5")
+    assert reconciliation.clean is False
+    assert reconciliation.broker_only != ()
+
+
+# --- cTrader --------------------------------------------------------
+def test_ctrader_order_encodes_volume_units_and_a_protective_stop():
+    request = OrderRequest(
+        client_order_id="sg-1",
+        signal_id="sig",
+        symbol="EURUSD",
+        side=OrderSide.BUY,
+        volume=0.1,
+        stop_price=1.0950,
+        target_price=1.1090,
+        reference_price=1.1000,
+    )
+    payload = encode_new_order(request, account_id=42, symbol_id=7)
+
+    assert lots_to_volume_units(0.1) == 10
+    assert payload["volume"] == 10
+    assert payload["stopLoss"] == pytest.approx(1.0950)
+    assert payload["takeProfit"] == pytest.approx(1.1090)
+    assert payload["symbolId"] == 7
+    assert payload["ctidTraderAccountId"] == 42
+    assert payload["orderType"] == "MARKET"
+    assert payload["tradeSide"] == "BUY"
+
+
+def test_ctrader_execution_event_is_decoded():
+    decoded = decode_execution_event(
+        {
+            "executionReport": {
+                "executionType": "ORDER_FILLED",
+                "orderId": 99,
+                "positionId": 99,
+                "volume": 10,
+                "executionPrice": 1.1001,
+                "order": {"tradeSide": "BUY"},
+            }
+        }
+    )
+    assert decoded["status"] is OrderStatus.FILLED
+    assert decoded["filled_volume"] == pytest.approx(0.1)
+    assert decoded["broker_order_id"] == "99"
+
+
+def test_ctrader_execution_adapter_needs_the_orders_approval():
+    with pytest.raises(BrokerNotConfigured):
+        CTraderExecutionAdapter(make_config(ctrader_execution_enabled=False))
+
+    adapter = CTraderExecutionAdapter(
+        make_config(ctrader_execution_enabled=True, ctrader_api_approved=True)
+    )
+    engine = make_engine(
+        make_config(
+            ctrader_execution_enabled=True,
+            ctrader_api_approved=True,
+            broker_routing="ctrader_only",
+        ),
+        adapters={"ctrader": adapter},
+    )
+    report = engine.submit(make_signal())
+
+    assert report.accepted is True
+    assert report.results[0].broker == "ctrader"
+    positions = engine.positions()
+    assert len(positions) == 1
+    assert positions[0].volume == pytest.approx(0.1)
+    assert positions[0].protected is True
+
+
+def test_ctrader_simulation_reports_a_demo_account():
+    backend = SimulatedCTraderExecutionBackend(
+        make_config(ctrader_execution_enabled=True, ctrader_api_approved=True)
+    )
+    backend.connected = True
+    account = backend.account()
+    assert account["isLive"] is False
+
+    adapter = CTraderExecutionAdapter(
+        make_config(ctrader_execution_enabled=True, ctrader_api_approved=True),
+        backend=backend,
+    )
+    info = adapter.connect()
+    assert info.environment is Environment.DEMO
+    assert info.is_demo is True
+
+
+# --- persistence ----------------------------------------------------
+def test_the_database_ledger_refuses_a_duplicate_reservation():
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+
+    entry = LedgerEntry(
+        client_order_id="sg-duplicate",
+        broker="mt5",
+        symbol="EURUSD",
+        signal_id="sig",
+        created_at=datetime.now(timezone.utc),
+        updated_at=datetime.now(timezone.utc),
+    )
+    assert DatabaseExecutionStore(factory).reserve(entry) is True
+    # A second store instance is a new process after a restart.
+    assert DatabaseExecutionStore(factory).reserve(entry) is False
+
+    stored = DatabaseExecutionStore(factory).get("mt5", "sg-duplicate")
+    assert stored is not None
+    assert stored.symbol == "EURUSD"
+
+
+def test_unknown_instruments_are_refused_not_guessed():
+    adapter = MT5Adapter(make_config())
+    adapter.connect()
+    with pytest.raises(BrokerRejected):
+        adapter.instrument("XAUUSD")

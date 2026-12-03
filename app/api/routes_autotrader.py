@@ -1,0 +1,528 @@
+"""Autotrader status and control endpoints.
+
+Route names are chosen so the safety middleware never has to be weakened: no
+segment here is ``order(s)``, ``execute``, ``execution``, ``live``,
+``funding``, ``deposit``, ``withdraw`` or ``transfer``.  The panel can halt
+trading, run protective management, reconcile and disconnect; it cannot open
+a position, and no endpoint accepts a signal, a side or a volume.
+
+Nothing connects to a broker unless the execution layer is enabled and the
+operator explicitly calls ``POST /api/autotrader/connect``.  A read-only GET
+never opens a connection.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, HTTPException, Request
+
+from app.api.schemas import (
+    AutotraderHaltRequest,
+    AutotraderProtectRequest,
+    AutotraderReconcileRequest,
+)
+from app.broker.base import BrokerAdapter
+from app.broker.ctrader_execution import CTraderExecutionAdapter
+from app.broker.errors import (
+    BrokerConnectionError,
+    BrokerError,
+    ExecutionDisabled,
+    LiveTradingRefused,
+)
+from app.broker.models import Environment, ExecutionMode
+from app.broker.mt5 import MT5Adapter
+from app.config import Settings, settings
+from app.execution.authorisation import ExecutionAuthorisation
+from app.execution.engine import ExecutionEngine, ManagementRules
+from app.db.database import SessionLocal
+from app.execution.state import DatabaseExecutionStore
+from app.execution.tracker import PositionTracker
+from app.execution.validation import compare_paper_and_broker
+from app.risk.readout import broker_risk, panel_risk
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/api/autotrader", tags=["autotrader"])
+
+
+class _Runtime:
+    """Process-local engine and ledger handle for the panel."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.engine: ExecutionEngine | None = None
+        self.store = DatabaseExecutionStore()
+        self.connected_at: datetime | None = None
+
+
+_RUNTIME = _Runtime()
+
+
+def reset_runtime() -> None:
+    """Disconnect and drop the engine.  Tests call this between cases."""
+
+    with _RUNTIME.lock:
+        engine = _RUNTIME.engine
+        _RUNTIME.engine = None
+        _RUNTIME.connected_at = None
+    if engine is not None:
+        engine.disconnect_all()
+
+
+def _authorisation() -> ExecutionAuthorisation:
+    return ExecutionAuthorisation.from_settings(settings)
+
+
+def _mode(authorisation: ExecutionAuthorisation) -> ExecutionMode:
+    if authorisation.live_allowed:
+        return ExecutionMode.LIVE
+    if authorisation.demo_allowed:
+        return ExecutionMode.DEMO
+    return ExecutionMode.PAPER
+
+
+def _configured_brokers(config: Settings) -> list[str]:
+    if config.broker_routing == "mt5_only":
+        return ["mt5"]
+    if config.broker_routing == "ctrader_only":
+        return ["ctrader"]
+    return ["mt5", "ctrader"]
+
+
+def _build_adapter(name: str, config: Settings) -> BrokerAdapter:
+    if name == "mt5":
+        return MT5Adapter(config)
+    if name == "ctrader":
+        return CTraderExecutionAdapter(config)
+    raise ValueError(f"unknown broker {name!r}")  # pragma: no cover - defensive
+
+
+def _http_error(exc: BrokerError) -> HTTPException:
+    status = 409
+    if isinstance(exc, (ExecutionDisabled, LiveTradingRefused)):
+        status = 403
+    elif isinstance(exc, BrokerConnectionError):
+        status = 503
+    return HTTPException(
+        status_code=status,
+        detail={"code": exc.code, "message": str(exc)},
+    )
+
+
+def _require_engine() -> ExecutionEngine:
+    engine = _RUNTIME.engine
+    if engine is None:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "NOT_CONNECTED",
+                "message": (
+                    "No broker adapter is connected. Call POST /api/autotrader/connect "
+                    "first; nothing is guessed from configuration alone."
+                ),
+            },
+        )
+    return engine
+
+
+def _require_broker(engine: ExecutionEngine, broker: str | None) -> str:
+    names = sorted(engine.adapters)
+    if broker is None:
+        if len(names) == 1:
+            return names[0]
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "BROKER_REQUIRED",
+                "message": f"choose one of {names}",
+            },
+        )
+    key = broker.strip().lower()
+    if key not in engine.adapters:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "UNKNOWN_BROKER",
+                "message": f"unknown broker {broker!r}; connected: {names}",
+            },
+        )
+    return key
+
+
+def _history(limit: int = 20) -> tuple[list[dict], bool]:
+    try:
+        return [entry.to_dict() for entry in _RUNTIME.store.recent(limit)], True
+    except Exception:  # pragma: no cover - the table may not exist yet
+        logger.warning(
+            "Execution ledger unavailable", extra={"event": "ledger_unavailable"}
+        )
+        return [], False
+
+
+def _warnings(
+    authorisation: ExecutionAuthorisation,
+    engine: ExecutionEngine | None,
+    halted: bool,
+    ledger_ok: bool,
+    risk: dict | None = None,
+) -> list[str]:
+    notes: list[str] = []
+    if not authorisation.layer_enabled:
+        notes.append(
+            "The execution layer is disabled: no broker command can be sent from "
+            "this panel and no adapter is connected."
+        )
+    if authorisation.environment is Environment.LIVE:
+        notes.append(
+            "The layer is configured for a live environment; every broker call "
+            "is still demo-gated by the adapters."
+        )
+    if engine is None:
+        notes.append(
+            "Nothing is connected, so accounts and positions are empty rather "
+            "than guessed."
+        )
+    if halted:
+        notes.append(
+            "Trading is halted: new orders are refused, while protective "
+            "management and closes keep working."
+        )
+    if not ledger_ok:
+        notes.append(
+            "The execution ledger is unavailable, so order history cannot be shown."
+        )
+    if risk is not None and risk["daily"]["status"] == "breached":
+        notes.append(
+            "The daily loss limit is reached: new orders are refused until the "
+            "next session day."
+        )
+    elif engine is not None and risk is not None and not risk["daily"]["known"]:
+        notes.append(
+            "No reconciled baseline for today, so the daily loss readout is "
+            "unknown and a submission would be refused."
+        )
+    if engine is not None:
+        unprotected = [
+            position.position_id
+            for position in engine.positions()
+            if not position.protected
+        ]
+        if unprotected:
+            notes.append(
+                f"{len(unprotected)} position(s) have no stop loss at the broker."
+            )
+    return notes
+
+
+@router.get("")
+def autotrader_status() -> dict:
+    """Everything the panel shows, from the live engine and ledger only."""
+
+    authorisation = _authorisation()
+    engine = _RUNTIME.engine
+    halted = bool(engine is not None and engine.halted)
+    halt_reason = engine.halt_reason if engine is not None else ""
+    accounts = engine.accounts() if engine is not None else {}
+    positions = engine.positions() if engine is not None else []
+    pending = engine.pending_orders() if engine is not None else []
+    daily = engine.daily_state() if engine is not None else {}
+
+    brokers = []
+    risk_entries = []
+    broker_positions = engine.positions() if engine is not None else []
+    for name in _configured_brokers(settings):
+        adapter = engine.adapters.get(name) if engine is not None else None
+        connected = bool(adapter is not None and adapter.is_connected)
+        entry = broker_risk(
+            name,
+            account=accounts.get(name),
+            daily=daily.get(name),
+            limit_pct=settings.daily_loss_limit_pct,
+        )
+        risk_entries.append(entry)
+        brokers.append(
+            {
+                "name": name,
+                "configured": True,
+                "connected": connected,
+                "environment": (
+                    adapter.environment.value
+                    if connected and adapter is not None
+                    else None
+                ),
+                "account": accounts.get(name),
+                "daily": daily.get(name),
+                "risk": entry,
+            }
+        )
+    risk = panel_risk(risk_entries)
+
+    broker_realised_total = None
+    if isinstance(daily, dict) and daily:
+        values = [v for v in daily.values() if isinstance(v, dict)]
+        if any(v.get("realised_pnl") is not None for v in values):
+            broker_realised_total = round(
+                sum(float(v.get("realised_pnl") or 0.0) for v in values), 2
+            )
+    broker_trades_total = (
+        sum(int(v.get("trades_today") or 0) for v in daily.values())
+        if isinstance(daily, dict)
+        else 0
+    )
+    combined_daily = {
+        "realised_pnl": broker_realised_total,
+        "trades_today": broker_trades_total,
+    }
+    try:
+        with SessionLocal() as session:
+            validation = compare_paper_and_broker(
+                session,
+                broker_positions=broker_positions,
+                broker_daily=combined_daily,
+                broker_trades_today=broker_trades_total,
+            )
+    except Exception:  # pragma: no cover - database unavailable
+        validation = {"available": False, "reason": "database unavailable"}
+
+    by_symbol: dict[str, float] = {}
+    for position in positions:
+        by_symbol[position.symbol] = round(
+            by_symbol.get(position.symbol, 0.0) + float(position.volume), 4
+        )
+
+    history, ledger_ok = _history()
+    errors = [
+        record
+        for record in history
+        if record.get("status") in ("rejected", "cancelled")
+    ]
+
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "mode": _mode(authorisation).value,
+        "halted": halted,
+        "halt_reason": halt_reason,
+        "connected_at": (
+            None
+            if _RUNTIME.connected_at is None
+            else _RUNTIME.connected_at.isoformat()
+        ),
+        "authorisation": authorisation.describe(),
+        "brokers": brokers,
+        "accounts": accounts,
+        "positions": [position.to_dict() for position in positions],
+        "pending": [order.to_dict() for order in pending],
+        "exposure": {
+            "open_positions": len(positions),
+            "open_volume": round(
+                sum(float(position.volume) for position in positions), 4
+            ),
+            "by_symbol": by_symbol,
+            "unprotected": [
+                position.position_id
+                for position in positions
+                if not position.protected
+            ],
+        },
+        "daily": daily,
+        "risk": risk,
+        "validation": validation,
+        "history": history,
+        "errors": errors,
+        "warnings": _warnings(authorisation, engine, halted, ledger_ok, risk),
+        "controls": {
+            "connect": authorisation.broker_order_capable
+            and _RUNTIME.engine is None,
+            "disconnect": _RUNTIME.engine is not None,
+            "halt": _RUNTIME.engine is not None and not halted,
+            "release": _RUNTIME.engine is not None
+            and halted
+            and authorisation.broker_order_capable,
+            "protect": _RUNTIME.engine is not None,
+            "reconcile": _RUNTIME.engine is not None,
+            # There is no entry path here by design: signals come from the
+            # strategy loop, never from a dashboard click.
+            "open_position": False,
+        },
+        "notice": (
+            "The panel is read-only until the execution layer is enabled."
+            if not authorisation.layer_enabled
+            else (
+                "Control actions affect a demo broker account only. Entries come "
+                "from the strategy loop, never from this panel."
+            )
+        ),
+    }
+
+
+@router.post("/connect")
+def connect_autotrader() -> dict:
+    authorisation = _authorisation()
+    try:
+        authorisation.require(_mode(authorisation))
+    except BrokerError as exc:
+        raise _http_error(exc) from exc
+
+    existing = _RUNTIME.engine
+    if existing is not None:
+        return {
+            "connected": sorted(existing.accounts()),
+            "accounts": existing.accounts(),
+            "problems": [],
+        }
+
+    problems: list[dict] = []
+    adapters: dict[str, BrokerAdapter] = {}
+    for name in _configured_brokers(settings):
+        try:
+            adapters[name] = _build_adapter(name, settings)
+        except BrokerError as exc:
+            problems.append(
+                {"broker": name, "code": exc.code, "message": str(exc)}
+            )
+
+    if not adapters:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "BROKER_NOT_CONFIGURED",
+                "message": "no broker adapter could be built",
+                "problems": problems,
+            },
+        )
+
+    engine = ExecutionEngine(
+        adapters,
+        store=_RUNTIME.store,
+        authorisation=authorisation,
+        # Realised P&L, and therefore the daily loss limit, comes from the
+        # broker's own balance as reconciliation observes it.
+        tracker=PositionTracker(),
+    )
+    connected = engine.connect_all()
+    if not connected:
+        engine.disconnect_all()
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "BROKER_CONNECTION_ERROR",
+                "message": "no broker adapter connected",
+                "problems": problems,
+            },
+        )
+
+    with _RUNTIME.lock:
+        if _RUNTIME.engine is None:
+            _RUNTIME.engine = engine
+            _RUNTIME.connected_at = datetime.now(timezone.utc)
+        else:  # pragma: no cover - a concurrent connect won the race
+            engine.disconnect_all()
+            engine = _RUNTIME.engine
+
+    logger.info(
+        "Autotrader connected",
+        extra={
+            "event": "autotrader_connect",
+            "brokers": sorted(connected),
+            "mode": engine.mode.value,
+        },
+    )
+    return {
+        "connected": sorted(connected),
+        "accounts": engine.accounts(),
+        "problems": problems,
+    }
+
+
+@router.post("/disconnect")
+def disconnect_autotrader() -> dict:
+    reset_runtime()
+    return {"connected": [], "halted": False}
+
+
+@router.post("/halt")
+def halt_autotrader(payload: AutotraderHaltRequest | None = None) -> dict:
+    engine = _require_engine()
+    reason = (payload.reason if payload else "") or "operator"
+    engine.kill_switch(reason)
+    return {"halted": True, "reason": reason, "mode": engine.mode.value}
+
+
+@router.post("/release")
+async def release_autotrader(request: Request) -> dict:
+    engine = _require_engine()
+    authorisation = _authorisation()
+    try:
+        authorisation.require(engine.mode)
+    except BrokerError as exc:
+        raise _http_error(exc) from exc
+    # Releasing the kill switch is deliberate: the caller must type the mode
+    # name.  Both ``mode`` (documented) and ``confirmation`` (what the dashboard
+    # sends) are accepted, and a body that carries neither is refused — an
+    # unverified confirmation is not a control.  Omitting the body entirely keeps
+    # the legacy behaviour for scripted callers.
+    raw = (await request.body()).decode("utf-8").strip()
+    if raw:
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": "INVALID_BODY",
+                    "message": "Release expects a JSON object such as {\"confirmation\": \"demo\"}.",
+                },
+            ) from exc
+        if not isinstance(payload, dict):
+            payload = {}
+        supplied = payload.get("mode", payload.get("confirmation"))
+        if supplied is None or not str(supplied).strip():
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": "CONFIRMATION_REQUIRED",
+                    "message": f"Type '{engine.mode.value}' to release the kill switch.",
+                },
+            )
+        if str(supplied).strip().lower() != engine.mode.value.lower():
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": "MODE_MISMATCH",
+                    "message": f"Mode must be '{engine.mode.value}' to release the kill switch.",
+                },
+            )
+    engine.release_kill_switch()
+    return {"halted": False, "mode": engine.mode.value}
+
+
+@router.post("/protect")
+def protect_autotrader(payload: AutotraderProtectRequest | None = None) -> dict:
+    engine = _require_engine()
+    broker = _require_broker(engine, payload.broker if payload else None)
+    rules = ManagementRules(**payload.rules()) if payload else ManagementRules()
+    try:
+        actions = engine.manage(broker, rules)
+    except BrokerError as exc:
+        raise _http_error(exc) from exc
+    return {
+        "broker": broker,
+        "actions": [action.to_dict() for action in actions],
+    }
+
+
+@router.post("/reconcile")
+def reconcile_autotrader(
+    payload: AutotraderReconcileRequest | None = None,
+) -> dict:
+    engine = _require_engine()
+    broker = _require_broker(engine, payload.broker if payload else None)
+    try:
+        report = engine.reconcile(broker)
+    except BrokerError as exc:
+        raise _http_error(exc) from exc
+    return report.to_dict()

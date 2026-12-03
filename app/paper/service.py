@@ -1,0 +1,470 @@
+"""Paper-trading simulation.
+
+Every position and trade created here is simulated and labelled ``PAPER``.
+There is no broker call: fills are modelled at the latest stored close plus
+half of the configured spread, and stops/targets are evaluated against stored
+candles.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import replace
+from datetime import datetime, timezone
+
+import pandas as pd
+from sqlalchemy import delete, func, select
+from sqlalchemy.orm import Session
+
+from app.backtest.engine import _exit_for_bar
+from app.config import Settings, settings
+from app.db.models import PaperAccount, PaperPosition, PaperTrade, SignalRecord
+from app.market_data.base import MarketDataProvider
+from app.market_data.instruments import get_instrument, normalise_symbol, normalise_timeframe
+from app.market_data.service import MarketDataService
+from app.risk.gate import RiskContext, evaluate_signal
+from app.risk.sizing import quote_to_account_rate
+from app.services.analysis import persist_signal
+from app.strategies import EmaTrendStrategy
+
+logger = logging.getLogger(__name__)
+
+PAPER = "PAPER"
+SIMULATION_NOTE = "Simulated fill. No broker order was created and no real money moved."
+
+
+def _utc(value: datetime) -> datetime:
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+class PaperTradingService:
+    def __init__(
+        self,
+        session: Session,
+        config: Settings | None = None,
+        provider: MarketDataProvider | None = None,
+    ) -> None:
+        self.session = session
+        self.config = config or settings
+        self.market = MarketDataService(session, self.config, provider)
+        self.strategy = EmaTrendStrategy()
+
+    # --- account -------------------------------------------------------
+    def get_account(self) -> PaperAccount:
+        """Return the single simulated paper account.
+
+        The account is selected deterministically (lowest id) so the balance a
+        report shows cannot change between requests when duplicate rows exist
+        from an older bootstrapping race.
+        """
+
+        accounts = list(
+            self.session.execute(select(PaperAccount).order_by(PaperAccount.id)).scalars().all()
+        )
+        if accounts:
+            if len(accounts) > 1:
+                logger.warning(
+                    "Multiple paper accounts found; using id=%s of %s. "
+                    "Backtest ledgers are separate and unaffected.",
+                    accounts[0].id,
+                    [account.id for account in accounts],
+                    extra={"event": "paper_account_duplicates"},
+                )
+            return accounts[0]
+
+        starting = self.config.paper_starting_balance
+        account = PaperAccount(
+            currency=self.config.account_currency,
+            starting_balance=starting,
+            balance=starting,
+            label=PAPER,
+        )
+        self.session.add(account)
+        self.session.commit()
+        return account
+
+    def open_positions(self, account: PaperAccount | None = None) -> list[PaperPosition]:
+        account = account or self.get_account()
+        return list(
+            self.session.execute(
+                select(PaperPosition).where(
+                    PaperPosition.account_id == account.id,
+                    PaperPosition.status == "OPEN",
+                )
+            ).scalars().all()
+        )
+
+    def _latest_close(self, symbol: str, timeframe: str) -> float | None:
+        from app.market_data.storage import load_candles
+
+        frame = load_candles(self.session, symbol, timeframe, limit=1)
+        if frame.empty:
+            return None
+        return float(frame["close"].iloc[-1])
+
+    def equity(self, account: PaperAccount | None = None) -> float:
+        account = account or self.get_account()
+        equity = float(account.balance)
+        for position in self.open_positions(account):
+            mark = self._latest_close(position.symbol, position.timeframe)
+            if mark is None:
+                continue
+            sign = 1.0 if position.direction == "BUY" else -1.0
+            conversion = quote_to_account_rate(position.symbol, self.config)
+            equity += (
+                (mark - position.entry_price)
+                * sign
+                * position.lots
+                * self.config.contract_size
+                * conversion
+            )
+        return round(equity, 2)
+
+    def _day_context(self, account: PaperAccount, spread_pips: float) -> RiskContext:
+        start_of_day = datetime.now(timezone.utc).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        day_pnl = self.session.execute(
+            select(func.coalesce(func.sum(PaperTrade.pnl), 0.0)).where(
+                PaperTrade.account_id == account.id,
+                PaperTrade.closed_at >= start_of_day,
+            )
+        ).scalar_one()
+        trades_today = self.session.execute(
+            select(func.count(PaperTrade.id)).where(
+                PaperTrade.account_id == account.id,
+                PaperTrade.closed_at >= start_of_day,
+            )
+        ).scalar_one()
+        positions = self.open_positions(account)
+        return RiskContext(
+            equity=self.equity(account),
+            starting_balance=float(account.starting_balance),
+            open_positions=len(positions),
+            open_risk_amount=sum(float(position.risk_amount) for position in positions),
+            day_realized_pnl=float(day_pnl or 0.0),
+            trades_today=int(trades_today or 0),
+            symbol_has_open_position=False,
+            spread_pips=spread_pips,
+        )
+
+    # --- lifecycle -----------------------------------------------------
+    def _close_position(
+        self,
+        account: PaperAccount,
+        position: PaperPosition,
+        exit_price: float,
+        exit_reason: str,
+        closed_at: datetime,
+    ) -> PaperTrade:
+        sign = 1.0 if position.direction == "BUY" else -1.0
+        conversion = quote_to_account_rate(position.symbol, self.config)
+        fees = self.config.backtest_commission_per_lot * position.lots * 2.0
+        gross = (
+            (exit_price - position.entry_price)
+            * sign
+            * position.lots
+            * self.config.contract_size
+            * conversion
+        )
+        pnl = gross - fees
+        planned_risk = float(position.risk_amount)
+        trade = PaperTrade(
+            account_id=account.id,
+            position_id=position.id,
+            symbol=position.symbol,
+            timeframe=position.timeframe,
+            direction=position.direction,
+            lots=position.lots,
+            entry_price=position.entry_price,
+            exit_price=round(float(exit_price), 6),
+            stop_price=position.stop_price,
+            target_price=position.target_price,
+            opened_at=position.opened_at,
+            closed_at=closed_at,
+            pnl=round(float(pnl), 2),
+            r_multiple=round(pnl / planned_risk, 4) if planned_risk > 0 else 0.0,
+            exit_reason=exit_reason,
+            label=PAPER,
+            note=SIMULATION_NOTE,
+        )
+        position.status = "CLOSED"
+        account.balance = round(float(account.balance) + pnl, 2)
+        account.updated_at = datetime.now(timezone.utc)
+        self.session.add(trade)
+        self.session.flush()
+        return trade
+
+    def _manage_positions(
+        self,
+        account: PaperAccount,
+        frame: pd.DataFrame,
+        symbol: str,
+        timeframe: str,
+    ) -> list[PaperTrade]:
+        instrument = get_instrument(symbol)
+        half_spread = self.config.backtest_spread_pips * instrument.pip_size / 2.0
+        closed: list[PaperTrade] = []
+
+        positions = [
+            position
+            for position in self.open_positions(account)
+            if position.symbol == symbol and position.timeframe == timeframe
+        ]
+        for position in positions:
+            # Only bars strictly after the signal bar can trigger an exit.
+            later = frame[frame["timestamp"] > pd.Timestamp(_utc(position.bar_time))]
+            for bar in later.itertuples(index=False):
+                exit_price, reason = _exit_for_bar(
+                    position.direction,
+                    position.stop_price,
+                    position.target_price,
+                    pd.Series(
+                        {
+                            "open": bar.open,
+                            "high": bar.high,
+                            "low": bar.low,
+                            "close": bar.close,
+                        }
+                    ),
+                    half_spread,
+                )
+                if exit_price is not None and reason is not None:
+                    trade = self._close_position(
+                        account, position, exit_price, reason, _utc(bar.timestamp)
+                    )
+                    closed.append(trade)
+                    break
+        if closed:
+            self.session.commit()
+        return closed
+
+    def tick(self, symbol: str, timeframe: str, limit: int = 400) -> dict:
+        symbol = normalise_symbol(symbol)
+        timeframe = normalise_timeframe(timeframe)
+        bundle = self.market.get_candles(symbol, timeframe, limit=limit)
+        frame = bundle.frame
+        account = self.get_account()
+
+        closed = self._manage_positions(account, frame, symbol, timeframe)
+        signal = None
+        decision = None
+        opened = None
+        record = None
+
+        if len(frame) > self.strategy.required_history + 1:
+            prepared = self.strategy.prepare(frame)
+            signal = self.strategy.evaluate(prepared)
+
+        if signal is not None:
+            spread_pips = self.config.backtest_spread_pips
+            context = self._day_context(account, spread_pips)
+            context = RiskContext(
+                equity=context.equity,
+                starting_balance=context.starting_balance,
+                open_positions=context.open_positions,
+                open_risk_amount=context.open_risk_amount,
+                day_realized_pnl=context.day_realized_pnl,
+                trades_today=context.trades_today,
+                symbol_has_open_position=any(
+                    position.symbol == symbol and position.timeframe == timeframe
+                    for position in self.open_positions(account)
+                ),
+                spread_pips=spread_pips,
+            )
+            # The fill is modelled at the latest close +/- half spread, so the
+            # gate sizes the position against that price: the stop distance (and
+            # therefore the planned loss) is measured from the fill.
+            instrument = get_instrument(symbol)
+            half_spread = self.config.backtest_spread_pips * instrument.pip_size / 2.0
+            sign = 1.0 if signal.direction == "BUY" else -1.0
+            entry = float(frame["close"].iloc[-1]) + sign * half_spread
+            fill_signal = replace(signal, entry_price=entry)
+            decision = evaluate_signal(fill_signal, context, self.config)
+            record = persist_signal(
+                self.session, signal, decision, self.config.trading_mode, bundle.source
+            )
+            self.session.commit()
+
+            already_open = any(
+                position.symbol == symbol and position.timeframe == timeframe
+                for position in self.open_positions(account)
+            )
+            if decision.approved and decision.sizing and not already_open:
+                opened = PaperPosition(
+                    account_id=account.id,
+                    signal_id=record.id if record else None,
+                    strategy=signal.strategy,
+                    symbol=symbol,
+                    timeframe=timeframe,
+                    direction=signal.direction,
+                    lots=decision.sizing.lots,
+                    entry_price=round(entry, 6),
+                    stop_price=float(signal.stop_price),
+                    target_price=float(signal.target_price),
+                    # Open risk is the worst case this position can lose,
+                    # including spread and commission, not the unused budget.
+                    risk_amount=float(decision.sizing.planned_loss),
+                    bar_time=signal.bar_time,
+                    opened_at=datetime.now(timezone.utc),
+                    status="OPEN",
+                    label=PAPER,
+                )
+                self.session.add(opened)
+                self.session.commit()
+
+        return {
+            "account": self.account_summary(account),
+            "closed": [self._trade_payload(trade) for trade in closed],
+            "signal": signal.to_dict() if signal else None,
+            "risk": decision.to_dict() if decision else None,
+            "opened": self._position_payload(opened) if opened else None,
+            "data": bundle.meta(),
+            "label": PAPER,
+            "execution": "NONE (paper simulation only)",
+        }
+
+    # --- reporting -----------------------------------------------------
+    def _trade_payload(self, trade: PaperTrade) -> dict:
+        return {
+            "id": trade.id,
+            "symbol": trade.symbol,
+            "timeframe": trade.timeframe,
+            "direction": trade.direction,
+            "lots": trade.lots,
+            "entry_price": trade.entry_price,
+            "exit_price": trade.exit_price,
+            "opened_at": _utc(trade.opened_at).isoformat(),
+            "closed_at": _utc(trade.closed_at).isoformat(),
+            "pnl": trade.pnl,
+            "r_multiple": trade.r_multiple,
+            "exit_reason": trade.exit_reason,
+            "label": trade.label,
+            "note": trade.note,
+        }
+
+    def _position_payload(self, position: PaperPosition) -> dict:
+        mark = self._latest_close(position.symbol, position.timeframe)
+        sign = 1.0 if position.direction == "BUY" else -1.0
+        conversion = quote_to_account_rate(position.symbol, self.config)
+        unrealised = 0.0
+        if mark is not None:
+            unrealised = (
+                (mark - position.entry_price)
+                * sign
+                * position.lots
+                * self.config.contract_size
+                * conversion
+            )
+        return {
+            "id": position.id,
+            "signal_id": position.signal_id,
+            "strategy": position.strategy,
+            "symbol": position.symbol,
+            "timeframe": position.timeframe,
+            "direction": position.direction,
+            "lots": position.lots,
+            "entry_price": position.entry_price,
+            "stop_price": position.stop_price,
+            "target_price": position.target_price,
+            "risk_amount": position.risk_amount,
+            "bar_time": _utc(position.bar_time).isoformat(),
+            "opened_at": _utc(position.opened_at).isoformat(),
+            "mark_price": mark,
+            "unrealised_pnl": round(unrealised, 2),
+            "status": position.status,
+            "label": position.label,
+        }
+
+    def account_summary(self, account: PaperAccount | None = None) -> dict:
+        account = account or self.get_account()
+        positions = self.open_positions(account)
+        return {
+            "id": account.id,
+            "currency": account.currency,
+            "starting_balance": account.starting_balance,
+            "balance": account.balance,
+            "equity": self.equity(account),
+            "open_positions": len(positions),
+            "open_risk": round(sum(float(position.risk_amount) for position in positions), 2),
+            "risk_budget_per_trade": round(
+                self.equity(account) * self.config.risk_per_trade_pct / 100.0, 2
+            ),
+            "label": account.label,
+            "simulated": True,
+            # Backtests keep their own ledger and starting balance; nothing a
+            # backtest does can move this balance.
+            "ledger": "paper_accounts/paper_positions/paper_trades",
+            "backtests_affect_this_balance": False,
+            "note": SIMULATION_NOTE,
+        }
+
+    def positions(self) -> list[dict]:
+        account = self.get_account()
+        return [self._position_payload(position) for position in self.open_positions(account)]
+
+    def trades(self, limit: int = 100) -> list[dict]:
+        account = self.get_account()
+        rows = self.session.execute(
+            select(PaperTrade)
+            .where(PaperTrade.account_id == account.id)
+            .order_by(PaperTrade.closed_at.desc())
+            .limit(limit)
+        ).scalars().all()
+        return [self._trade_payload(trade) for trade in rows]
+
+    def performance(self) -> dict:
+        from app.backtest.metrics import compute_metrics
+
+        account = self.get_account()
+        trades = self.session.execute(
+            select(PaperTrade)
+            .where(PaperTrade.account_id == account.id)
+            .order_by(PaperTrade.closed_at.asc())
+        ).scalars().all()
+
+        class _TradeLike:
+            def __init__(self, pnl: float, r: float) -> None:
+                self.pnl = pnl
+                self.r_multiple = r
+
+        simplified = [_TradeLike(float(trade.pnl), float(trade.r_multiple)) for trade in trades]
+        equity_curve = [
+            {
+                "timestamp": _utc(trade.closed_at).isoformat(),
+                "equity": round(float(account.balance), 2),
+            }
+        ] or [
+            {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "equity": round(float(account.balance), 2),
+            }
+        ]
+        metrics = compute_metrics(
+            trades=simplified,
+            equity_curve=equity_curve,
+            starting_balance=float(account.starting_balance),
+            timeframe="H1",
+            bars=max(1, len(trades)),
+            exposure_bars=0,
+        )
+        return {
+            "account": self.account_summary(account),
+            "metrics": metrics,
+            "labels": PAPER,
+            "note": SIMULATION_NOTE,
+        }
+
+    def reset(self) -> dict:
+        account = self.get_account()
+        self.session.execute(
+            delete(PaperTrade).where(PaperTrade.account_id == account.id)
+        )
+        self.session.execute(
+            delete(PaperPosition).where(PaperPosition.account_id == account.id)
+        )
+        account.balance = account.starting_balance
+        account.updated_at = datetime.now(timezone.utc)
+        self.session.commit()
+        logger.info("Paper account reset", extra={"event": "paper_reset"})
+        return self.account_summary(account)
