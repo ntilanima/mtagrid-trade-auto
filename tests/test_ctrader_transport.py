@@ -527,12 +527,18 @@ def test_provider_raises_when_no_candles_are_returned():
 
 def test_provider_health_reports_transport_state():
     enabled = CTraderReadOnlyProvider(config(), transport=FakeTransport([]))
-    assert enabled.health().simulated is False
+    health = enabled.health()
+    assert health.simulated is False
+    # Configured is not connected: nothing has been fetched on this instance.
+    assert health.verified is False
+    assert health.healthy is False
+    assert "NOT verified" in health.detail
 
     disabled = CTraderReadOnlyProvider(
         config(ctrader_transport_enabled=False), transport=FakeTransport([])
     )
-    assert "transport disabled" in disabled.health().detail
+    assert "disabled" in disabled.health().detail
+    assert disabled.health().healthy is False
 
 
 def test_symbol_map_parsing():

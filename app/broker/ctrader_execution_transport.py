@@ -57,14 +57,21 @@ from app.broker.ctrader_protocol import (
     PROTO_OA_ACCOUNT_AUTH_RES,
     PROTO_OA_APPLICATION_AUTH_REQ,
     PROTO_OA_APPLICATION_AUTH_RES,
+    PROTO_OA_ASSET_LIST_REQ,
+    PROTO_OA_ASSET_LIST_RES,
     CTraderAPIError,
     CTraderProtocolError,
     CTraderTimeout,
     InboundMessage,
     RateLimiter,
+    asset_currency,
+    asset_map,
+    normalise_money_digits,
+    scaled_money,
     read_frame,
 )
 from app.broker.ctrader_transport import Connection, SocketConnection
+from app.broker.ctrader_account import is_live_host
 from app.broker.errors import (
     BrokerConnectionError,
     BrokerNotConfigured,
@@ -108,6 +115,7 @@ ALLOWED_SESSION_TYPES = frozenset(
         PROTO_OA_APPLICATION_AUTH_REQ,
         PROTO_OA_ACCOUNT_AUTH_REQ,
         PROTO_OA_TRADER_REQ,
+        PROTO_OA_ASSET_LIST_REQ,
         PROTO_OA_RECONCILE_REQ,
         PROTO_OA_SUBSCRIBE_SPOTS_REQ,
         *CTRADER_EXECUTION_REQUEST_TYPES,
@@ -116,6 +124,7 @@ ALLOWED_SESSION_TYPES = frozenset(
 
 _EXPECTED_BY_REQUEST = {
     PROTO_OA_TRADER_REQ: PROTO_OA_TRADER_RES,
+    PROTO_OA_ASSET_LIST_REQ: PROTO_OA_ASSET_LIST_RES,
     PROTO_OA_RECONCILE_REQ: PROTO_OA_RECONCILE_RES,
     PROTO_OA_SUBSCRIBE_SPOTS_REQ: PROTO_OA_SUBSCRIBE_SPOTS_RES,
 }
@@ -209,6 +218,10 @@ class CTraderSocketExecutionBackend:
             raise LiveTradingRefused(
                 "Only demo cTrader accounts are supported by this build"
             )
+        if is_live_host(cfg.ctrader_host):
+            raise LiveTradingRefused(
+                "the configured cTrader host looks live; this build is demo-only"
+            )
         if not cfg.ctrader_credentials_present:
             raise BrokerNotConfigured(
                 "cTrader credentials are incomplete; set client id, client "
@@ -258,6 +271,8 @@ class CTraderSocketExecutionBackend:
         self._subscribed: set[int] = set()
         self._spots: dict[int, dict[str, Any]] = {}
         self._events: list[dict[str, Any]] = []
+        self._currency: str | None = None
+        self._assets_loaded = False
         self._account: dict[str, Any] | None = None
         self._account_at = 0.0
         self._snapshot_data: dict[str, Any] | None = None
@@ -500,23 +515,63 @@ class CTraderSocketExecutionBackend:
         trader = payload.get("trader")
         if not isinstance(trader, Mapping):
             raise CTraderProtocolError("cTrader trader response has no trader")
-        balance_raw = trader.get("balance")
-        if balance_raw is None:
-            raise CTraderProtocolError("cTrader trader response has no balance")
-        balance = float(balance_raw) / 100.0
-        equity_raw = trader.get("equity")
-        equity = balance if equity_raw is None else float(equity_raw) / 100.0
-        leverage = float(trader.get("leverageInCents", 0) or 0) / 100.0
+
+        money_digits = normalise_money_digits(trader.get("moneyDigits"))
+        balance = scaled_money(trader.get("balance"), money_digits)
+        if balance is None:
+            raise CTraderProtocolError(
+                "cTrader did not report both balance and moneyDigits; the account "
+                "transport refuses to assume two decimal places"
+            )
+
+        if not self._assets_loaded or not self._currency:
+            assets_payload = self._send(
+                PROTO_OA_ASSET_LIST_REQ, {"ctidTraderAccountId": self._account_id}
+            )
+            self._currency = asset_currency(
+                asset_map(assets_payload), trader.get("depositAssetId")
+            )
+            self._assets_loaded = True
+        if not self._currency:
+            raise CTraderProtocolError(
+                "cTrader depositAssetId did not resolve in the asset list; the "
+                "deposit currency is unknown"
+            )
+
+        equity = (
+            scaled_money(trader.get("equity"), money_digits)
+            if trader.get("equity") is not None
+            else None
+        )
+        used_margin = (
+            scaled_money(trader.get("usedMargin"), money_digits)
+            if trader.get("usedMargin") is not None
+            else None
+        )
+        free_margin = (
+            scaled_money(trader.get("marginFree"), money_digits)
+            if trader.get("marginFree") is not None
+            else None
+        )
+
+        leverage = 0.0
+        leverage_raw = trader.get("leverageInCents")
+        if leverage_raw is not None:
+            leverage = round(float(leverage_raw) / 100.0, 2)
 
         self._account = {
             "ctidTraderAccountId": self._account_id,
-            "balance": round(balance, 2),
-            "equity": round(equity, 2),
-            "currency": self.config.account_currency,
-            "isLive": False,
-            "leverage": round(leverage, 2),
+            "balance": balance,
+            "equity": equity,
+            "marginFree": free_margin,
+            "margin": used_margin,
+            "currency": self._currency,
+            "isLive": bool(trader.get("isLive", False))
+            or not self.config.ctrader_is_demo,
+            "leverage": leverage,
             "leverageInCents": int(round(leverage * 100)),
             "brokerName": str(trader.get("brokerName", "") or ""),
+            "moneyDigits": money_digits,
         }
         self._account_at = self._clock()
         return self._account

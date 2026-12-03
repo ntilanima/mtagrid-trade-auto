@@ -101,15 +101,19 @@ curl -X POST http://127.0.0.1:8000/api/ai/explain \
 
 ```bash
 pytest                                         # offline suite, no network
-python scripts/verify_ctrader.py               # live read-only cTrader check (exit 0/1)
+python scripts/verify_ctrader.py               # live read-only cTrader market-data check (exit 0/1)
 python scripts/verify_ctrader.py --json        # machine-readable result
+python scripts/ctrader_demo_verify.py          # read-only demo account + genuine EURUSD candles
 python scripts/check_dashboard.py              # headless-Chrome UI smoke test (needs the API up)
 python scripts/check_dashboard.py --execution-panel   # also connect -> halt -> release
 ```
 
 `scripts/verify_ctrader.py` checks the safety gates, token validity, a real trendbar
 fetch, the `source`/`is_synthetic` labels and the absence of any order capability — it
-never writes to the database. Full procedure (including negative tests and HTTP checks)
+never writes to the database. `scripts/ctrader_demo_verify.py` additionally reads
+`ProtoOATrader` + the asset list on the separate account-only channel and prints the
+masked demo account, balance, currency, leverage, last sync and genuine candle summary.
+Full procedure (including negative tests and HTTP checks)
 is in [docs/CTRADER.md](docs/CTRADER.md#how-to-test).
 
 `tests/test_dashboard_script.py` parses the dashboard's inline JavaScript (`node --check`
@@ -139,6 +143,18 @@ verdict and enforces nothing itself. It never asks for a broker credential, and
 anything the backend does not serve is labelled `SAMPLE` or `NOT IMPLEMENTED`
 (the economic calendar is the only such page today). See
 [frontend/README.md](frontend/README.md) for the page-by-page data map.
+
+**Accounts** keeps a display-only account switcher (paper sandbox, each connected
+broker account, the locked live account). The choice is remembered in the browser
+and only changes which isolated ledger is shown: it never routes an order, moves
+money or falls back from one account to another.
+
+**Broker connections** shows the verified cTrader demo account read on the
+separate account-only channel (broker, masked id, DEMO, balance, currency,
+equity/margin as "Unavailable" when cTrader does not publish them, leverage and
+last sync). *Sync account* and *Verify market data* are explicit POSTs; reading
+the page never opens a broker session, and the APIs return no token, secret or
+full account id.
 
 With `API_AUTH_ENABLED=true` the shell loads, `/api/*` answers `401`, and the
 console prompts for `X-API-Key`; the key is kept in `sessionStorage` and is never
@@ -407,12 +423,15 @@ recovery).
 ## 12. Known limitations / next steps
 
 * Real historical FX data requires an approved source; the built-in default provider is
-  synthetic. The read-only cTrader trendbar transport is implemented, disabled by
-  default, and needs Spotware approval, broker permission, demo credentials, symbol ids
-  and `CTRADER_TRANSPORT_ENABLED=true` (see [docs/CTRADER.md](docs/CTRADER.md)). It runs
-  over Spotware's JSON WebSocket endpoint (`CTRADER_TRANSPORT_KIND=websocket`,
-  `wss://<host>:5036`); a demo session has been verified end to end (auth, symbol list,
-  real EURUSD H1 trendbars).
+  synthetic. The read-only cTrader market-data and account channels are implemented,
+  disabled by default, and need Spotware approval, broker permission, demo credentials,
+  symbol ids and `CTRADER_TRANSPORT_ENABLED=true` (see
+  [docs/CTRADER.md](docs/CTRADER.md)). They run over Spotware's JSON WebSocket endpoint
+  (`CTRADER_TRANSPORT_KIND=websocket`, `wss://<host>:5036`). A demo session has been
+  verified end to end: application + account auth, `ProtoOATraderRes`, the asset list,
+  and genuine EURUSD H1 trendbars. `ProtoOATrader` does not publish equity or margin, so
+  the account panel shows those as **Unavailable**; demo execution therefore remains
+  blocked until a separately approved, verified equity source exists.
 * One strategy is implemented; the registry makes adding strategies straightforward.
 * MT5 execution defaults to a simulated terminal. A real account needs a Windows
   host with the official package, or the MQL5 Expert Advisor bridge; the cTrader

@@ -57,6 +57,20 @@ import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _reset_process_local_broker_state():
+    """Feed verification and the account snapshot are process-local caches."""
+
+    from app.broker.ctrader import FEED_STATE
+    from app.broker.ctrader_account import reset_account_monitor
+
+    FEED_STATE.reset()
+    reset_account_monitor()
+    yield
+    FEED_STATE.reset()
+    reset_account_monitor()
+
+
 @pytest.fixture(scope="session")
 def app_client():
     from app.main import app

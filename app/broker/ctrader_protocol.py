@@ -36,15 +36,32 @@ PROTO_OA_APPLICATION_AUTH_REQ = 2100
 PROTO_OA_APPLICATION_AUTH_RES = 2101
 PROTO_OA_ACCOUNT_AUTH_REQ = 2102
 PROTO_OA_ACCOUNT_AUTH_RES = 2103
+PROTO_OA_ASSET_LIST_REQ = 2112
+PROTO_OA_ASSET_LIST_RES = 2113
+PROTO_OA_TRADER_REQ = 2121
+PROTO_OA_TRADER_RES = 2122
 PROTO_OA_GET_TRENDBARS_REQ = 2137
 PROTO_OA_GET_TRENDBARS_RES = 2138
 
-#: The only request types this adapter is allowed to send.
+#: The only request types the market-data adapter is allowed to send.
 ALLOWED_REQUEST_TYPES = frozenset(
     {
         PROTO_OA_APPLICATION_AUTH_REQ,
         PROTO_OA_ACCOUNT_AUTH_REQ,
         PROTO_OA_GET_TRENDBARS_REQ,
+    }
+)
+
+#: The only request types the read-only account transport may send.  It is a
+#: separate allow-list on a separate session: market data cannot read account
+#: information and account monitoring cannot read candles.  Order, amend,
+#: close, cancel and funding payload types are deliberately absent.
+ACCOUNT_REQUEST_TYPES = frozenset(
+    {
+        PROTO_OA_APPLICATION_AUTH_REQ,
+        PROTO_OA_ACCOUNT_AUTH_REQ,
+        PROTO_OA_ASSET_LIST_REQ,
+        PROTO_OA_TRADER_REQ,
     }
 )
 
@@ -324,3 +341,98 @@ class RateLimiter:
                 now = self._clock()
             self._next_at = max(now, self._next_at) + self._interval
             return max(wait, 0.0)
+
+
+# --- account money helpers ----------------------------------------------
+#: cTrader publishes ``moneyDigits`` as the exponent applied to monetary
+#: integers.  ``2`` is common but never assumed: a payload that omits it leaves
+#: the value *unavailable* rather than silently dividing by 100.
+MAX_MONEY_DIGITS = 8
+
+
+def normalise_money_digits(value) -> int | None:
+    """Validate a ``moneyDigits`` value, or return ``None`` when absent."""
+
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise CTraderProtocolError("cTrader moneyDigits is not an integer")
+    try:
+        digits = int(value)
+    except (TypeError, ValueError) as exc:
+        raise CTraderProtocolError("cTrader moneyDigits is not an integer") from exc
+    if isinstance(value, float) and not value.is_integer():
+        raise CTraderProtocolError("cTrader moneyDigits is not a whole number")
+    if digits < 0 or digits > MAX_MONEY_DIGITS:
+        raise CTraderProtocolError(
+            f"cTrader moneyDigits {digits} is outside 0..{MAX_MONEY_DIGITS}"
+        )
+    return digits
+
+
+def scaled_money(value, money_digits: int | None) -> float | None:
+    """Convert a cTrader monetary integer using ``moneyDigits``.
+
+    Returns ``None`` when either side is missing so callers can display
+    "Unavailable" instead of inventing a balance or assuming two decimals.
+    """
+
+    if value is None or money_digits is None:
+        return None
+    if isinstance(value, bool):
+        raise CTraderProtocolError("cTrader monetary value is not an integer")
+    try:
+        raw = int(value)
+    except (TypeError, ValueError) as exc:
+        raise CTraderProtocolError("cTrader monetary value is not an integer") from exc
+    if isinstance(value, float) and not value.is_integer():
+        raise CTraderProtocolError("cTrader monetary value is not a whole number")
+    return round(raw / (10**money_digits), money_digits)
+
+
+def mask_account_id(value) -> str:
+    """Mask a cTrader account id so only its last four digits are visible."""
+
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    tail = text[-4:] if len(text) >= 4 else text
+    return f"****{tail}"
+
+
+def asset_map(payload: dict) -> dict[int, dict]:
+    """Index ``ProtoOAAssetListRes`` assets by ``assetId``."""
+
+    rows = payload.get("asset") or []
+    if isinstance(rows, dict):
+        rows = [rows]
+    if not isinstance(rows, list):
+        raise CTraderProtocolError("cTrader asset list is not a list")
+    assets: dict[int, dict] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        try:
+            asset_id = int(row["assetId"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        assets[asset_id] = row
+    return assets
+
+
+def asset_currency(assets: dict[int, dict], asset_id) -> str | None:
+    """Resolve a deposit ``assetId`` to its ISO-style asset name."""
+
+    if asset_id is None:
+        return None
+    try:
+        key = int(asset_id)
+    except (TypeError, ValueError) as exc:
+        raise CTraderProtocolError("cTrader depositAssetId is not an integer") from exc
+    row = assets.get(key)
+    if not row:
+        return None
+    name = str(row.get("name") or "").strip()
+    if not name:
+        name = str(row.get("displayName") or "").strip()
+    return name.upper() or None

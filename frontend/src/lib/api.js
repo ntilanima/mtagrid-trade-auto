@@ -149,6 +149,12 @@ export const endpoints = {
     ),
   syncMarketData: (symbol, timeframe, limit = 300) =>
     api.post('/api/market-data/sync', { symbol, timeframe, limit }),
+  ctrader: () => api.get('/api/ctrader'),
+  ctraderAccount: () => api.get('/api/ctrader/account'),
+  ctraderSync: () => api.post('/api/ctrader/account/sync'),
+  ctraderVerify: (symbol, timeframe, limit = 5) =>
+    api.post('/api/ctrader/verify', { symbol, timeframe, limit }),
+  ctraderReadiness: () => api.get('/api/ctrader/readiness'),
 
   // --- runtime settings -------------------------------------------------
   settings: () => api.get('/api/settings'),

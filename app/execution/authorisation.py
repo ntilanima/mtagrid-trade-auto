@@ -60,6 +60,9 @@ class ExecutionAuthorisation:
     routing: RoutingMode = RoutingMode.MT5_ONLY
     dual_execution: bool = False
     ctrader_execution_enabled: bool = False
+    ctrader_api_approved: bool = False
+    ctrader_is_demo: bool = True
+    ctrader_credentials_present: bool = False
     global_execution_enabled: bool = False
     mt5_simulated: bool = True
     ctrader_simulated: bool = True
@@ -104,7 +107,14 @@ class ExecutionAuthorisation:
         if name == "mt5":
             return True
         if name == "ctrader":
-            return bool(self.ctrader_execution_enabled)
+            # An orders-scope approval alone is not enough: market-data or
+            # account-monitoring configuration must never imply execution.
+            return bool(
+                self.ctrader_execution_enabled
+                and self.ctrader_api_approved
+                and self.ctrader_is_demo
+                and (self.ctrader_simulated or self.ctrader_credentials_present)
+            )
         return False
 
     def deny_reason(self, broker: str) -> str:
@@ -113,8 +123,15 @@ class ExecutionAuthorisation:
             return "EXECUTION_LAYER_DISABLED"
         if self.global_execution_enabled:
             return "GLOBAL_EXECUTION_FLAG_SET"
-        if name == "ctrader" and not self.ctrader_execution_enabled:
-            return "CTRADER_EXECUTION_DISABLED"
+        if name == "ctrader":
+            if not self.ctrader_execution_enabled:
+                return "CTRADER_EXECUTION_DISABLED"
+            if not self.ctrader_api_approved:
+                return "CTRADER_API_NOT_APPROVED"
+            if not self.ctrader_is_demo:
+                return "CTRADER_DEMO_REQUIRED"
+            if not self.ctrader_simulated and not self.ctrader_credentials_present:
+                return "CTRADER_CREDENTIALS_MISSING"
         if name not in ("mt5", "ctrader"):
             return "UNKNOWN_BROKER"
         return "PERMITTED"
@@ -162,6 +179,9 @@ class ExecutionAuthorisation:
             "demo_allowed": self.demo_allowed,
             "permits_orders": self.permits(mode),
             "ctrader_execution_enabled": self.ctrader_execution_enabled,
+            "ctrader_api_approved": self.ctrader_api_approved,
+            "ctrader_is_demo": self.ctrader_is_demo,
+            "ctrader_credentials_present": self.ctrader_credentials_present,
             "acknowledgement_ok": self.acknowledgement_ok,
             "global_execution_enabled": self.global_execution_enabled,
             "all_adapters_simulated": self.simulated_only,
@@ -188,6 +208,9 @@ class ExecutionAuthorisation:
             routing=RoutingMode(cfg.broker_routing),
             dual_execution=bool(cfg.hybrid_dual_execution),
             ctrader_execution_enabled=bool(cfg.ctrader_execution_enabled),
+            ctrader_api_approved=bool(cfg.ctrader_api_approved),
+            ctrader_is_demo=bool(cfg.ctrader_is_demo),
+            ctrader_credentials_present=bool(cfg.ctrader_credentials_present),
             global_execution_enabled=bool(cfg.execution_enabled),
             mt5_simulated=bool(cfg.mt5_simulated),
             ctrader_simulated=bool(cfg.ctrader_execution_simulated),

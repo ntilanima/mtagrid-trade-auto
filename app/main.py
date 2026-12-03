@@ -15,6 +15,7 @@ from sqlalchemy import text
 from app.api import (
     routes_ai,
     routes_autotrader,
+    routes_ctrader,
     routes_market,
     routes_paper,
     routes_research,
@@ -164,6 +165,7 @@ def create_app() -> FastAPI:
     application.include_router(routes_paper.router)
     application.include_router(routes_ai.router)
     application.include_router(routes_autotrader.router)
+    application.include_router(routes_ctrader.router)
 
     @application.get("/livez", tags=["system"])
     def liveness() -> dict:

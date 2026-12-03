@@ -14,7 +14,14 @@ from app.market_data.base import DataSourceConflict, MarketDataProvider, Provide
 from app.market_data.factory import build_provider
 from app.market_data.instruments import normalise_symbol, normalise_timeframe, timeframe_minutes
 from app.market_data.quality import normalise_candles, quality_report
-from app.market_data.storage import latest_candle_time, load_candles, upsert_candles
+from app.market_data.storage import (
+    delete_series,
+    is_synthetic_source,
+    latest_candle_time,
+    load_candles,
+    series_source,
+    upsert_candles,
+)
 from app.observability import metrics
 from app.observability.notifications import notify
 
@@ -34,6 +41,8 @@ class MarketDataBundle:
     synced: bool
     provider: str
     warnings: list[str] = field(default_factory=list)
+    provider_verified: bool | None = None
+    max_age_minutes: float | None = None
 
     @property
     def symbol(self) -> str:
@@ -44,6 +53,12 @@ class MarketDataBundle:
         return str(self.frame["timeframe"].iloc[0])
 
     def meta(self) -> dict:
+        age = self.quality.get("last_bar_age_minutes") if self.quality else None
+        fresh = (
+            bool(age is not None and self.max_age_minutes is not None and age <= self.max_age_minutes)
+            if self.max_age_minutes is not None
+            else None
+        )
         return {
             "symbol": self.symbol,
             "timeframe": self.timeframe,
@@ -51,9 +66,15 @@ class MarketDataBundle:
             "source": self.source,
             "is_synthetic": self.is_synthetic,
             "provider": self.provider,
+            "provider_verified": self.provider_verified,
             "synced": self.synced,
             "warnings": self.warnings,
             "quality": self.quality,
+            "last_candle_at": self.quality.get("end") if self.quality else None,
+            "data_age_minutes": age,
+            "max_age_minutes": self.max_age_minutes,
+            "fresh": fresh,
+            "stale": None if fresh is None else not fresh,
         }
 
 
@@ -69,6 +90,9 @@ class MarketDataService:
         self.session = session
         self.config = config or settings
         self.provider = provider or build_provider(self.config)
+        #: Set by :meth:`sync` so the API can report a synthetic-to-real
+        #: migration without re-deriving it from storage.
+        self.last_sync_info: dict = {"replaced_synthetic": False, "removed": 0}
 
     def sync(
         self,
@@ -82,7 +106,36 @@ class MarketDataService:
         raw = self.provider.fetch_candles(symbol, timeframe, limit=limit, end=end)
         source = str(raw["source"].iloc[0]) if "source" in raw.columns else self.provider.name
         frame = normalise_candles(raw, symbol, timeframe, source=source)
-        stats = upsert_candles(self.session, frame, symbol, timeframe, source)
+        self.last_sync_info = {"replaced_synthetic": False, "removed": 0}
+        try:
+            stats = upsert_candles(self.session, frame, symbol, timeframe, source)
+        except DataSourceConflict:
+            existing = series_source(self.session, symbol, timeframe)
+            if (
+                existing is None
+                or not is_synthetic_source(existing)
+                or is_synthetic_source(source)
+            ):
+                raise
+            # A deployment that switches from the synthetic demo feed to a real
+            # provider must not mix the two series, and must not keep serving
+            # synthetic candles as if they were broker data.  Replacing the
+            # synthetic series (delete, then insert) is explicit and logged; the
+            # storage layer still refuses every other mix.
+            removed = delete_series(self.session, symbol, timeframe)
+            stats = upsert_candles(self.session, frame, symbol, timeframe, source)
+            self.last_sync_info = {"replaced_synthetic": True, "removed": removed}
+            logger.warning(
+                "Replaced a synthetic candle series with genuine provider data",
+                extra={
+                    "event": "market_data_source_migrated",
+                    "symbol": symbol,
+                    "timeframe": timeframe,
+                    "removed": removed,
+                    "source": source,
+                },
+            )
+            metrics.increment("market_data_source_migrations")
         self.session.commit()
         return stats["inserted"], stats["updated"], quality_report(frame, timeframe)
 
@@ -100,11 +153,24 @@ class MarketDataService:
         synced = False
 
         stored = load_candles(self.session, symbol, timeframe, limit=limit)
-        if auto_sync and self._needs_sync(stored, timeframe, limit):
+        provider_is_real = not self.provider.is_synthetic
+        stored_is_synthetic = self._frame_is_synthetic(stored)
+        if auto_sync and (
+            self._needs_sync(stored, timeframe, limit)
+            or (provider_is_real and stored_is_synthetic)
+        ):
             try:
                 self.sync(symbol, timeframe, limit=limit, end=end)
                 synced = True
             except (ProviderError, DataSourceConflict, ValueError) as exc:
+                if provider_is_real and stored_is_synthetic:
+                    # Serving the synthetic series while reporting a real
+                    # provider would be a silent substitution.  Fail closed.
+                    raise MarketDataError(
+                        f"No genuine {symbol} {timeframe} candles are available and "
+                        f"the stored series is synthetic ({exc}). "
+                        "The console will not present simulated prices as cTrader data."
+                    ) from exc
                 message = f"Market data sync skipped: {exc}"
                 warnings.append(message)
                 logger.warning(message, extra={"symbol": symbol, "timeframe": timeframe})
@@ -124,17 +190,31 @@ class MarketDataService:
             raise MarketDataError(
                 f"No candles available for {symbol} {timeframe}: {warnings[-1] if warnings else 'provider returned no data'}"
             )
+        if provider_is_real and self._frame_is_synthetic(stored):
+            raise MarketDataError(
+                f"The stored {symbol} {timeframe} series is synthetic; refusing to "
+                f"present it while {self.provider.name!r} is the configured provider."
+            )
 
         source = str(stored["source"].iloc[0])
+        health = self.provider.health()
         return MarketDataBundle(
             frame=stored,
             source=source,
-            is_synthetic="synthetic" in source.lower() or "mock" in source.lower(),
+            is_synthetic=self._frame_is_synthetic(stored),
             quality=quality_report(stored, timeframe),
             synced=synced,
             provider=self.provider.name,
             warnings=warnings,
+            provider_verified=health.verified,
+            max_age_minutes=self.config.max_bar_age_minutes(timeframe),
         )
+
+    @staticmethod
+    def _frame_is_synthetic(frame: pd.DataFrame) -> bool:
+        if frame.empty or "source" not in frame.columns:
+            return False
+        return is_synthetic_source(str(frame["source"].iloc[0]))
 
     def _needs_sync(self, stored: pd.DataFrame, timeframe: str, limit: int) -> bool:
         if stored.empty or len(stored) < limit:
@@ -149,6 +229,15 @@ class MarketDataService:
         payload = info.to_dict()
         payload["configured_provider"] = self.config.market_data_provider
         payload["ctrader_api_approved"] = self.config.ctrader_api_approved
+        payload["provider_verified"] = payload.get("verified")
+        payload["fallback_active"] = bool(
+            self.provider.is_synthetic and self.config.market_data_provider != "synthetic"
+        )
+        if payload["fallback_active"]:
+            payload["fallback_reason"] = (
+                "cTrader is configured but approval or credentials are missing, "
+                "so the clearly labelled simulated feed is in use."
+            )
         return payload
 
     def latest_timestamp(self, symbol: str, timeframe: str) -> datetime | None:

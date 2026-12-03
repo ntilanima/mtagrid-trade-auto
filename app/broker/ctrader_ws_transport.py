@@ -165,6 +165,8 @@ class CTraderWebSocketTransport:
         sleep: Callable[[float], None] = time.sleep,
         backoff_base: float = 0.5,
         backoff_max: float = 8.0,
+        allowed_request_types: frozenset[int] | None = None,
+        request_encoder: Callable[[int, dict, str], str] | None = None,
     ) -> None:
         self.config = config or settings
         self._host = self.config.ctrader_host
@@ -176,15 +178,34 @@ class CTraderWebSocketTransport:
         self._sleep = sleep
         self._backoff_base = backoff_base
         self._backoff_max = backoff_max
+        #: The allow-list is per session, never global.  A subclass (account
+        #: monitoring) passes its own list and encoder, so opening that channel
+        #: cannot widen what the market-data channel may send.
+        self._allowed_request_types = frozenset(
+            allowed_request_types or ALLOWED_REQUEST_TYPES
+        )
+        self._encode_request = request_encoder or encode_websocket_request
         self._limiter = limiter or RateLimiter(
             self.config.ctrader_rate_limit_per_second, clock=clock, sleep=sleep
         )
         self._connection: WebSocketConnection | None = None
+        self._authenticated = False
         self._lock = threading.RLock()
         self.connects = 0
         self.requests_sent = 0
 
     # --- connection lifecycle -------------------------------------------
+    @property
+    def allowed_request_types(self) -> frozenset[int]:
+        """The request types this specific session may send."""
+
+        return self._allowed_request_types
+
+    @property
+    def authenticated(self) -> bool:
+        """True only after application *and* account authentication succeeded."""
+
+        return self._authenticated
     @property
     def url(self) -> str:
         return f"wss://{self._host}:{self._port}"
@@ -210,9 +231,11 @@ class CTraderWebSocketTransport:
             self._authenticate(connection)
         except Exception:
             connection.close()
+            self._authenticated = False
             raise
 
         self._connection = connection
+        self._authenticated = True
         self.connects += 1
         logger.info(
             "cTrader read-only WebSocket session established",
@@ -222,6 +245,7 @@ class CTraderWebSocketTransport:
 
     def _drop_connection(self) -> None:
         connection, self._connection = self._connection, None
+        self._authenticated = False
         if connection is not None:
             connection.close()
 
@@ -254,7 +278,12 @@ class CTraderWebSocketTransport:
         expected_type: int,
     ) -> InboundMessage:
         message_id = f"mtaagrid-ws-{self._clock():.6f}-{self.requests_sent}"
-        frame = encode_websocket_request(request_type, payload, message_id)
+        if request_type not in self._allowed_request_types:
+            raise CTraderProtocolError(
+                f"Refusing to send payload type {request_type}; this session's "
+                "allow-list does not include it"
+            )
+        frame = self._encode_request(request_type, payload, message_id)
 
         self._limiter.acquire()
         connection.send(frame)
@@ -293,6 +322,13 @@ class CTraderWebSocketTransport:
     def request(self, request_type: int, payload: dict, expected_type: int) -> InboundMessage:
         """Send one request, reconnecting and retrying transient failures."""
 
+        if request_type not in self._allowed_request_types:
+            # Refuse before opening (or authenticating) a socket: a disallowed
+            # message must not even create a session.
+            raise CTraderProtocolError(
+                f"Refusing to send payload type {request_type}; this session's "
+                "allow-list does not include it"
+            )
         attempts = self._max_retries + 1
         last_error: Exception | None = None
 

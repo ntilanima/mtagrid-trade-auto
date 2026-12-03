@@ -86,6 +86,8 @@ def sync_market_data(payload: SyncRequest, db: Session = Depends(get_db)) -> dic
         "quality": quality,
         "provider": service.provider.name,
         "is_synthetic": service.provider.is_synthetic,
+        "replaced_synthetic": bool(service.last_sync_info.get("replaced_synthetic")),
+        "removed_synthetic_rows": int(service.last_sync_info.get("removed") or 0),
     }
 
 

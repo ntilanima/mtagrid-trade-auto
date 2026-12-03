@@ -239,8 +239,11 @@ class AccountInfo:
     currency: str
     balance: float
     equity: float
-    margin_available: float
-    margin_used: float = 0.0
+    #: ``None`` means the broker did not publish the value.  It is never filled
+    #: in from the balance: "unavailable" is a real state for cTrader's
+    #: read-only trader payload.
+    margin_available: float | None = None
+    margin_used: float | None = None
     leverage: float = 0.0
     environment: Environment = Environment.DEMO
     is_demo: bool = True
@@ -251,7 +254,10 @@ class AccountInfo:
         _finite("equity", self.equity)
         if self.balance < 0 or self.equity < 0:
             raise ValueError("balance and equity must not be negative")
-        _finite("margin_available", self.margin_available)
+        if self.margin_available is not None:
+            _finite("margin_available", self.margin_available)
+        if self.margin_used is not None:
+            _finite("margin_used", self.margin_used)
         if not self.currency:
             raise ValueError("currency is required")
         if self.is_demo != (self.environment is Environment.DEMO):
@@ -266,7 +272,7 @@ class AccountInfo:
 
     @property
     def margin_level(self) -> float | None:
-        if self.margin_used <= 0:
+        if self.margin_used is None or self.margin_used <= 0:
             return None
         return round(self.equity / self.margin_used * 100.0, 2)
 
@@ -279,8 +285,10 @@ class AccountInfo:
             "currency": self.currency,
             "balance": round(self.balance, 2),
             "equity": round(self.equity, 2),
-            "margin_available": round(self.margin_available, 2),
-            "margin_used": round(self.margin_used, 2),
+            "margin_available": (
+                None if self.margin_available is None else round(self.margin_available, 2)
+            ),
+            "margin_used": None if self.margin_used is None else round(self.margin_used, 2),
             "margin_level": self.margin_level,
             "leverage": self.leverage,
             "environment": self.environment.value,

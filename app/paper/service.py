@@ -577,17 +577,26 @@ class PaperTradingService:
                 self.r_multiple = r
 
         simplified = [_TradeLike(float(trade.pnl), float(trade.r_multiple)) for trade in trades]
-        equity_curve = [
-            {
-                "timestamp": _utc(trade.closed_at).isoformat(),
-                "equity": round(float(account.balance), 2),
-            }
-        ] or [
-            {
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                "equity": round(float(account.balance), 2),
-            }
-        ]
+        # An equity curve is built from the paper ledger only: the starting
+        # balance plus each closed trade's realised P&L.  It never reads a
+        # broker account.  With no trades the curve is a single current point.
+        equity_curve: list[dict] = []
+        running_equity = float(account.starting_balance)
+        for trade in trades:
+            running_equity += float(trade.pnl)
+            equity_curve.append(
+                {
+                    "timestamp": _utc(trade.closed_at).isoformat(),
+                    "equity": round(running_equity, 2),
+                }
+            )
+        if not equity_curve:
+            equity_curve = [
+                {
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "equity": round(float(account.balance), 2),
+                }
+            ]
         metrics = compute_metrics(
             trades=simplified,
             equity_curve=equity_curve,

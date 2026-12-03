@@ -26,6 +26,19 @@ class ProviderHealth:
     detail: str
     token_valid: bool | None = None
     token_expires_in_seconds: int | None = None
+    #: True only after a real response from the provider.  It is never derived
+    #: from configuration, so "credentials present" cannot look healthy.
+    verified: bool | None = None
+    last_bar_at: str | None = None
+    last_success_at: str | None = None
+    last_attempt_at: str | None = None
+    last_error: str | None = None
+    transport: str | None = None
+    last_symbol: str | None = None
+    last_timeframe: str | None = None
+    rows: int | None = None
+    fresh: bool | None = None
+    age_minutes: float | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)

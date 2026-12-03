@@ -12,7 +12,7 @@ import pytest
 from pydantic import SecretStr
 
 from app.broker.mt5 import MT5Adapter
-from app.config import settings
+from app.config import Settings, settings
 from app.db.database import SessionLocal
 from app.db.models import AppSetting, SettingsAudit
 from app.execution.authorisation import ExecutionAuthorisation
@@ -76,6 +76,23 @@ def make_signal() -> TradeSignal:
 
 
 # --- read ---------------------------------------------------------------
+def test_an_unset_market_data_section_follows_the_deployment_configuration():
+    """A runtime default must not silently reset MARKET_DATA_PROVIDER."""
+
+    _clear_settings_rows()
+    cfg = Settings(
+        _env_file=None,
+        market_data_provider="ctrader",
+        ctrader_api_approved=True,
+        ctrader_transport_enabled=True,
+    )
+    local = RuntimeConfig(config=cfg)
+    document = local.load()
+
+    assert document.market_data.provider == "ctrader"
+    assert cfg.market_data_provider == "ctrader"
+
+
 def test_settings_document_is_typed_and_complete(client):
     body = client.get("/api/settings").json()
 

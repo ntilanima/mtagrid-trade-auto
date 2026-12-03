@@ -5,19 +5,72 @@
  * page reports what the adapters say, including the capabilities they do not
  * have, rather than offering a form that cannot work.
  */
-import { Info, Lock } from 'lucide-react';
-import { Badge, Callout, Card, ErrorNote, Loading, SectionHeader } from '../components/ui.jsx';
+import { useState } from 'react';
+import { Info, Lock, RefreshCw, ShieldCheck } from 'lucide-react';
+import { Badge, Button, Callout, Card, ErrorNote, Loading, SectionHeader } from '../components/ui.jsx';
 import { endpoints } from '../lib/api.js';
 import { useApi } from '../lib/hooks.js';
 import { money, timestamp } from '../lib/format.js';
 
-export default function Brokers() {
+function valueOrUnavailable(value, formatter) {
+  return value === null || value === undefined ? 'Unavailable' : formatter(value);
+}
+
+export default function Brokers({ notify }) {
   const autotrader = useApi(() => endpoints.autotrader(), [], { pollMs: 20000 });
-  const health = useApi(() => endpoints.marketDataHealth(), []);
+  const health = useApi(() => endpoints.marketDataHealth(), [], { pollMs: 30000 });
+  const ctrader = useApi(() => endpoints.ctraderAccount(), [], { pollMs: 30000 });
+  const [busy, setBusy] = useState(null);
+  const [actionError, setActionError] = useState(null);
+  const [verification, setVerification] = useState(null);
 
   const data = autotrader.data;
   const brokers = data?.brokers || [];
   const provider = health.data || {};
+  const account = ctrader.data || {};
+  const connected = Boolean(account.verified && account.connected);
+
+  const syncAccount = async () => {
+    setBusy('sync');
+    setActionError(null);
+    try {
+      const snapshot = await endpoints.ctraderSync();
+      ctrader.setData(snapshot);
+      notify?.(
+        snapshot.verified
+          ? `cTrader demo account verified · ${snapshot.account || 'masked id'}`
+          : 'cTrader account sync did not verify: see the error below',
+        snapshot.verified ? 'info' : 'warning'
+      );
+    } catch (err) {
+      setActionError(err);
+      notify?.(err.message || 'cTrader account sync failed', 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const verifyFeed = async () => {
+    setBusy('verify');
+    setActionError(null);
+    try {
+      const result = await endpoints.ctraderVerify();
+      setVerification(result);
+      if (result.account) ctrader.setData(result.account);
+      await health.refresh();
+      notify?.(
+        result.market_data?.ok
+          ? 'Genuine cTrader candles verified'
+          : 'Market-data verification failed: no candles were substituted',
+        result.market_data?.ok ? 'info' : 'warning'
+      );
+    } catch (err) {
+      setActionError(err);
+      notify?.(err.message || 'cTrader verification failed', 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
 
   return (
     <div className="space-y-5">
@@ -33,8 +86,110 @@ export default function Brokers() {
         execution is reachable in this build.
       </Callout>
 
-      <ErrorNote error={autotrader.error || health.error} onRetry={() => { autotrader.refresh(); health.refresh(); }} />
+      <ErrorNote
+        error={actionError || autotrader.error || health.error || ctrader.error}
+        onRetry={() => {
+          autotrader.refresh();
+          health.refresh();
+          ctrader.refresh();
+        }}
+      />
       {(autotrader.loading && !data) || (health.loading && !health.data) ? <Loading /> : null}
+
+      <Card className={`p-4 space-y-3 ${connected ? 'border-emerald-500/25' : 'border-amber-500/25'}`}>
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold">cTrader demo account · read-only</h2>
+            <p className="text-xs text-zinc-400">
+              Broker-reported values from the account-only transport. Equity and margin show
+              <span className="font-mono"> Unavailable </span>
+              when cTrader does not publish them; the balance is never substituted.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge variant={connected ? 'success' : account.error ? 'danger' : 'warning'}>
+              {connected ? 'CONNECTED' : account.error ? 'ERROR' : 'NOT VERIFIED'}
+            </Badge>
+            <Button variant="secondary" onClick={syncAccount} disabled={busy !== null}>
+              <RefreshCw className={`w-3.5 h-3.5 ${busy === 'sync' ? 'animate-spin' : ''}`} /> Sync account
+            </Button>
+            <Button onClick={verifyFeed} disabled={busy !== null}>
+              <ShieldCheck className="w-3.5 h-3.5" /> {busy === 'verify' ? 'Verifying…' : 'Verify market data'}
+            </Button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-2 text-xs font-mono">
+          {[
+            ['Broker', account.broker || '—'],
+            ['Account', account.account || 'Unavailable'],
+            ['Environment', String(account.environment || 'demo').toUpperCase()],
+            ['Connection', connected ? 'Connected' : 'Disconnected'],
+            ['Balance', valueOrUnavailable(account.balance, (v) => money(v, account.currency || 'USD'))],
+            ['Currency', account.currency || 'Unavailable'],
+            ['Equity', valueOrUnavailable(account.equity, (v) => money(v, account.currency || 'USD'))],
+            ['Used margin', valueOrUnavailable(account.used_margin, (v) => money(v, account.currency || 'USD'))],
+            ['Free margin', valueOrUnavailable(account.free_margin, (v) => money(v, account.currency || 'USD'))],
+            ['Leverage', account.leverage ? `1:${account.leverage}` : 'Unavailable'],
+            ['Last sync', account.last_sync ? timestamp(account.last_sync) : 'Never'],
+            ['Money digits', account.money_digits ?? 'Unavailable'],
+          ].map(([label, value]) => (
+            <div key={label} className="p-2.5 rounded bg-[#0B0D12] border border-[#1E2230]">
+              <div className="text-[10px] uppercase text-zinc-500 font-sans">{label}</div>
+              <div className="mt-1 break-words">{value}</div>
+            </div>
+          ))}
+        </div>
+
+        <div className="flex flex-wrap gap-1.5">
+          {[
+            ['API approved', account.configuration?.api_approved],
+            ['Transport enabled', account.configuration?.transport_enabled],
+            ['Demo only', account.configuration?.is_demo],
+          ].map(([label, ok]) => (
+            <Badge key={label} variant={ok ? 'success' : 'danger'}>
+              {label}: {ok ? 'YES' : 'NO'}
+            </Badge>
+          ))}
+        </div>
+
+        {account.error ? (
+          <div className="p-2.5 rounded border border-rose-500/30 bg-rose-500/10 text-[11px] text-rose-200 font-mono">
+            {account.error.code}: {account.error.message}
+          </div>
+        ) : null}
+
+        {Array.isArray(account.warnings) && account.warnings.length ? (
+          <ul className="text-[11px] text-amber-200/90 list-disc list-inside space-y-0.5">
+            {account.warnings.map((warning) => (
+              <li key={warning}>{warning}</li>
+            ))}
+          </ul>
+        ) : null}
+
+        {verification?.market_data ? (
+          <div
+            className={`p-2.5 rounded border text-[11px] font-mono ${
+              verification.market_data.ok
+                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+                : 'border-rose-500/30 bg-rose-500/10 text-rose-200'
+            }`}
+          >
+            {verification.market_data.ok ? (
+              <>
+                {verification.market_data.source} · {verification.market_data.symbol}{' '}
+                {verification.market_data.timeframe} · {verification.market_data.rows} closed candles · last{' '}
+                {timestamp(verification.market_data.last_candle_at)} ·{' '}
+                {verification.market_data.fresh ? 'fresh' : 'stale'}
+              </>
+            ) : (
+              <>
+                {verification.market_data.error?.code}: {verification.market_data.error?.message}
+              </>
+            )}
+          </div>
+        ) : null}
+      </Card>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         {brokers.map((broker) => {
@@ -109,20 +264,33 @@ export default function Brokers() {
       </div>
 
       <Card className="p-4 space-y-2">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-semibold">Market-data provider</h2>
-          <Badge variant={provider.simulated ? 'warning' : 'success'}>
-            {provider.simulated ? 'SIMULATED FEED' : 'EXTERNAL FEED'}
+          <Badge variant={provider.simulated ? 'warning' : provider.verified ? 'success' : 'danger'}>
+            {provider.simulated
+              ? 'SIMULATED FEED'
+              : provider.verified
+              ? provider.healthy
+                ? 'VERIFIED LIVE FEED'
+                : 'VERIFIED BUT STALE'
+              : 'NOT VERIFIED'}
           </Badge>
         </div>
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-mono">
           <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">name: {provider.name || '—'}</div>
           <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">healthy: {String(provider.healthy ?? '—')}</div>
+          <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">verified: {String(provider.verified ?? '—')}</div>
           <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">token valid: {String(provider.token_valid ?? '—')}</div>
-          <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">transport: {provider.configured_provider || provider.name || '—'}</div>
+          <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">source: {provider.source || provider.last_symbol || '—'}</div>
+          <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">last candle: {provider.last_bar_at ? timestamp(provider.last_bar_at) : '—'}</div>
+          <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">last sync: {provider.last_success_at ? timestamp(provider.last_success_at) : 'Never'}</div>
+          <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">transport: {provider.transport || provider.configured_provider || '—'}</div>
         </div>
         {provider.detail ? <p className="text-[11px] text-zinc-400">{provider.detail}</p> : null}
-        <p className="text-[11px] text-zinc-500 font-mono">status generated {timestamp(data?.generated_at)}</p>
+        {provider.fallback_active ? (
+          <p className="text-[11px] text-amber-200/90">{provider.fallback_reason}</p>
+        ) : null}
+        <p className="text-[11px] text-zinc-500 font-mono">status generated {timestamp(provider.generated_at || data?.generated_at)}</p>
       </Card>
     </div>
   );

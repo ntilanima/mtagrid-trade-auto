@@ -348,6 +348,14 @@ realised P&L today (from reconciliation, `—` when no baseline exists yet), the
 ledger with execution errors, and warnings. It **cannot open a position**: there is
 no such route, and `controls.open_position` is always `false`.
 
+`ProtoOATrader` (the read-only account payload) publishes no equity, used margin
+or free margin. The read-only account dashboard therefore shows those values as
+**Unavailable**, and the cTrader execution adapter refuses to size a trade from
+the balance: without a verified equity value it raises `EQUITY_UNAVAILABLE` and
+does not connect. `GET /api/ctrader/readiness` reports this explicitly
+(`equity_verified: false`), so demo execution stays blocked until a separately
+approved equity source exists.
+
 Above the table the panel shows two risk readouts, computed server-side by
 `app/risk/readout.py` from the reconciled figures:
 

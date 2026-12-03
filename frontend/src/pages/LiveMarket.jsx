@@ -9,7 +9,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { Badge, Button, Callout, Card, ErrorNote, Loading, SectionHeader } from '../components/ui.jsx';
 import { endpoints } from '../lib/api.js';
-import { price, relativeAge, titleCase, toneForNumber } from '../lib/format.js';
+import { price, relativeAge, timestamp, titleCase, toneForNumber } from '../lib/format.js';
 
 function summarise(symbol, payload, timeframe = 'H1') {
   const rows = payload?.candles || [];
@@ -31,6 +31,7 @@ function summarise(symbol, payload, timeframe = 'H1') {
     atrPct: atr && last.close ? (atr / last.close) * 100 : null,
     source: payload.source,
     synthetic: payload.is_synthetic,
+    lastAt: last.timestamp,
     ageMinutes: payload.quality?.last_bar_age_minutes,
     gaps: payload.quality?.missing_bars,
     validationOk: payload.quality?.validation_ok,
@@ -104,6 +105,7 @@ export default function LiveMarket({ meta, navigate, notify }) {
                 <th className="py-3 px-3">24-bar change</th>
                 <th className="py-3 px-3">ATR %</th>
                 <th className="py-3 px-3">Bar age</th>
+                <th className="py-3 px-3">Last candle (UTC)</th>
                 <th className="py-3 px-3">Gaps</th>
                 <th className="py-3 px-3">Source</th>
                 <th className="py-3 px-3">Quality</th>
@@ -120,6 +122,7 @@ export default function LiveMarket({ meta, navigate, notify }) {
                   </td>
                   <td className="py-3 px-3">{row.atrPct != null ? `${row.atrPct.toFixed(2)}%` : '—'}</td>
                   <td className="py-3 px-3 text-zinc-400">{relativeAge(row.ageMinutes)}</td>
+                  <td className="py-3 px-3 text-zinc-400">{row.lastAt ? timestamp(row.lastAt) : '—'}</td>
                   <td className="py-3 px-3 text-zinc-400">{row.gaps ?? '—'}</td>
                   <td className="py-3 px-3 text-zinc-400 font-sans">{row.source}</td>
                   <td className="py-3 px-3 font-sans">
@@ -137,7 +140,7 @@ export default function LiveMarket({ meta, navigate, notify }) {
               ))}
               {!rows.length && !loading ? (
                 <tr>
-                  <td colSpan="9" className="py-8 text-center text-zinc-500 font-sans">
+                  <td colSpan="10" className="py-8 text-center text-zinc-500 font-sans">
                     No stored candles yet. Run a market-data sync from Settings → Data.
                   </td>
                 </tr>

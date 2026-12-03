@@ -121,6 +121,20 @@ class RuntimeConfig:
         with self._lock:
             raw = self.store.load()
             raw.pop("__meta__", None)
+            # An unset section follows the deployment configuration.  The
+            # schema defaults are placeholders, not a policy: without this a
+            # deployment with MARKET_DATA_PROVIDER=ctrader would silently be
+            # reset to the synthetic feed on every start.
+            cfg = self.config
+            general = raw.setdefault("general", {})
+            if isinstance(general, dict):
+                general.setdefault("default_symbol", cfg.default_symbol)
+                general.setdefault("default_timeframe", cfg.default_timeframe)
+                general.setdefault("watchlist", cfg.symbol_list)
+            market = raw.setdefault("market_data", {})
+            if isinstance(market, dict):
+                market.setdefault("provider", cfg.market_data_provider)
+                market.setdefault("max_data_age_multiple", cfg.max_data_age_multiple)
             document: dict[str, Any] = {}
             rejected: list[str] = []
             for section in SECTION_MODELS:

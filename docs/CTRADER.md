@@ -40,6 +40,17 @@ feed.
   payload types are absent, and both `encode_request` (socket path) and
   `encode_websocket_request` (WebSocket path) refuse anything else, so no order can be
   produced even by a coding mistake elsewhere.
+* The **account** channel is a separate session with a separate allow-list
+  (`ACCOUNT_REQUEST_TYPES` in `app/broker/ctrader_account.py`): application auth
+  (2100), demo account auth (2102), `ProtoOATraderReq` (2121) and
+  `ProtoOAAssetListReq` (2112). It reads the demo balance, deposit asset and
+  leverage and nothing else. `ProtoOATrader` publishes **no equity or margin
+  fields**, so those are returned as `null` and displayed as "Unavailable" —
+  the balance is never substituted.
+* Balance scaling uses `ProtoOATrader.moneyDigits` (`balance / 10**moneyDigits`).
+  The deposit currency is resolved from `depositAssetId` through the asset list.
+  Neither two decimal places nor USD is assumed, and the account id is masked
+  before it leaves the broker layer.
 * There is no order path in this transport and none will be added to it.
   Execution lives in the separate orders-scope session
   (`app/broker/ctrader_execution_transport.py`), which has its own approval,
@@ -110,15 +121,37 @@ them into logs, issues or chat, and rotate any token that may have been exposed.
 
 ## Health monitoring
 
-`GET /api/market-data/health` returns provider name, simulated flag, whether the token is
-present/valid, seconds until expiry, and whether the transport is enabled. Token values
-are never returned.
+Health reflects a real response, never configuration:
+
+* `GET /api/market-data/health` returns the provider name, whether the feed is
+  `verified` (a real trendbar response has been received), `healthy` (verified
+  **and** fresh), the last bar timestamp, the last success/attempt timestamps,
+  the last error and token validity. Before the first real fetch it reports
+  `verified: false`, `healthy: false` and says so, even when every credential is
+  configured. A stale feed is `verified: true`, `healthy: false`.
+* `GET /api/ctrader/account` returns the cached account snapshot and never opens
+  a connection. `POST /api/ctrader/account/sync` opens the account-only session
+  and reads `ProtoOATrader` + the asset list. `POST /api/ctrader/verify` also
+  fetches genuine trendbars through the separate market-data channel.
+* `GET /api/ctrader/readiness` reports every demo-execution gate. It is a
+  report, not a switch, and it remains `ready: false` in this build.
+* No response contains a token, client secret, password or full account id. The
+  account is always masked, and broker/transport errors are scrubbed of
+  credential-shaped and long numeric strings before they reach the API.
 
 ## Data provenance
 
 Real trendbars are stored with `source = "ctrader"` and `is_synthetic = false`.
 `upsert_candles` refuses to mix them with synthetic or mock rows for the same
 instrument/timeframe, so a demo series can never masquerade as broker data or vice versa.
+
+When a deployment switches from the synthetic demo feed to a real provider, the first
+sync **replaces** that instrument/timeframe's synthetic series (delete, then insert) and
+logs `market_data_source_migrated`; the two sources are never interleaved. Until that
+replacement succeeds, `/api/candles` refuses to serve the synthetic series under the real
+provider instead of silently presenting simulated prices as cTrader data. Each response
+includes `source`, `last_candle_at`, `data_age_minutes`, `fresh` and `provider_verified`,
+and the console shows the data source and last candle timestamp.
 
 ## Verification status
 
@@ -143,6 +176,31 @@ The same credentials sent as JSON to `demo.ctraderapi.com:5035` are dropped by t
 `CTRADER_TRANSPORT_KIND=websocket` is the default; keep `socket` only for protobuf
 deployments and scripted tests.
 
+### 2026-12-03 — account channel + genuine feed
+
+`scripts/ctrader_demo_verify.py` opened both read-only sessions against the demo proxy:
+
+* application auth (2100 → 2101) and demo account auth (2102 → 2103) accepted;
+* `ProtoOATraderRes` (2122): broker `fpmarketske`, masked account `****6696`,
+  environment demo, currency `USD` resolved from the asset list, balance `1000.00`
+  with `moneyDigits = 2`, leverage `1:30`;
+* equity, used margin and free margin are `null` because `ProtoOATrader` publishes no
+  such fields — the console shows "Unavailable" and never substitutes the balance;
+* `ProtoOAGetTrendbarsRes` (2138): 5 closed EURUSD H1 candles, `source = ctrader`,
+  last bar `2026-12-03T06:00:00+00:00`, 72.9 minutes old against a 180-minute limit,
+  `verified = true`, `fresh = true`;
+* four account requests and zero order messages were sent
+  (`CTRADER_EXECUTION_ENABLED=false`, `orders_submitted = 0`).
+
+## Known limitation: equity is not published by the read-only account payload
+
+`ProtoOATrader` has no `equity`, `usedMargin` or `marginFree` field, and the approved
+read-only allow-list deliberately excludes cash-flow, reconciliation and quote
+subscription messages. The account dashboard therefore reports those values as
+**Unavailable**. Demo execution remains blocked (`GET /api/ctrader/readiness` reports
+`equity_verified: false`) until a separately approved, verified equity source exists.
+That is intentional: sizing a trade from the balance would fabricate equity.
+
 Watch `GET /api/market-data/health` plus the stored `source` values on the first run
 after changing the transport.
 
@@ -158,9 +216,10 @@ pytest -k ctrader -v                                     # everything cTrader
 ```
 
 The scripted transports assert the request order (2100 → 2102 → 2137), the payload
-allow-list (order types 2106/2108/2110/2112 are refused), heartbeat and stale-reply
-handling, reconnect/backoff, rate limiting, `limit` trimming, error mapping and the
-"candles are never fabricated" rule.
+allow-list (order/amend/close/cancel types 2106, 2108, 2109, 2110 and 2111 and
+cash-flow types 2143/2144 are refused; 2112 is allowed only on the separate account
+channel), heartbeat and stale-reply handling, reconnect/backoff, rate limiting, `limit`
+trimming, error mapping and the "candles are never fabricated" rule.
 
 The suite is green: `pytest` must finish with **0 failures**. If
 `tests/test_autotrader_api.py` fails, check for duplicated test definitions before
@@ -173,12 +232,16 @@ disabled behaviour shadows the real test.
 python scripts/verify_ctrader.py                                        # EURUSD H1
 python scripts/verify_ctrader.py --symbol GBPUSD --timeframe M15 --limit 50
 python scripts/verify_ctrader.py --json                                 # machine-readable
+
+# Account channel + genuine feed together (masked account, no orders):
+python scripts/ctrader_demo_verify.py
 ```
 
-It prints the gates, token validity, real bars and the read-only surface, then exits
-`0` on success or `1` with the exact reason (gate off, missing symbol id, expired
-token). It writes nothing to the database and does not need
-`MARKET_DATA_PROVIDER=ctrader`.
+`verify_ctrader.py` prints the gates, token validity, real bars and the read-only
+surface, then exits `0` on success or `1` with the exact reason (gate off, missing
+symbol id, expired token). `ctrader_demo_verify.py` additionally reads
+`ProtoOATrader` + the asset list and verifies the account is a demo account. Neither
+writes candles to the database and neither needs `MARKET_DATA_PROVIDER=ctrader`.
 
 ### 3. Through the application — HTTP
 
@@ -191,12 +254,24 @@ curl -s -X POST localhost:8000/api/market-data/sync \
      -H 'content-type: application/json' -d '{"symbol":"EURUSD","timeframe":"H1","limit":300}'
 curl -s "localhost:8000/api/analysis/indicators?symbol=EURUSD&timeframe=H1" | head -c 400
 curl -s -o /dev/null -w '%{http_code}\n' localhost:8000/api/orders    # must print 403
+
+# Read-only cTrader account channel (GET never opens a socket):
+curl -s localhost:8000/api/ctrader/account | python -m json.tool
+curl -s -X POST localhost:8000/api/ctrader/account/sync | python -m json.tool
+curl -s -X POST localhost:8000/api/ctrader/verify \
+     -H 'content-type: application/json' -d '{"symbol":"EURUSD","timeframe":"H1","limit":5}' \
+     | python -m json.tool
+curl -s localhost:8000/api/ctrader/readiness | python -m json.tool   # ready must stay false
 ```
 
-Dashboard: <http://127.0.0.1:8000/>. After init the header badge must read
-`MODE: PAPER · CTRADER`, the market header `source: ctrader`, and the notice must turn
-green ("Candles are imported historical data…"). The synthetic fallback shows
-`source: ctrader-mock (SIMULATED)` with an amber notice.
+Console: <http://127.0.0.1:8000/app/> → **Broker connections**. Press
+**Sync account** to read the demo account; the card shows broker, masked account,
+DEMO, connection state, balance, currency, equity/used/free margin ("Unavailable"
+when cTrader does not publish them), leverage and the last sync. **Verify market
+data** fetches genuine candles and shows the source, row count, last candle and
+freshness. **Accounts** lists the verified cTrader demo account as its own isolated
+ledger next to the paper sandbox. The legacy dashboard remains at
+<http://127.0.0.1:8000/dashboard>.
 
 If every panel stays at its placeholder (`DATA: —`, empty selects, "Loading…"), the
 page's inline JavaScript did not run at all — usually a syntax error in
@@ -249,6 +324,8 @@ database untouched.
 ## Rules for extending the adapter
 
 * Keep it **read-only**: trendbars and account metadata only.
+* Keep the account channel separate from both market data and orders; its
+  allow-list is auth + `ProtoOATraderReq` + `ProtoOAAssetListReq` only.
 * Use the minimum scope (`trendbars`).
 * Respect rate limits; back off on 429/5xx-equivalent errors and surface failures instead
   of fabricating candles.

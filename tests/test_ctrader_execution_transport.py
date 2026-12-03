@@ -32,6 +32,7 @@ from app.broker.ctrader_orders import (
     NEW_ORDER_REQ,
 )
 from app.broker.ctrader_protocol import (
+    PROTO_OA_ASSET_LIST_REQ,
     PROTO_OA_GET_TRENDBARS_REQ,
     RateLimiter,
 )
@@ -155,8 +156,21 @@ class FakeServer:
                     "trader": {
                         "ctidTraderAccountId": ACCOUNT_ID,
                         "balance": self.balance,
+                        "equity": self.balance,
+                        "moneyDigits": 2,
+                        "depositAssetId": 1,
                         "leverageInCents": 10_000,
+                        "brokerName": "Fake Broker",
                     }
+                },
+            )
+        if payload_type == PROTO_OA_ASSET_LIST_REQ:
+            return frame(
+                2113,
+                {
+                    "asset": [
+                        {"assetId": 1, "name": "USD", "displayName": "US Dollar", "digits": 2}
+                    ]
                 },
             )
         if payload_type == PROTO_OA_RECONCILE_REQ:

@@ -44,6 +44,7 @@ from app.market_data.synthetic import generate_synthetic_candles
 __all__ = [
     "CTraderAPIError",
     "CTraderError",
+    "CTraderFeedState",
     "CTraderJSONTransport",
     "CTraderMockProvider",
     "CTraderNotAuthorised",
@@ -52,9 +53,77 @@ __all__ = [
     "CTraderTimeout",
     "CTraderTransportUnavailable",
     "CTraderWebSocketTransport",
+    "FEED_STATE",
 ]
 
 logger = logging.getLogger(__name__)
+
+
+class CTraderFeedState:
+    """The last real trendbar outcome, shared by every provider instance.
+
+    ``health()`` must answer "has this deployment actually read cTrader data?"
+    not "are credentials configured?".  Because the service builds a provider
+    per request, the record is process-local and shared rather than held on an
+    instance that is recreated every call.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self.reset()
+
+    def reset(self) -> None:
+        with self._lock:
+            self.attempts = 0
+            self.successes = 0
+            self.last_attempt_at: str | None = None
+            self.last_success_at: str | None = None
+            self.last_bar_at: str | None = None
+            self.last_error: str | None = None
+            self.last_symbol: str | None = None
+            self.last_timeframe: str | None = None
+            self.rows: int | None = None
+
+    def record_attempt(self, symbol: str, timeframe: str) -> None:
+        with self._lock:
+            self.attempts += 1
+            self.last_attempt_at = datetime.now(timezone.utc).isoformat()
+            self.last_symbol = symbol
+            self.last_timeframe = timeframe
+
+    def record_success(self, symbol: str, timeframe: str, frame: pd.DataFrame) -> None:
+        with self._lock:
+            self.successes += 1
+            self.last_success_at = datetime.now(timezone.utc).isoformat()
+            self.last_bar_at = pd.Timestamp(frame["timestamp"].max()).isoformat()
+            self.last_symbol = symbol
+            self.last_timeframe = timeframe
+            self.rows = int(len(frame))
+            self.last_error = None
+
+    def record_failure(self, symbol: str, timeframe: str, exc: Exception) -> None:
+        with self._lock:
+            self.last_attempt_at = datetime.now(timezone.utc).isoformat()
+            self.last_symbol = symbol
+            self.last_timeframe = timeframe
+            self.last_error = f"{type(exc).__name__}: {str(exc)[:200]}"
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {
+                "attempts": self.attempts,
+                "successes": self.successes,
+                "last_attempt_at": self.last_attempt_at,
+                "last_success_at": self.last_success_at,
+                "last_bar_at": self.last_bar_at,
+                "last_error": self.last_error,
+                "last_symbol": self.last_symbol,
+                "last_timeframe": self.last_timeframe,
+                "rows": self.rows,
+            }
+
+
+FEED_STATE = CTraderFeedState()
 
 
 class CTraderMockProvider(MarketDataProvider):
@@ -84,6 +153,7 @@ class CTraderMockProvider(MarketDataProvider):
             name=self.name,
             healthy=True,
             simulated=True,
+            verified=False,
             detail=self.description,
         )
 
@@ -180,17 +250,25 @@ class CTraderReadOnlyProvider(MarketDataProvider):
             raise ValueError("limit must be at least 1")
 
         symbol_id = self._symbol_id(symbol)
-        transport = self.transport
-        bars = transport.get_trendbars(symbol_id, timeframe, limit=limit, end=end)
+        FEED_STATE.record_attempt(symbol, timeframe)
+        try:
+            transport = self.transport
+            bars = transport.get_trendbars(symbol_id, timeframe, limit=limit, end=end)
 
-        digits = get_instrument(symbol).digits
-        frame = build_trendbars_frame(bars, symbol, timeframe, self.name, digits)
-        frame = drop_unclosed_bars(frame, timeframe, datetime.now(timezone.utc))
-        if frame.empty:
-            raise CTraderError(
-                f"cTrader returned no closed {symbol} {timeframe} candles. "
-                "Check the symbol id and period; no candles are fabricated."
-            )
+            digits = get_instrument(symbol).digits
+            frame = build_trendbars_frame(bars, symbol, timeframe, self.name, digits)
+            frame = drop_unclosed_bars(frame, timeframe, datetime.now(timezone.utc))
+            if frame.empty:
+                raise CTraderError(
+                    f"cTrader returned no closed {symbol} {timeframe} candles. "
+                    "Check the symbol id and period; no candles are fabricated."
+                )
+        except Exception as exc:
+            FEED_STATE.record_failure(symbol, timeframe, exc)
+            raise
+
+        normalised = normalise_candles(frame, symbol, timeframe, source=self.name)
+        FEED_STATE.record_success(symbol, timeframe, normalised)
 
         logger.info(
             "Fetched cTrader trendbars",
@@ -200,7 +278,7 @@ class CTraderReadOnlyProvider(MarketDataProvider):
                 "event": "ctrader_trendbars",
             },
         )
-        return normalise_candles(frame, symbol, timeframe, source=self.name)
+        return normalised
 
     def token_status(self) -> dict:
         expires_at = self.config.ctrader_token_expires_at
@@ -211,16 +289,75 @@ class CTraderReadOnlyProvider(MarketDataProvider):
         remaining = int((expires_at - datetime.now(timezone.utc)).total_seconds())
         return {"token_valid": remaining > 0, "token_expires_in_seconds": remaining}
 
+    def close(self) -> None:
+        """Close the lazily created transport, if one was opened."""
+
+        with self._transport_lock:
+            transport, self._transport = self._transport, None
+        if transport is not None:
+            transport.close()
+
     def health(self) -> ProviderHealth:
+        """Report genuine feed state, never configuration-based optimism."""
+
         token = self.token_status()
-        detail = self.description
+        state = FEED_STATE.snapshot()
+        timeframe = state["last_timeframe"] or self.config.default_timeframe
+        limit = self.config.max_bar_age_minutes(timeframe)
+        age_minutes: float | None = None
+        if state["last_bar_at"]:
+            try:
+                last = datetime.fromisoformat(state["last_bar_at"])
+                if last.tzinfo is None:
+                    last = last.replace(tzinfo=timezone.utc)
+                age_minutes = round(
+                    (datetime.now(timezone.utc) - last).total_seconds() / 60.0, 1
+                )
+            except ValueError:  # pragma: no cover - defensive
+                age_minutes = None
+        verified = state["successes"] > 0
+        fresh = bool(verified and age_minutes is not None and age_minutes <= limit)
+
         if not self.config.ctrader_transport_enabled:
-            detail += " (transport disabled: set CTRADER_TRANSPORT_ENABLED=true to fetch)"
+            healthy = False
+            detail = (
+                "cTrader is configured but NOT verified: the read-only transport is "
+                "disabled (CTRADER_TRANSPORT_ENABLED=false)."
+            )
+        elif not verified:
+            healthy = False
+            detail = (
+                "cTrader is configured but NOT verified: no genuine trendbars have "
+                "been fetched yet."
+            )
+            if state["last_error"]:
+                detail += f" Last attempt failed: {state['last_error']}"
+        else:
+            healthy = fresh
+            detail = (
+                f"Genuine cTrader trendbars: last {state['last_symbol']} "
+                f"{state['last_timeframe']} bar {state['last_bar_at']} "
+                f"({age_minutes}m old, limit {limit:.0f}m)."
+            )
+            if not fresh:
+                detail += " The feed is stale; trading must not rely on it."
+
         return ProviderHealth(
             name=self.name,
-            healthy=True,
+            healthy=healthy,
             simulated=False,
             detail=detail,
             token_valid=token["token_valid"],
             token_expires_in_seconds=token["token_expires_in_seconds"],
+            verified=verified,
+            last_bar_at=state["last_bar_at"],
+            last_success_at=state["last_success_at"],
+            last_attempt_at=state["last_attempt_at"],
+            last_error=state["last_error"],
+            transport=self.config.ctrader_transport_kind,
+            last_symbol=state["last_symbol"],
+            last_timeframe=state["last_timeframe"],
+            rows=state["rows"],
+            fresh=fresh,
+            age_minutes=age_minutes,
         )

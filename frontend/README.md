@@ -63,8 +63,8 @@ builds the bundle in a Node stage (see the root `Dockerfile`).
 | Strategy centre | `/api/meta`, `/api/backtests` (parameter snapshot) + documented concepts |
 | Automated trading | `/api/autotrader` and its control routes |
 | Trade terminal | `/api/paper/*`, `/api/autotrader` positions/pending/history |
-| Broker connections | `/api/autotrader`, `/api/market-data/health` |
-| Accounts | `/api/paper/account`, `/api/autotrader` accounts |
+| Broker connections | `/api/autotrader`, `/api/market-data/health`, `/api/ctrader/account` (sync/verify are explicit POSTs) |
+| Accounts | `/api/paper/account`, `/api/paper/positions`, `/api/autotrader` accounts/positions/history, `/api/ctrader/account`, `/api/market-data/health`, with a display-only account switcher |
 | Risk management | `/api/status` (`risk_policy`), `/api/autotrader` risk readouts |
 | Backtesting | `POST /api/backtests`, `GET /api/backtests[/{id}]` |
 | Portfolio analytics | `/api/reports/performance`, `/api/paper/performance` |
@@ -72,6 +72,29 @@ builds the bundle in a Node stage (see the root `Dockerfile`).
 | Notifications | `/api/status` (`notifications`) + a local-only inbox |
 | Activity & audit | `/api/metrics` counters + this browser session |
 | Settings | `/api/status`, `/api/market-data/quality`, `POST /api/market-data/sync`, local preferences |
+
+### cTrader demo account
+
+**Broker connections** shows the read-only cTrader account: broker, masked
+account, DEMO, connection state, balance, currency, equity/used/free margin,
+leverage and the last sync. **Sync account** calls
+`POST /api/ctrader/account/sync`; **Verify market data** calls
+`POST /api/ctrader/verify` and reports the genuine candle source and last
+timestamp. The GET never opens a socket, and no credential or full account id is
+ever rendered. Equity and margin show **Unavailable** because `ProtoOATrader`
+does not publish them; the balance is never substituted. **Accounts** lists the
+verified demo account as its own isolated ledger.
+
+### Account switching
+
+The Accounts page keeps the prototype's account switcher: the paper sandbox,
+every connected broker account and the locked live account are listed as chips.
+The choice is stored in `localStorage` under `mtaagrid_account_focus` and only
+changes **which isolated ledger is rendered**. It cannot route an order, move
+money or make one account fall back to another; every panel is built from that
+account's own API payload (`/api/paper/*` for paper, `/api/autotrader`
+accounts/positions/history for a broker). A configured but disconnected adapter
+is shown disabled, because no account payload exists to display.
 
 ## Layout
 

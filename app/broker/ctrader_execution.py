@@ -38,6 +38,7 @@ from app.broker.errors import (
     BrokerConnectionError,
     BrokerNotConfigured,
     BrokerRejected,
+    BrokerUnavailable,
     LiveTradingRefused,
 )
 from app.broker.models import (
@@ -157,6 +158,7 @@ class SimulatedCTraderExecutionBackend:
         return {
             "ctidTraderAccountId": 123456,
             "balance": self.balance,
+            "equity": self.balance,
             "currency": self.currency,
             "isLive": self.environment is Environment.LIVE,
             "brokerName": "Simulated-cTrader",
@@ -411,14 +413,21 @@ class CTraderExecutionAdapter(BrokerAdapter):
     # --- discovery ----------------------------------------------------
     def _account_from(self, raw: Mapping[str, Any]) -> AccountInfo:
         balance = float(raw.get("balance", 0.0))
+        if raw.get("equity") is None:
+            # Never size a demo trade from a balance standing in for equity.
+            raise BrokerUnavailable(
+                "cTrader did not report an equity value; demo execution requires "
+                "verified equity and will not assume one",
+                code="EQUITY_UNAVAILABLE",
+            )
         return AccountInfo(
             broker=self.name,
             account_id=str(self._account_id),
-            currency=str(raw.get("currency", "USD")),
+            currency=str(raw.get("currency", "")),
             balance=balance,
-            equity=float(raw.get("equity", balance)),
-            margin_available=float(raw.get("marginFree", balance)),
-            margin_used=float(raw.get("margin", 0.0)),
+            equity=float(raw["equity"]),
+            margin_available=raw.get("marginFree"),
+            margin_used=raw.get("margin"),
             leverage=float(raw.get("leverageInCents", 0)) / 100.0,
             environment=Environment.DEMO,
             is_demo=True,
