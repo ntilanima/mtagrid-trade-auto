@@ -292,6 +292,69 @@ class PositionTracker:
         finally:
             session.close()
 
+    def week_to_date(
+        self, broker: str, now: datetime | None = None
+    ) -> dict[str, Any] | None:
+        """Realised P&L and the high-water mark since Monday (ISO week).
+
+        Returns ``None`` before any reconciliation, which the risk gate treats
+        as an unknown weekly figure rather than a zero loss.
+        """
+
+        moment = now or datetime.now(timezone.utc)
+        today = moment.date()
+        monday = today.fromordinal(today.toordinal() - today.weekday())
+        session = self._session()
+        try:
+            rows = list(
+                session.execute(
+                    select(BrokerDailyState)
+                    .where(
+                        BrokerDailyState.broker == broker,
+                        BrokerDailyState.day >= monday,
+                        BrokerDailyState.day <= today,
+                    )
+                    .order_by(BrokerDailyState.day)
+                ).scalars()
+            )
+            if not rows:
+                return None
+            return {
+                "week_start": monday.isoformat(),
+                "opening_balance": round(float(rows[0].opening_balance), 2),
+                "realised_pnl": round(sum(float(row.realised_pnl or 0.0) for row in rows), 2),
+                "peak_equity": round(
+                    max(float(row.peak_equity or 0.0) for row in rows), 2
+                ),
+            }
+        finally:
+            session.close()
+
+    def consecutive_losses(self, broker: str, limit: int = 20) -> int:
+        """How many of the most recently closed positions lost money in a row."""
+
+        session = self._session()
+        try:
+            rows = session.execute(
+                select(TrackedPosition)
+                .where(
+                    TrackedPosition.broker == broker,
+                    TrackedPosition.status == "closed",
+                    TrackedPosition.realised_pnl.is_not(None),
+                )
+                .order_by(TrackedPosition.closed_at.desc())
+                .limit(max(1, limit))
+            ).scalars()
+            streak = 0
+            for row in rows:
+                if float(row.realised_pnl or 0.0) < 0:
+                    streak += 1
+                else:
+                    break
+            return streak
+        finally:
+            session.close()
+
     def open_positions(self, broker: str | None = None) -> list[dict[str, Any]]:
         session = self._session()
         try:

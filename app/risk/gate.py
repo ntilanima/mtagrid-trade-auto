@@ -35,6 +35,20 @@ class RiskContext:
     trades_today: int = 0
     symbol_has_open_position: bool = False
     spread_pips: float = 0.0
+    #: Realised P&L since the start of the current ISO week.  ``None`` means
+    #: "not measured by this caller", and the weekly rule is then skipped with
+    #: an explicit ``WEEKLY_LOSS_UNKNOWN`` marker in the audit trail.
+    week_realized_pnl: float | None = None
+    #: Account equity high-water mark, for the drawdown circuit breaker.
+    peak_equity: float | None = None
+    #: Consecutive realised losses, most recent first.
+    consecutive_losses: int | None = None
+    #: Age of the newest closed bar behind the signal, in minutes.
+    bar_age_minutes: float | None = None
+    #: Age of the executable quote handed to the gate, in minutes.
+    quote_age_minutes: float | None = None
+    #: Symbols already open on this account, for currency concentration.
+    open_symbols: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -152,6 +166,69 @@ def evaluate_signal(
         context.day_realized_pnl > -loss_limit,
         f"Daily loss limit reached ({context.day_realized_pnl:.2f} vs -{loss_limit:.2f})",
     )
+    if context.week_realized_pnl is not None:
+        week_limit = context.starting_balance * cfg.weekly_loss_limit_pct / 100.0
+        check(
+            "WEEKLY_LOSS_LIMIT",
+            context.week_realized_pnl > -week_limit,
+            (
+                f"Weekly loss limit reached ({context.week_realized_pnl:.2f} vs "
+                f"-{week_limit:.2f})"
+            ),
+        )
+    if context.peak_equity is not None and context.peak_equity > 0:
+        drawdown_pct = max(
+            0.0, (context.peak_equity - context.equity) / context.peak_equity * 100.0
+        )
+        check(
+            "MAX_DRAWDOWN",
+            drawdown_pct < cfg.max_drawdown_pct,
+            f"Drawdown {drawdown_pct:.2f}% reached the {cfg.max_drawdown_pct:.2f}% limit",
+        )
+    if context.consecutive_losses is not None:
+        check(
+            "CONSECUTIVE_LOSSES",
+            context.consecutive_losses < cfg.max_consecutive_losses,
+            (
+                f"{context.consecutive_losses} consecutive losses reached the "
+                f"{cfg.max_consecutive_losses} limit"
+            ),
+        )
+    if context.bar_age_minutes is not None:
+        max_age = cfg.max_bar_age_minutes(signal.timeframe)
+        check(
+            "DATA_FRESH",
+            context.bar_age_minutes <= max_age,
+            (
+                f"Newest {signal.timeframe} bar is {context.bar_age_minutes:.0f} minutes "
+                f"old (limit {max_age:.0f}); stale data never trades"
+            ),
+        )
+    if context.quote_age_minutes is not None:
+        check(
+            "QUOTE_FRESH",
+            context.quote_age_minutes <= cfg.max_quote_age_minutes,
+            (
+                f"Executable quote is {context.quote_age_minutes:.1f} minutes old "
+                f"(limit {cfg.max_quote_age_minutes:.1f})"
+            ),
+        )
+    if context.open_symbols:
+        base, quote = signal.symbol[:3].upper(), signal.symbol[3:6].upper()
+        cluster = sum(
+            1
+            for symbol in context.open_symbols
+            if base in (symbol[:3].upper(), symbol[3:6].upper())
+            or quote in (symbol[:3].upper(), symbol[3:6].upper())
+        )
+        check(
+            "CURRENCY_CONCENTRATION",
+            cluster < cfg.max_positions_per_currency,
+            (
+                f"{cluster} open position(s) already share {base}/{quote}; the "
+                f"limit is {cfg.max_positions_per_currency}"
+            ),
+        )
     check(
         "MAX_DAILY_TRADES",
         context.trades_today < cfg.max_daily_trades,

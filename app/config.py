@@ -47,6 +47,42 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     log_json: bool = True
 
+    # --- HTTP security -------------------------------------------------
+    # Authentication is *off* only for a local development workstation.  A
+    # staging or production environment refuses to boot without it (see
+    # ``_environment_guard``), so a deployed instance can never be an
+    # anonymous control surface.
+    api_auth_enabled: bool = False
+    #: Sent as ``X-API-Key`` (or ``Authorization: Bearer``).  Never logged:
+    #: it is a ``SecretStr`` and the logging layer scrubs token-like values.
+    api_key: SecretStr = SecretStr("")
+    #: Optional previous key, for a rotation window.  Both are accepted while
+    #: it is set; clear it once every client has been updated.
+    api_key_previous: SecretStr = SecretStr("")
+    api_key_min_length: int = 24
+    #: Paths that never require the API key.  Health and readiness probes are
+    #: deliberately public: they expose booleans only, never account data.
+    api_auth_public_paths: str = "/,/health,/healthz,/livez,/ready,/favicon.ico"
+    #: Per-client fixed-window rate limit.  ``0`` disables it (development);
+    #: staging and production refuse to boot with it disabled.
+    rate_limit_enabled: bool = True
+    rate_limit_requests: int = 240
+    rate_limit_window_seconds: int = 60
+    #: Requests larger than this are refused before the body is parsed.
+    max_request_bytes: int = 1_048_576
+    security_headers_enabled: bool = True
+    #: Comma-separated exact origins.  A wildcard is refused outside
+    #: development because the API is a control surface, not public data.
+    cors_allowed_origins: str = ""
+    #: Comma-separated ``Host`` allow-list (TrustedHostMiddleware).
+    allowed_hosts: str = ""
+    #: OpenAPI/Swagger.  Forced off in production: the schema is a map of the
+    #: control surface and there is no reason to publish it.
+    expose_docs: bool = True
+    #: Off by default: ``X-Forwarded-For`` is only trusted behind a reverse
+    #: proxy that overwrites it.
+    trust_forwarded_headers: bool = False
+
     # --- persistence --------------------------------------------------
     database_url: str = "sqlite:///./mtaagrid_auto.db"
 
@@ -74,11 +110,30 @@ class Settings(BaseSettings):
     backtest_starting_balance: float | None = None
     risk_per_trade_pct: float = 0.25
     daily_loss_limit_pct: float = 1.0
+    #: Rolling ISO-week realised-loss limit, measured from the week's opening
+    #: balance.  It is a second, slower circuit breaker behind the daily one.
+    weekly_loss_limit_pct: float = 3.0
+    #: Equity drawdown from the account high-water mark at which new orders
+    #: stop.  Existing positions keep their protective management.
+    max_drawdown_pct: float = 10.0
+    #: Consecutive realised losses after which new entries are refused until
+    #: the operator releases the block (or the next session day starts).
+    max_consecutive_losses: int = 4
     max_daily_trades: int = 6
     max_open_positions: int = 3
     max_open_risk_pct: float = 1.0
+    #: How many open positions may share the base or quote currency of a new
+    #: signal.  EURUSD + GBPUSD + EURGBP are one USD/EUR/GBP cluster, not
+    #: three independent bets.
+    max_positions_per_currency: int = 2
     min_reward_risk: float = 1.5
     max_spread_pips: float = 2.0
+    #: A signal is refused when its bar is older than
+    #: ``max_data_age_multiple`` times the timeframe, so a stale feed can never
+    #: produce a trade.  There is no "assume fresh" fallback.
+    max_data_age_multiple: float = 3.0
+    #: Maximum age of an executable quote handed to the risk gate.
+    max_quote_age_minutes: float = 5.0
     min_lot_size: float = 0.01
     lot_step: float = 0.01
     max_lot_size: float = 5.0
@@ -216,6 +271,48 @@ class Settings(BaseSettings):
             raise ValueError("max_open_risk_pct must be greater than 0 and at most 10")
         return value
 
+    @field_validator("weekly_loss_limit_pct")
+    @classmethod
+    def _weekly_loss_range(cls, value: float) -> float:
+        if not 0 < value <= 50:
+            raise ValueError("weekly_loss_limit_pct must be greater than 0 and at most 50")
+        return value
+
+    @field_validator("max_drawdown_pct")
+    @classmethod
+    def _drawdown_range(cls, value: float) -> float:
+        if not 0 < value <= 100:
+            raise ValueError("max_drawdown_pct must be greater than 0 and at most 100")
+        return value
+
+    @field_validator("max_consecutive_losses", "max_positions_per_currency")
+    @classmethod
+    def _positive_streak(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError("value must be at least 1")
+        return value
+
+    @field_validator("max_data_age_multiple", "max_quote_age_minutes")
+    @classmethod
+    def _freshness_range(cls, value: float) -> float:
+        if not 0 < value <= 1_440:
+            raise ValueError("freshness thresholds must be greater than 0 and at most 1440")
+        return value
+
+    @field_validator("rate_limit_requests", "rate_limit_window_seconds", "max_request_bytes")
+    @classmethod
+    def _rate_limit_bounds(cls, value: int) -> int:
+        if value < 0:
+            raise ValueError("rate-limit values must not be negative")
+        return value
+
+    @field_validator("api_key_min_length")
+    @classmethod
+    def _api_key_min_length_range(cls, value: int) -> int:
+        if value < 16:
+            raise ValueError("api_key_min_length must be at least 16 characters")
+        return value
+
     @field_validator("ctrader_rate_limit_per_second")
     @classmethod
     def _ctrader_rate_range(cls, value: float) -> float:
@@ -319,6 +416,72 @@ class Settings(BaseSettings):
                 "ctrader_execution_enabled requires CTRADER_API_APPROVED=true: the "
                 "orders scope needs its own approval"
             )
+        if not self.ctrader_execution_simulated:
+            if not self.ctrader_execution_enabled:
+                raise ValueError(
+                    "CTRADER_EXECUTION_SIMULATED=false opens the real orders-scope "
+                    "session, so it also requires ctrader_execution_enabled=true"
+                )
+            if not self.ctrader_is_demo:
+                raise ValueError(
+                    "CTRADER_EXECUTION_SIMULATED=false is refused on a live account; "
+                    "only demo cTrader execution is supported by this build"
+                )
+        return self
+
+    @model_validator(mode="after")
+    def _environment_guard(self) -> "Settings":
+        """Refuse to boot a deployed environment that is not hardened.
+
+        A local development or test process may run without authentication; a
+        staging or production process may not.  This is the fail-closed half of
+        the security model: a misconfigured deployment stops at start-up rather
+        than serving an anonymous trading control surface.
+        """
+
+        if self.api_auth_enabled:
+            key = self.api_key.get_secret_value()
+            if len(key) < self.api_key_min_length:
+                raise ValueError(
+                    f"API_AUTH_ENABLED requires API_KEY of at least "
+                    f"{self.api_key_min_length} characters"
+                )
+            previous = self.api_key_previous.get_secret_value()
+            if previous and len(previous) < self.api_key_min_length:
+                raise ValueError(
+                    "API_KEY_PREVIOUS must meet the same minimum length as API_KEY"
+                )
+            if previous and previous == key:
+                raise ValueError("API_KEY_PREVIOUS must differ from API_KEY")
+
+        if self.app_env in ("staging", "production"):
+            problems: list[str] = []
+            if not self.api_auth_enabled:
+                problems.append("API_AUTH_ENABLED must be true")
+            if not self.api_key.get_secret_value():
+                problems.append("API_KEY must be set")
+            if not self.rate_limit_enabled:
+                problems.append("RATE_LIMIT_ENABLED must be true")
+            if not self.security_headers_enabled:
+                problems.append("SECURITY_HEADERS_ENABLED must be true")
+            if not self.allowed_hosts.strip():
+                problems.append("ALLOWED_HOSTS must list the deployment host names")
+            if self.database_url.startswith("sqlite"):
+                problems.append(
+                    "a deployed environment needs PostgreSQL "
+                    "(DATABASE_URL=postgresql+psycopg://...)"
+                )
+            if problems:
+                raise ValueError(
+                    f"APP_ENV={self.app_env} requires a hardened configuration: "
+                    + "; ".join(problems)
+                )
+
+        if self.app_env != "development" and "*" in self.cors_origins:
+            raise ValueError(
+                "a wildcard CORS origin is only allowed in development; list the "
+                "dashboard origin explicitly in CORS_ALLOWED_ORIGINS"
+            )
         return self
 
     # --- convenience ---------------------------------------------------
@@ -413,6 +576,89 @@ class Settings(BaseSettings):
         return bool(
             self.mt5_login and self.mt5_password.get_secret_value() and self.mt5_server
         )
+
+    # --- security helpers ---------------------------------------------
+    @property
+    def api_keys(self) -> tuple[str, ...]:
+        """Every key accepted right now (current first, then rotation key)."""
+
+        keys = [self.api_key.get_secret_value().strip()]
+        previous = self.api_key_previous.get_secret_value().strip()
+        if previous:
+            keys.append(previous)
+        return tuple(key for key in keys if key)
+
+    @property
+    def auth_required(self) -> bool:
+        """Whether an ``/api`` request must carry a key."""
+
+        return bool(self.api_auth_enabled and self.api_keys)
+
+    @property
+    def public_paths(self) -> frozenset[str]:
+        return frozenset(
+            path.strip() for path in self.api_auth_public_paths.split(",") if path.strip()
+        )
+
+    @property
+    def cors_origins(self) -> list[str]:
+        return [
+            origin.strip()
+            for origin in self.cors_allowed_origins.split(",")
+            if origin.strip()
+        ]
+
+    @property
+    def allowed_host_list(self) -> list[str]:
+        return [host.strip() for host in self.allowed_hosts.split(",") if host.strip()]
+
+    @property
+    def docs_available(self) -> bool:
+        """OpenAPI docs are never published by a production process."""
+
+        return bool(self.expose_docs and self.app_env != "production")
+
+    def max_bar_age_minutes(self, timeframe: str) -> float:
+        """Oldest acceptable last-bar age for ``timeframe``.
+
+        A closed H1 candle is at most two hours old in normal operation; three
+        timeframe periods allows for a slow feed without ever accepting a bar
+        that a stalled provider left behind.
+        """
+
+        from app.market_data.instruments import timeframe_minutes
+
+        return float(timeframe_minutes(timeframe)) * float(self.max_data_age_multiple)
+
+    @property
+    def simulated_execution_only(self) -> bool:
+        """True when no configured adapter can reach a real order book."""
+
+        return bool(self.mt5_simulated and self.ctrader_execution_simulated)
+
+    @property
+    def risk_policy(self) -> dict:
+        """Dashboard-safe summary of every enforced money limit."""
+
+        return {
+            "risk_per_trade_pct": self.risk_per_trade_pct,
+            "daily_loss_limit_pct": self.daily_loss_limit_pct,
+            "weekly_loss_limit_pct": self.weekly_loss_limit_pct,
+            "max_drawdown_pct": self.max_drawdown_pct,
+            "max_consecutive_losses": self.max_consecutive_losses,
+            "max_daily_trades": self.max_daily_trades,
+            "max_open_positions": self.max_open_positions,
+            "max_open_risk_pct": self.max_open_risk_pct,
+            "max_positions_per_currency": self.max_positions_per_currency,
+            "min_reward_risk": self.min_reward_risk,
+            "max_spread_pips": self.max_spread_pips,
+            "max_data_age_multiple": self.max_data_age_multiple,
+            "max_quote_age_minutes": self.max_quote_age_minutes,
+            "min_lot_size": self.min_lot_size,
+            "lot_step": self.lot_step,
+            "max_lot_size": self.max_lot_size,
+            "account_currency": self.account_currency,
+        }
 
 
 settings = Settings()

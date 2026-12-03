@@ -1,0 +1,390 @@
+"""HTTP security layer for MtaaGrid Auto.
+
+The dashboard is *not* a security boundary.  Every restriction that protects
+money is enforced here, server-side, before a route function runs:
+
+=========================  ==========================================
+Control                    Behaviour
+=========================  ==========================================
+Authentication             ``X-API-Key`` / ``Authorization: Bearer``
+                           with a constant-time comparison.  Mandatory
+                           outside development (see
+                           ``Settings._environment_guard``).
+Rate limiting              Fixed window per client and route class,
+                           ``429`` with ``Retry-After``.
+Body limit                 ``413`` above ``MAX_REQUEST_BYTES``.
+Security headers           ``nosniff``, ``DENY`` framing, CSP, HSTS
+                           behind TLS, ``no-store`` on ``/api``.
+Correlation id             ``X-Request-ID`` accepted or generated,
+                           echoed and logged with every event.
+=========================  ==========================================
+
+Nothing here can be switched off by a request: the switches come from the
+process environment, and an authentication failure returns ``401`` without
+revealing whether the path, the key format or the account exists.
+"""
+
+from __future__ import annotations
+
+import hmac
+import logging
+import time
+import uuid
+from collections import deque
+
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+
+from app.config import Settings, settings
+from app.observability.logging import get_request_id, set_request_id
+
+__all__ = [
+    "AuthenticationMiddleware",
+    "BodySizeLimitMiddleware",
+    "RateLimitMiddleware",
+    "RequestContextMiddleware",
+    "SecurityHeadersMiddleware",
+    "constant_time_match",
+    "current_request_id",
+    "install_security_middleware",
+]
+
+logger = logging.getLogger(__name__)
+
+REQUEST_ID_HEADER = "X-Request-ID"
+API_KEY_HEADER = "X-API-Key"
+#: A CORS preflight is exempt from authentication because the browser never
+#: sends credentials with it; the real request that follows is authenticated.
+SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+def constant_time_match(candidate: str, expected: tuple[str, ...]) -> bool:
+    """Compare ``candidate`` with every accepted key in constant time.
+
+    ``hmac.compare_digest`` avoids a timing side channel, and the loop does not
+    short-circuit, so the comparison cost does not depend on which key matched.
+    """
+
+    if not candidate or not expected:
+        return False
+    matched = False
+    for key in expected:
+        if hmac.compare_digest(candidate, key):
+            matched = True
+    return matched
+
+
+def _client_host(request: Request, config: Settings) -> str:
+    if config.trust_forwarded_headers:
+        forwarded = request.headers.get("x-forwarded-for", "")
+        if forwarded:
+            return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _is_public(path: str, config: Settings, method: str) -> bool:
+    if method == "OPTIONS":
+        return True
+    if path in config.public_paths:
+        return True
+    if config.docs_available and (
+        path.startswith("/docs") or path in ("/openapi.json", "/redoc")
+    ):
+        return True
+    # Static assets (the dashboard and the self-hosted chart library) carry no
+    # account data and must load before a key can be entered.  Everything under
+    # /api still requires one.
+    if path.startswith("/static/"):
+        return True
+    return False
+
+
+def _unauthorized(message: str, code: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=401,
+        content={"detail": message, "code": code},
+        headers={"WWW-Authenticate": 'X-API-Key realm="mtaagrid"'},
+    )
+
+
+def current_request_id() -> str:
+    """Correlation id of the request being served (``-`` outside one)."""
+
+    return get_request_id()
+
+
+class RequestContextMiddleware(BaseHTTPMiddleware):
+    """Attach a correlation id to every request and log the outcome."""
+
+    async def dispatch(self, request: Request, call_next):  # noqa: ANN001
+        inbound = request.headers.get(REQUEST_ID_HEADER, "")
+        # Only accept a sane, short, printable id; never trust a header blindly.
+        if inbound and len(inbound) <= 64 and inbound.isprintable():
+            request_id = inbound
+        else:
+            request_id = uuid.uuid4().hex
+        set_request_id(request_id)
+        started = time.perf_counter()
+        try:
+            response = await call_next(request)
+        except Exception:
+            duration = round((time.perf_counter() - started) * 1000, 2)
+            logger.exception(
+                "Unhandled error",
+                extra={
+                    "event": "request_failed",
+                    "path": request.url.path,
+                    "method": request.method,
+                    "duration_ms": duration,
+                },
+            )
+            set_request_id("-")
+            raise
+        duration = round((time.perf_counter() - started) * 1000, 2)
+        response.headers[REQUEST_ID_HEADER] = request_id
+        level = logging.WARNING if response.status_code >= 400 else logging.INFO
+        logger.log(
+            level,
+            "HTTP %s %s -> %s",
+            request.method,
+            request.url.path,
+            response.status_code,
+            extra={
+                "event": "http_request",
+                "path": request.url.path,
+                "method": request.method,
+                "status_code": response.status_code,
+                "duration_ms": duration,
+            },
+        )
+        set_request_id("-")
+        return response
+
+
+class AuthenticationMiddleware(BaseHTTPMiddleware):
+    """Require the API key when authentication is configured."""
+
+    async def dispatch(self, request: Request, call_next):  # noqa: ANN001
+        config = settings
+        if not config.auth_required:
+            return await call_next(request)
+        if _is_public(request.url.path, config, request.method):
+            return await call_next(request)
+
+        supplied = request.headers.get(API_KEY_HEADER, "")
+        if not supplied:
+            authorization = request.headers.get("authorization", "")
+            scheme, _, credentials = authorization.partition(" ")
+            if scheme.lower() == "bearer":
+                supplied = credentials.strip()
+
+        if not constant_time_match(supplied, config.api_keys):
+            logger.warning(
+                "Authentication failed",
+                extra={
+                    "event": "auth_failed",
+                    "path": request.url.path,
+                    "method": request.method,
+                    "reason": "missing_key" if not supplied else "invalid_key",
+                },
+            )
+            return _unauthorized(
+                "A valid API key is required. Send it as the X-API-Key header.",
+                "AUTH_REQUIRED" if not supplied else "AUTH_INVALID",
+            )
+        return await call_next(request)
+
+
+class RateLimitMiddleware(BaseHTTPMiddleware):
+    """Fixed-window rate limit per client, with a smaller budget for writes.
+
+    The limiter is process-local, which is the right trade-off for a single
+    VPS instance.  A multi-instance deployment must move the counter to Redis;
+    that requirement is recorded in ``docs/DEPLOYMENT_GUIDE.md``.
+    """
+
+    def __init__(self, app) -> None:  # noqa: ANN001
+        super().__init__(app)
+        self._buckets: dict[tuple[str, str], deque[float]] = {}
+
+    async def dispatch(self, request: Request, call_next):  # noqa: ANN001
+        config = settings
+        if not config.rate_limit_enabled or config.rate_limit_requests <= 0:
+            return await call_next(request)
+        path = request.url.path
+        if path in config.public_paths:
+            return await call_next(request)
+
+        write = request.method not in SAFE_METHODS
+        budget = config.rate_limit_requests
+        if write:
+            # A write costs more: control actions are not bulk operations.
+            budget = max(1, budget // 4)
+        window = max(1, config.rate_limit_window_seconds)
+        key = (_client_host(request, config), "write" if write else "read")
+        bucket = self._buckets.setdefault(key, deque())
+        now = time.monotonic()
+        cutoff = now - window
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+        if len(bucket) >= budget:
+            retry_after = max(1, int(window - (now - bucket[0])))
+            logger.warning(
+                "Rate limit exceeded",
+                extra={
+                    "event": "rate_limited",
+                    "path": path,
+                    "method": request.method,
+                    "count": len(bucket),
+                },
+            )
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "detail": "Too many requests. Slow down and retry.",
+                    "code": "RATE_LIMITED",
+                },
+                headers={"Retry-After": str(retry_after)},
+            )
+        bucket.append(now)
+        return await call_next(request)
+
+
+class BodySizeLimitMiddleware:
+    """Reject oversized bodies before a route parses them.
+
+    ``Content-Length`` is checked up front; the body is also counted while it
+    streams, because a chunked request declares no length.
+    """
+
+    def __init__(self, app) -> None:  # noqa: ANN001
+        self.app = app
+
+    async def __call__(self, scope, receive, send):  # noqa: ANN001
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        limit = settings.max_request_bytes
+        if limit <= 0:
+            return await self.app(scope, receive, send)
+
+        headers = dict(scope.get("headers") or [])
+        declared = headers.get(b"content-length")
+        if declared is not None:
+            try:
+                if int(declared) > limit:
+                    return await self._too_large(scope, receive, send)
+            except ValueError:  # pragma: no cover - malformed header
+                return await self._too_large(scope, receive, send)
+
+        received = 0
+        response_started = False
+
+        async def limited_receive():
+            nonlocal received
+            message = await receive()
+            if message.get("type") == "http.request":
+                received += len(message.get("body", b""))
+                if received > limit:
+                    raise _BodyTooLarge()
+            return message
+
+        async def tracked_send(message):  # noqa: ANN001
+            nonlocal response_started
+            if message.get("type") == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            return await self.app(scope, limited_receive, tracked_send)
+        except _BodyTooLarge:
+            if response_started:  # pragma: no cover - cannot rewrite headers
+                raise
+            return await self._too_large(scope, receive, send)
+
+    async def _too_large(self, scope, receive, send):  # noqa: ANN001
+        response = JSONResponse(
+            status_code=413,
+            content={
+                "detail": "Request body is larger than the configured limit.",
+                "code": "REQUEST_TOO_LARGE",
+            },
+        )
+        await response(scope, receive, send)
+
+
+class _BodyTooLarge(Exception):
+    """Internal signal raised by the limited receive channel."""
+
+
+_CSP = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "connect-src 'self'; "
+    "font-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'none'; "
+    "form-action 'self'; "
+    "frame-ancestors 'none'"
+)
+
+
+class SecurityHeadersMiddleware(BaseHTTPMiddleware):
+    """Add the browser-hardening headers to every response."""
+
+    async def dispatch(self, request: Request, call_next):  # noqa: ANN001
+        response: Response = await call_next(request)
+        if not settings.security_headers_enabled:
+            return response
+        headers = response.headers
+        headers.setdefault("X-Content-Type-Options", "nosniff")
+        headers.setdefault("X-Frame-Options", "DENY")
+        headers.setdefault("Referrer-Policy", "no-referrer")
+        headers.setdefault(
+            "Permissions-Policy", "geolocation=(), microphone=(), camera=()"
+        )
+        headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+        headers.setdefault("Cross-Origin-Resource-Policy", "same-origin")
+        headers.setdefault("Content-Security-Policy", _CSP)
+        if request.url.path.startswith("/api"):
+            headers.setdefault("Cache-Control", "no-store")
+        forwarded = request.headers.get("x-forwarded-proto", "")
+        if request.url.scheme == "https" or forwarded == "https":
+            headers.setdefault(
+                "Strict-Transport-Security", "max-age=63072000; includeSubDomains"
+            )
+        return response
+
+
+def install_security_middleware(application, config: Settings | None = None) -> None:
+    """Install the stack in the one correct order (outermost first).
+
+    Starlette runs the *last added* middleware first, so this helper exists to
+    stop the ordering being re-derived (and got wrong) at each call site.
+    """
+
+    cfg = config or settings
+    if cfg.cors_origins:
+        from starlette.middleware.cors import CORSMiddleware
+
+        application.add_middleware(
+            CORSMiddleware,
+            allow_origins=cfg.cors_origins,
+            allow_credentials=False,
+            allow_methods=["GET", "POST", "OPTIONS"],
+            allow_headers=["Content-Type", API_KEY_HEADER, REQUEST_ID_HEADER],
+            max_age=600,
+        )
+    if cfg.allowed_host_list:
+        from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+        application.add_middleware(
+            TrustedHostMiddleware, allowed_hosts=cfg.allowed_host_list
+        )
+    application.add_middleware(SecurityHeadersMiddleware)
+    application.add_middleware(BodySizeLimitMiddleware)
+    application.add_middleware(RateLimitMiddleware)
+    application.add_middleware(AuthenticationMiddleware)
+    application.add_middleware(RequestContextMiddleware)

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 from sqlalchemy import delete, func, select
@@ -24,6 +24,8 @@ from app.market_data.instruments import get_instrument, normalise_symbol, normal
 from app.market_data.service import MarketDataService
 from app.risk.gate import RiskContext, evaluate_signal
 from app.risk.sizing import quote_to_account_rate
+from app.observability import metrics
+from app.observability.notifications import notify
 from app.services.analysis import persist_signal
 from app.strategies import EmaTrendStrategy
 
@@ -120,7 +122,13 @@ class PaperTradingService:
             )
         return round(equity, 2)
 
-    def _day_context(self, account: PaperAccount, spread_pips: float) -> RiskContext:
+    def _day_context(
+        self,
+        account: PaperAccount,
+        spread_pips: float,
+        *,
+        bar_age_minutes: float | None = None,
+    ) -> RiskContext:
         start_of_day = datetime.now(timezone.utc).replace(
             hour=0, minute=0, second=0, microsecond=0
         )
@@ -137,6 +145,7 @@ class PaperTradingService:
             )
         ).scalar_one()
         positions = self.open_positions(account)
+        week_pnl, peak_equity, streak = self._risk_history(account)
         return RiskContext(
             equity=self.equity(account),
             starting_balance=float(account.starting_balance),
@@ -146,7 +155,54 @@ class PaperTradingService:
             trades_today=int(trades_today or 0),
             symbol_has_open_position=False,
             spread_pips=spread_pips,
+            week_realized_pnl=week_pnl,
+            peak_equity=peak_equity,
+            consecutive_losses=streak,
+            bar_age_minutes=bar_age_minutes,
+            open_symbols=tuple(position.symbol for position in positions),
         )
+
+    def _risk_history(
+        self, account: PaperAccount
+    ) -> tuple[float, float, int]:
+        """Weekly realised P&L, equity high-water mark and the loss streak.
+
+        All three are derived from the paper ledger itself, so a restart cannot
+        reset them: the trades are the record.
+        """
+
+        start_of_week = datetime.now(timezone.utc).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        start_of_week -= timedelta(days=start_of_week.weekday())
+        trades = list(
+            self.session.execute(
+                select(PaperTrade)
+                .where(PaperTrade.account_id == account.id)
+                .order_by(PaperTrade.closed_at.asc())
+            ).scalars()
+        )
+        week_pnl = round(
+            sum(
+                float(trade.pnl)
+                for trade in trades
+                if _utc(trade.closed_at) >= start_of_week
+            ),
+            2,
+        )
+        running = float(account.starting_balance)
+        peak = running
+        for trade in trades:
+            running += float(trade.pnl)
+            peak = max(peak, running)
+        peak = max(peak, self.equity(account))
+        streak = 0
+        for trade in reversed(trades):
+            if float(trade.pnl) < 0:
+                streak += 1
+            else:
+                break
+        return week_pnl, round(peak, 2), streak
 
     # --- lifecycle -----------------------------------------------------
     def _close_position(
@@ -237,6 +293,15 @@ class PaperTradingService:
                     break
         if closed:
             self.session.commit()
+            metrics.increment("paper_trades_closed", len(closed))
+            for trade in closed:
+                notify(
+                    "paper_trade_closed",
+                    "A simulated paper position was closed.",
+                    symbol=trade.symbol,
+                    timeframe=trade.timeframe,
+                    mode="paper",
+                )
         return closed
 
     def tick(self, symbol: str, timeframe: str, limit: int = 400) -> dict:
@@ -258,7 +323,17 @@ class PaperTradingService:
 
         if signal is not None:
             spread_pips = self.config.backtest_spread_pips
-            context = self._day_context(account, spread_pips)
+            # Freshness is enforced for real feeds.  A synthetic provider is a
+            # labelled simulation, not market data: its bar age is meaningless,
+            # and the response says so instead of pretending the feed is live.
+            bar_age_minutes = (
+                None
+                if bundle.is_synthetic
+                else float(bundle.quality.get("last_bar_age_minutes") or 0.0)
+            )
+            context = self._day_context(
+                account, spread_pips, bar_age_minutes=bar_age_minutes
+            )
             context = RiskContext(
                 equity=context.equity,
                 starting_balance=context.starting_balance,
@@ -271,6 +346,11 @@ class PaperTradingService:
                     for position in self.open_positions(account)
                 ),
                 spread_pips=spread_pips,
+                week_realized_pnl=context.week_realized_pnl,
+                peak_equity=context.peak_equity,
+                consecutive_losses=context.consecutive_losses,
+                bar_age_minutes=context.bar_age_minutes,
+                open_symbols=context.open_symbols,
             )
             # The fill is modelled at the latest close +/- half spread, so the
             # gate sizes the position against that price: the stop distance (and
@@ -281,6 +361,15 @@ class PaperTradingService:
             entry = float(frame["close"].iloc[-1]) + sign * half_spread
             fill_signal = replace(signal, entry_price=entry)
             decision = evaluate_signal(fill_signal, context, self.config)
+            if not decision.approved:
+                metrics.increment("risk_rejections")
+                notify(
+                    "risk_rejected",
+                    "The paper risk gate refused a signal.",
+                    symbol=symbol,
+                    timeframe=timeframe,
+                    code=decision.display_code,
+                )
             record = persist_signal(
                 self.session, signal, decision, self.config.trading_mode, bundle.source
             )
@@ -312,6 +401,14 @@ class PaperTradingService:
                 )
                 self.session.add(opened)
                 self.session.commit()
+                metrics.increment("paper_positions_opened")
+                notify(
+                    "paper_trade_opened",
+                    "A simulated paper position was opened.",
+                    symbol=symbol,
+                    timeframe=timeframe,
+                    mode="paper",
+                )
 
         return {
             "account": self.account_summary(account),

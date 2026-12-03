@@ -1,0 +1,68 @@
+# Production-shaped deployment for a single Ubuntu VPS.
+#
+# Safety posture is unchanged and enforced by the application, not by this file:
+#   TRADING_MODE=paper, LIVE_TRADING_ENABLED=false, EXECUTION_ENABLED=false,
+#   MT5_SIMULATED=true, CTRADER_EXECUTION_ENABLED=false, HYBRID_DUAL_EXECUTION=false.
+# The API is published on the loopback interface only; a reverse proxy terminates
+# TLS (see deploy/nginx.conf).
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-mtaagrid}
+      POSTGRES_USER: ${POSTGRES_USER:-mtaagrid}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env.production}
+    volumes:
+      - mtaagrid_pg:/var/lib/postgresql/data
+      - ./backups:/backups
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-mtaagrid} -d ${POSTGRES_DB:-mtaagrid}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "5" }
+    networks: [internal]
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - .env.production
+    environment:
+      APP_ENV: production
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-mtaagrid}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-mtaagrid}
+    ports:
+      - "127.0.0.1:8000:8000"
+    command: ["sh", "-c", "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+    read_only: true
+    tmpfs:
+      - /tmp
+    volumes:
+      - ./backups:/app/backups
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "5" }
+    networks: [internal]
+
+volumes:
+  mtaagrid_pg:
+
+networks:
+  internal:
+    driver: bridge

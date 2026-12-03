@@ -11,7 +11,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 import pandas as pd
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from app.db.models import CandleRecord
@@ -76,7 +76,8 @@ def upsert_candles(
     existing = {_as_utc(row.timestamp): row for row in rows}
 
     synthetic = is_synthetic_source(source)
-    inserted = updated = 0
+    updated = 0
+    pending: list[dict] = []
     for record in frame.itertuples(index=False):
         timestamp = _as_utc(pd.Timestamp(record.timestamp).to_pydatetime())
         payload = {
@@ -88,17 +89,17 @@ def upsert_candles(
         }
         row = existing.get(timestamp)
         if row is None:
-            session.add(
-                CandleRecord(
-                    symbol=symbol,
-                    timeframe=timeframe,
-                    timestamp=timestamp,
-                    source=source,
-                    is_synthetic=synthetic,
+            pending.append(
+                {
+                    "symbol": symbol,
+                    "timeframe": timeframe,
+                    "timestamp": timestamp,
+                    "source": source,
+                    "is_synthetic": synthetic,
+                    "ingested_at": datetime.now(timezone.utc),
                     **payload,
-                )
+                }
             )
-            inserted += 1
         else:
             changed = any(abs(getattr(row, key) - value) > 1e-12 for key, value in payload.items())
             if changed:
@@ -106,8 +107,54 @@ def upsert_candles(
                     setattr(row, key, value)
                 updated += 1
 
+    _insert_ignoring_conflicts(session, pending)
     session.flush()
+    stored = session.execute(
+        select(func.count(CandleRecord.id)).where(
+            CandleRecord.symbol == symbol,
+            CandleRecord.timeframe == timeframe,
+            CandleRecord.timestamp >= start,
+            CandleRecord.timestamp <= end,
+        )
+    ).scalar_one()
+    inserted = max(0, int(stored) - len(existing))
     return {"inserted": inserted, "updated": updated}
+
+
+def _insert_ignoring_conflicts(session: Session, rows: list[dict]) -> None:
+    """Insert rows, tolerating a concurrent writer that got there first.
+
+    Two requests can sync the same symbol at the same time (the dashboard does
+    exactly that).  Both read "these bars are missing", both try to insert, and
+    the second one violates ``uq_candle_bar``.  A plain ``session.add`` would
+    surface that race as a 500; the dialect's ``ON CONFLICT DO NOTHING`` makes
+    the second writer a no-op instead, which is the correct outcome: the bar is
+    stored once, unchanged.
+
+    """
+
+    if not rows:
+        return 0
+    table = CandleRecord.__table__
+    dialect = getattr(getattr(session, "bind", None), "dialect", None)
+    name = getattr(dialect, "name", "sqlite")
+    statement = None
+    if name == "postgresql":
+        from sqlalchemy.dialects.postgresql import insert as dialect_insert
+
+        statement = dialect_insert(table)
+    elif name == "sqlite":
+        from sqlalchemy.dialects.sqlite import insert as dialect_insert
+
+        statement = dialect_insert(table)
+    if statement is None:  # pragma: no cover - other dialects keep the simple path
+        for row in rows:
+            session.add(CandleRecord(**row))
+        return
+    statement = statement.on_conflict_do_nothing(
+        index_elements=["symbol", "timeframe", "timestamp"]
+    )
+    session.execute(statement, rows)
 
 
 def load_candles(

@@ -315,3 +315,31 @@ class BrokerDailyState(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utc_now, onupdate=_utc_now
     )
+
+
+class ExecutionControl(Base):
+    """Durable kill switch and daily trade counter.
+
+    Both facts must survive a restart: an operator who halts trading expects it
+    to stay halted after ``systemctl restart``, and the MAX_DAILY_TRADES cap is
+    not a real cap if a reboot resets the counter.  One row per scope (the
+    deployment-wide ``global`` scope, or a broker name for a per-broker cap).
+    """
+
+    __tablename__ = "execution_control"
+    __table_args__ = (
+        UniqueConstraint("scope", name="uq_execution_control_scope"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    scope: Mapped[str] = mapped_column(String(32), index=True)
+    halted: Mapped[bool] = mapped_column(Boolean, default=False)
+    halt_reason: Mapped[str] = mapped_column(String(200), default="")
+    halted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    trades_today: Mapped[int] = mapped_column(Integer, default=0)
+    day: Mapped[date | None] = mapped_column(Date, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, onupdate=_utc_now
+    )

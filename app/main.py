@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import logging
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 
 from app.api import (
@@ -15,14 +18,17 @@ from app.api import (
     routes_market,
     routes_paper,
     routes_research,
+    routes_system,
 )
 from app.api.middleware import SafetyMiddleware
 from app.config import settings
 from app.db.bootstrap import prepare_database
 from app.db.database import SessionLocal, engine
 from app.market_data.service import MarketDataService
-from app.observability import configure_logging
+from app.observability import configure_logging, metrics
+from app.observability.notifications import notify
 from app.safety import validate_safety
+from app.security import install_security_middleware
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +46,35 @@ def create_app() -> FastAPI:
         settings.app_name,
         settings.app_version,
         settings.trading_mode,
+        extra={"event": "startup", "mode": settings.trading_mode},
     )
+    if not settings.auth_required:
+        logger.warning(
+            "API authentication is disabled; this is only acceptable on a local "
+            "development workstation",
+            extra={"event": "auth_disabled", "reason": settings.app_env},
+        )
+
+    @asynccontextmanager
+    async def lifespan(_application: FastAPI):
+        notify(
+            "bot_started",
+            "MtaaGrid Auto started.",
+            mode=settings.trading_mode,
+            environment=settings.app_env,
+            live_trading="disabled",
+        )
+        metrics.increment("startups")
+        try:
+            yield
+        finally:
+            notify(
+                "bot_stopped",
+                "MtaaGrid Auto is shutting down.",
+                mode=settings.trading_mode,
+            )
+            metrics.increment("shutdowns")
+            logger.info("Stopping %s", settings.app_name, extra={"event": "shutdown"})
 
     application = FastAPI(
         title=settings.app_name,
@@ -49,16 +83,41 @@ def create_app() -> FastAPI:
             "Forex research, backtesting and paper-trading platform. "
             "No live order execution exists."
         ),
-        docs_url="/docs",
+        docs_url="/docs" if settings.docs_available else None,
         redoc_url=None,
+        openapi_url="/openapi.json" if settings.docs_available else None,
+        lifespan=lifespan,
     )
+    # Order matters: the security stack is installed first so the safety
+    # middleware runs inside it (every request is authenticated, rate limited
+    # and correlated before it reaches the safety check).
+    install_security_middleware(application, settings)
     application.add_middleware(SafetyMiddleware)
 
+    # Read-only static assets: the dashboard and the vendored chart library.
+    # Mounted before the routers so /static never shadows an API path.
+    application.mount(
+        "/static", StaticFiles(directory=DASHBOARD_PATH.parent), name="static"
+    )
+
+    application.include_router(routes_system.router)
     application.include_router(routes_market.router)
     application.include_router(routes_research.router)
     application.include_router(routes_paper.router)
     application.include_router(routes_ai.router)
     application.include_router(routes_autotrader.router)
+
+    @application.get("/livez", tags=["system"])
+    def liveness() -> dict:
+        """Liveness probe: the process is running and can answer."""
+
+        return {"status": "ok", "time": datetime.now(timezone.utc).isoformat()}
+
+    @application.get("/healthz", tags=["system"], include_in_schema=False)
+    def liveness_alias() -> dict:
+        """Alias used by container orchestrators; same body as /livez."""
+
+        return {"status": "ok", "time": datetime.now(timezone.utc).isoformat()}
 
     @application.get("/health", tags=["system"])
     def health(request: Request) -> dict:
@@ -67,7 +126,7 @@ def create_app() -> FastAPI:
             with engine.connect() as connection:
                 connection.execute(text("SELECT 1"))
         except Exception as exc:  # pragma: no cover - infrastructure failure
-            database_status = f"error: {exc}"
+            database_status = f"error: {type(exc).__name__}"
 
         db = SessionLocal()
         try:
@@ -79,22 +138,30 @@ def create_app() -> FastAPI:
             "app": settings.app_name,
             "version": settings.app_version,
             "mode": settings.trading_mode,
+            "environment": settings.app_env,
             "live_trading_enabled": False,
             "execution_enabled": False,
             "database": database_status,
             "provider": provider,
             "safety": safety,
+            "auth_required": settings.auth_required,
+            "metrics": metrics.snapshot()["counters"],
+            "checked_at": datetime.now(timezone.utc).isoformat(),
         }
 
     @application.get("/api", tags=["system"])
     def api_index() -> dict:
         return {
             "app": settings.app_name,
-            "docs": "/docs",
+            "docs": "/docs" if settings.docs_available else None,
             "dashboard": "/",
             "health": "/health",
+            "ready": "/ready",
+            "status": "/api/status",
+            "metrics": "/metrics",
             "endpoints": [
                 "/api/meta",
+                "/api/status",
                 "/api/candles",
                 "/api/market-data/sync",
                 "/api/market-data/quality",
@@ -111,6 +178,7 @@ def create_app() -> FastAPI:
                 "/api/autotrader",
             ],
             "execution": "NONE (research/paper only)",
+            "auth_required": settings.auth_required,
         }
 
     @application.get("/", response_class=HTMLResponse, include_in_schema=False)
@@ -125,10 +193,23 @@ def create_app() -> FastAPI:
 
     @application.exception_handler(Exception)
     async def unhandled_error(request: Request, exc: Exception):  # pragma: no cover
-        logger.exception("Unhandled error on %s", request.url.path)
+        logger.exception(
+            "Unhandled error on %s",
+            request.url.path,
+            extra={"event": "system_exception", "path": request.url.path},
+        )
+        notify(
+            "system_exception",
+            "An unhandled error occurred; details are in the server log.",
+            path=request.url.path,
+        )
+        metrics.increment("unhandled_errors")
         return JSONResponse(
             status_code=500,
-            content={"detail": "Internal error. Check server logs (secrets are redacted)."},
+            content={
+                "detail": "Internal error. Check server logs (secrets are redacted).",
+                "code": "INTERNAL_ERROR",
+            },
         )
 
     return application

@@ -109,3 +109,50 @@ def test_storage_refuses_to_mix_synthetic_and_real_data(session, clean_db):
     with pytest.raises(DataSourceConflict):
         upsert_candles(session, frame, "EURUSD", "H1", "broker-feed")
     session.rollback()
+
+
+def test_a_concurrent_sync_is_a_no_op_instead_of_a_duplicate_key_error(session, clean_db):
+    """Two requests may sync the same bars; the second must not 500."""
+
+    frame = generate_synthetic_candles("EURUSD", "H1", 60, end=END)
+    first = upsert_candles(session, frame, "EURUSD", "H1", "synthetic")
+    session.commit()
+    assert first["inserted"] == 60
+
+    # A second writer that saw the same "missing" bars before the first commit.
+    from app.db.database import SessionLocal
+
+    other = SessionLocal()
+    try:
+        second = upsert_candles(other, frame, "EURUSD", "H1", "synthetic")
+        other.commit()
+    finally:
+        other.close()
+    assert second["inserted"] == 0
+    assert second["updated"] == 0
+    assert session.query(CandleRecord).count() == 60
+
+
+def test_the_conflict_safe_insert_is_idempotent(session, clean_db):
+    from app.market_data.storage import _insert_ignoring_conflicts
+
+    rows = [
+        {
+            "symbol": "EURUSD",
+            "timeframe": "H1",
+            "timestamp": pd.Timestamp("2025-01-01T00:00Z").to_pydatetime(),
+            "source": "csv",
+            "is_synthetic": False,
+            "ingested_at": datetime.now(timezone.utc),
+            "open": 1.1,
+            "high": 1.2,
+            "low": 1.0,
+            "close": 1.15,
+            "volume": 1.0,
+        }
+    ]
+    _insert_ignoring_conflicts(session, rows)
+    session.flush()
+    _insert_ignoring_conflicts(session, rows)  # must not raise
+    session.flush()
+    session.rollback()

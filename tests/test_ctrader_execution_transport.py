@@ -466,8 +466,13 @@ def test_the_session_allow_list_is_separate_from_market_data():
 
 
 def test_live_accounts_are_refused():
+    # Two independent layers refuse a live cTrader account.  The configuration
+    # layer refuses it outright (see tests/test_security.py); this test proves
+    # the backend refuses too, so neither layer is load-bearing on its own.
+    live = config()
+    live.ctrader_is_demo = False
     with pytest.raises(LiveTradingRefused):
-        CTraderSocketExecutionBackend(config(ctrader_is_demo=False))
+        CTraderSocketExecutionBackend(live)
 
 
 def test_missing_symbol_ids_are_refused_rather_than_guessed():

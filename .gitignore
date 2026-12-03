@@ -6,6 +6,8 @@ __pycache__/
 htmlcov/
 
 .env
+.env.*
+!.env.example
 *.db
 *.db-wal
 *.db-shm
@@ -14,3 +16,5 @@ htmlcov/
 .DS_Store
 .idea/
 .vscode/
+backups/
+*.sql.gz

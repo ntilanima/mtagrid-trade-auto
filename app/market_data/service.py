@@ -15,6 +15,8 @@ from app.market_data.factory import build_provider
 from app.market_data.instruments import normalise_symbol, normalise_timeframe, timeframe_minutes
 from app.market_data.quality import normalise_candles, quality_report
 from app.market_data.storage import latest_candle_time, load_candles, upsert_candles
+from app.observability import metrics
+from app.observability.notifications import notify
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +108,16 @@ class MarketDataService:
                 message = f"Market data sync skipped: {exc}"
                 warnings.append(message)
                 logger.warning(message, extra={"symbol": symbol, "timeframe": timeframe})
+                metrics.increment("market_data_failures")
+                # Never silently substitute another source: the caller keeps the
+                # last stored bars, the warning travels with the response, and
+                # the failure is reported out of band.
+                notify(
+                    "market_data_failure",
+                    "Market-data sync failed; stored candles are served unchanged.",
+                    symbol=symbol,
+                    timeframe=timeframe,
+                )
             stored = load_candles(self.session, symbol, timeframe, limit=limit)
 
         if stored.empty:

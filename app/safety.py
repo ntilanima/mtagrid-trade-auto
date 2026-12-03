@@ -80,6 +80,18 @@ def safety_status(config: Settings | None = None) -> dict:
         # cannot place an order and neither can the layer by accident.
         "order_placement_available": authorisation.permits(mode),
         "simulated_only": not authorisation.broker_order_capable,
+        "all_adapters_simulated": authorisation.simulated_only,
+        #: True only when the live phrase and a live environment are both set.
+        #: It is reported, never assumed: the adapters still refuse a live
+        #: account and this build supports demo execution only.
+        "real_money_authorised": authorisation.live_allowed,
+        "broker_permissions": {
+            name: {
+                "permitted": authorisation.permits_broker(name),
+                "reason": authorisation.deny_reason(name),
+            }
+            for name in ("mt5", "ctrader")
+        },
         "execution_layer": authorisation.describe(),
         "paper_label": PAPER_LABEL,
         "research_label": RESEARCH_LABEL,

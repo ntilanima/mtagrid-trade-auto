@@ -89,11 +89,22 @@ pre{background:#080f1c;border:1px solid var(--line);border-radius:10px;padding:1
     <div class="badge safe">LIVE TRADING DISABLED</div>
     <div class="badge paper">PAPER MODE</div>
     <div class="badge" id="providerBadge">DATA: —</div>
+    <div class="badge safe" id="killSwitchBadge">KILL SWITCH: —</div>
   </div>
 </header>
 
 <main>
   <section class="panel wide">
+    <div class="notice" id="safetyBanner">
+      Loading the safety posture. Nothing on this page can enable live trading.
+    </div>
+    <div class="row" id="apiKeyRow" style="display:none;margin-bottom:12px">
+      <div style="flex:1;min-width:240px">
+        <label for="apiKey">API key (this deployment requires authentication)</label>
+        <input id="apiKey" type="password" autocomplete="off" placeholder="X-API-Key" style="width:100%">
+      </div>
+      <button class="secondary" id="apiKeyBtn">Use key</button>
+    </div>
     <div class="notice" id="dataNotice">Candles shown here are generated test data unless the source badge says otherwise. Simulated results only.</div>
     <div class="row" style="justify-content:space-between">
       <div class="row">
@@ -216,7 +227,8 @@ pre{background:#080f1c;border:1px solid var(--line);border-radius:10px;padding:1
 
 <div id="toast" class="toast"></div>
 
-<script src="https://unpkg.com/lightweight-charts@4.1.3/dist/lightweight-charts.standalone.production.js"></script>
+<!-- Self-hosted: no third-party CDN is loaded at runtime (CSP script-src'self'). -->
+<script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
 <script>
 const state = { meta: null, chart: null, candleSeries: null, ema50: null, ema200: null, symbol: "EURUSD", timeframe: "H1", lastBacktest: null, autotrader: null };
 
@@ -243,8 +255,15 @@ function toast(message) {
   toast._t = setTimeout(() => el.classList.remove("show"), 4200);
 }
 
+function storedApiKey() {
+  try { return sessionStorage.getItem("mtaagrid_api_key") || ""; } catch { return ""; }
+}
+
 async function api(path, options = {}) {
-  const response = await fetch(path, { headers: { "Content-Type": "application/json" }, ...options });
+  const headers = { "Content-Type": "application/json" };
+  const key = storedApiKey();
+  if (key) headers["X-API-Key"] = key;
+  const response = await fetch(path, { headers, ...options });
   const text = await response.text();
   let body;
   try { body = text ? JSON.parse(text) : {}; } catch { body = { detail: text }; }
@@ -256,6 +275,48 @@ async function api(path, options = {}) {
     throw new Error(message);
   }
   return body;
+}
+
+// The dashboard is a convenience, never a control: every restriction it shows
+// is enforced server-side.  This banner exists so an operator can never mistake
+// a paper deployment for a live one, or a halted engine for a running one.
+async function loadSystemStatus() {
+  try {
+    const status = await api("/api/status");
+    const live = status.live_trading || {};
+    const killSwitch = status.kill_switch || {};
+    const market = status.market_data || {};
+    const security = status.security || {};
+    const parts = [];
+    parts.push(`ENVIRONMENT: ${String(status.environment || "?").toUpperCase()} · MODE: ${String(status.trading_mode || "?").toUpperCase()}`);
+    parts.push(live.authorised ? "LIVE TRADING AUTHORISED" : "LIVE TRADING LOCKED — demo/paper only");
+    parts.push(killSwitch.available === false
+      ? "KILL SWITCH STATE UNAVAILABLE — new orders refused"
+      : (killSwitch.halted ? `TRADING HALTED (${killSwitch.reason || "operator"})` : "Kill switch released"));
+    if (!security.api_auth_enabled) parts.push("API AUTH DISABLED (local development only)");
+    if (market.synthetic) {
+      parts.push(`DATA: SIMULATED ${String(market.provider && market.provider.name || "synthetic").toUpperCase()}`);
+    } else if (market.latest_bar) {
+      parts.push(`DATA: ${market.provider && market.provider.name || "feed"} · newest ${market.timeframe} bar ${market.age_minutes}m old${market.fresh ? "" : " — STALE, trading blocked"}`);
+    }
+    const banner = $("#safetyBanner");
+    banner.textContent = parts.join("  |  ");
+    banner.style.borderColor = (killSwitch.halted || live.authorised || market.fresh === false) ? "#6b2a33" : "#4f3f1d";
+    const badge = $("#killSwitchBadge");
+    badge.textContent = killSwitch.halted ? "KILL SWITCH: ENGAGED" : "KILL SWITCH: RELEASED";
+    badge.className = killSwitch.halted ? "badge warn" : "badge safe";
+    if (live.authorised) {
+      badge.textContent = "LIVE TRADING AUTHORISED";
+      badge.className = "badge warn";
+    }
+  } catch (error) {
+    const banner = $("#safetyBanner");
+    banner.textContent = `Safety posture unavailable: ${error.message}. Treat the deployment as halted until it loads.`;
+    banner.style.borderColor = "#6b2a33";
+    if (/api key/i.test(error.message)) {
+      $("#apiKeyRow").style.display = "flex";
+    }
+  }
 }
 
 async function loadMeta() {
@@ -789,7 +850,21 @@ $("#refreshPaper").addEventListener("click", loadPaper);
 $("#resetPaper").addEventListener("click", resetPaper);
 $("#aiBtn").addEventListener("click", explain);
 
+function wireApiKey() {
+  const button = $("#apiKeyBtn");
+  if (!button) return;
+  button.addEventListener("click", async () => {
+    const value = ($("#apiKey").value || "").trim();
+    if (!value) return;
+    try { sessionStorage.setItem("mtaagrid_api_key", value); } catch { /* ignore */ }
+    await loadSystemStatus();
+    await loadMeta();
+  });
+}
+
 (async function init() {
+  wireApiKey();
+  await loadSystemStatus();
   await loadMeta();
   updateBacktestNote();
   await loadMarket();

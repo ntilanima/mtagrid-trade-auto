@@ -1,0 +1,143 @@
+# MtaaGrid Auto — Security Model
+
+**Threat model in one sentence:** the asset is a broker account and the code
+that can move money; the adversary is anyone who can reach the HTTP surface, any
+process that can read the filesystem, and any bug that can silently re-arm
+execution after a restart.
+
+---
+
+## 1. Trust boundaries
+
+```
+browser ──HTTP(S)──► [auth | rate limit | body cap | headers | correlation] ──► FastAPI routes
+                                                                                  │
+                            execution authorisation (7 independent controls) ◄──────┘
+                                              │
+                                    risk gate (pure, fail-closed)
+                                              │
+                                   broker adapter (demo-gated)
+```
+
+1. **Browser ↔ server.** Untrusted. The dashboard is a convenience; every rule
+   it displays is enforced server-side.
+2. **Server ↔ broker.** Authenticated by credentials in the environment only.
+   A connected account is **not** an authorisation to trade.
+3. **Server ↔ database.** Trusted host-local resource; credentials via URL.
+4. **Logs / notifications.** Egress that must never carry a secret.
+
+---
+
+## 2. Authentication
+
+* `API_AUTH_ENABLED=true` + `API_KEY` (`SecretStr`, ≥ 24 chars) is required by
+  every `/api` route and every control action.
+* Accepted as `X-API-Key` or `Authorization: Bearer`.
+* Comparison is `hmac.compare_digest` against the current key and an optional
+  previous key (rotation window); it never short-circuits.
+* Public paths: `/`, `/health`, `/healthz`, `/livez`, `/ready`, `/favicon.ico`,
+  `/static/*`, plus `/docs` when docs are enabled. They expose booleans and
+  static assets only.
+* Failure responses are `401` with `AUTH_REQUIRED`/`AUTH_INVALID`; they never
+  reveal whether a key exists or which part was wrong.
+* `APP_ENV=staging|production` **refuses to start** without authentication.
+
+**Limitation (documented):** one shared key means no per-operator attribution.
+A multi-operator deployment needs an identity provider and an audit trail of
+*who* halted or released the switch.
+
+---
+
+## 3. Authorisation: seven independent controls
+
+An order can only be submitted when all of these hold **independently**:
+
+| # | Control | Setting | Default |
+|---|---|---|---|
+| 1 | Trading mode is research/paper | `TRADING_MODE` | `paper` |
+| 2 | Legacy execution flag is off | `EXECUTION_ENABLED` | `false` (must be) |
+| 3 | Execution layer is enabled | `EXECUTION_LAYER_ENABLED` | `false` |
+| 4 | Broker environment | `EXECUTION_ENVIRONMENT` | `demo` |
+| 5 | Live acknowledgement phrase | `LIVE_TRADING_ACKNOWLEDGEMENT` | empty |
+| 6 | Broker-specific approval | `CTRADER_EXECUTION_ENABLED` (+`CTRADER_API_APPROVED`) | `false` |
+| 7 | Adapter is simulated / real | `MT5_SIMULATED`, `CTRADER_EXECUTION_SIMULATED` | `true` |
+
+`ExecutionAuthorisation.permits_broker(name)` resolves 1–7 per broker, so
+cTrader stays refused while MT5 is permitted, and an unknown broker is refused.
+`deny_reason()` returns a stable code (`EXECUTION_LAYER_DISABLED`,
+`CTRADER_EXECUTION_DISABLED`, …) for logs and the dashboard.
+
+**Live trading is not authorised in this build.** `LIVE_TRADING_ENABLED=true`
+and `EXECUTION_ENABLED=true` are rejected at configuration time, the live phrase
+is absent, and the adapters refuse a live account.
+
+---
+
+## 4. Transport and browser hardening
+
+| Control | Value |
+|---|---|
+| Rate limit | fixed window per client; writes get ¼ of the read budget; `429` + `Retry-After` |
+| Body cap | `MAX_REQUEST_BYTES` (default 1 MiB), `413` before parsing |
+| Headers | `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, COOP/CORP |
+| CSP | `default-src 'self'; script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'` |
+| Caching | `Cache-Control: no-store` on `/api` |
+| HSTS | only when the request arrives over TLS |
+| CORS | explicit allow-list; wildcard refused outside development; `allow_credentials=False` |
+| Host header | `ALLOWED_HOSTS` via TrustedHost when configured |
+| Docs | OpenAPI/Swagger disabled in production |
+| Third-party assets | none at runtime (chart library vendored, SHA-256 recorded) |
+
+---
+
+## 5. Secrets
+
+* Every credential is a pydantic `SecretStr`; `repr` never prints it.
+* `.env` is git-ignored; `.env.example` contains placeholders only.
+* `RedactionFilter` scrubs token-like values (`token=`, `password=`, `Bearer …`)
+  from every log record, including tracebacks.
+* API responses are tested to contain no configured secret
+  (`test_no_secret_appears_in_a_public_response`).
+* Telegram messages are scrubbed with the same filter.
+* The bot token travels only in the request URL to Telegram, never in a log line
+  and never in the message body.
+
+---
+
+## 6. Failure posture (fail closed)
+
+| Situation | Behaviour |
+|---|---|
+| Configuration is inconsistent | process refuses to start |
+| Auth enabled with a weak/missing key | process refuses to start |
+| Kill-switch record unreadable | engine starts **halted** |
+| Daily counter unreadable | submission refused (`DAILY_STATE_UNAVAILABLE`) |
+| Daily P&L baseline unreconciled | submission refused |
+| Kill-switch release cannot be persisted | release refused |
+| Broker not connected | submission refused |
+| Market data stale (real feed) | signal refused (`DATA_FRESH`) |
+| Quote stale | signal refused (`QUOTE_FRESH`) |
+| Broker timeout | reservation stays open, no blind retry |
+| Notification delivery fails | logged and swallowed (never fatal) |
+
+---
+
+## 7. Audit trail
+
+* `execution_records` — idempotency key, request snapshot, broker response,
+  status, mode, timestamps (committed **before** the broker is contacted).
+* `execution_control` — who/when the switch moved, and the day's trade count.
+* `tracked_positions` / `broker_daily_state` — broker truth for P&L and drawdown.
+* `signals` — every evaluated setup with the gate verdict and the data source.
+* Structured logs with `X-Request-ID`, `event`, `broker`, `client_order_id`.
+
+---
+
+## 8. Known gaps
+
+1. Single shared API key (no per-user identity).
+2. Rate limiter is in-process (single instance only).
+3. No automated dependency CVE scan in CI.
+4. `/api/meta` intentionally publishes non-sensitive configuration.
+5. No WAF / IP allow-list at the application layer — put one in the reverse
+   proxy if the deployment is internet-facing.

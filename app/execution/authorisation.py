@@ -39,7 +39,20 @@ __all__ = [
 
 @dataclass(frozen=True)
 class ExecutionAuthorisation:
-    """The resolved authorisation state of the execution layer."""
+    """The resolved authorisation state of the execution layer.
+
+    Seven controls are resolved independently so that no single flag can
+    authorize a real order:
+
+    1. ``trading_mode`` — research/paper only (enforced by ``Settings``);
+    2. ``global_execution_enabled`` — the legacy research switch, pinned false;
+    3. ``layer_enabled`` — ``EXECUTION_LAYER_ENABLED``;
+    4. ``environment`` — demo or live broker environment;
+    5. ``acknowledgement_ok`` — the exact live-trading phrase;
+    6. ``ctrader_execution_enabled`` — the broker-specific orders approval;
+    7. ``mt5_simulated`` / ``ctrader_simulated`` — whether the adapter can reach
+       a real order book at all.
+    """
 
     layer_enabled: bool
     environment: Environment
@@ -47,12 +60,15 @@ class ExecutionAuthorisation:
     routing: RoutingMode = RoutingMode.MT5_ONLY
     dual_execution: bool = False
     ctrader_execution_enabled: bool = False
+    global_execution_enabled: bool = False
+    mt5_simulated: bool = True
+    ctrader_simulated: bool = True
 
     @property
     def demo_allowed(self) -> bool:
         """Demo orders need only the layer switch."""
 
-        return self.layer_enabled
+        return self.layer_enabled and not self.global_execution_enabled
 
     @property
     def live_allowed(self) -> bool:
@@ -60,6 +76,7 @@ class ExecutionAuthorisation:
 
         return (
             self.layer_enabled
+            and not self.global_execution_enabled
             and self.environment is Environment.LIVE
             and self.acknowledgement_ok
         )
@@ -67,6 +84,40 @@ class ExecutionAuthorisation:
     @property
     def broker_order_capable(self) -> bool:
         return self.demo_allowed
+
+    @property
+    def simulated_only(self) -> bool:
+        """True when no permitted adapter can reach a real order book."""
+
+        return bool(self.mt5_simulated and self.ctrader_simulated)
+
+    def permits_broker(self, broker: str) -> bool:
+        """Whether this broker's adapter may submit anything right now.
+
+        cTrader has its own orders-scope approval, so it stays refused even when
+        the layer is on and MT5 is permitted.  An unknown broker is refused.
+        """
+
+        name = (broker or "").strip().lower()
+        if not self.demo_allowed and not self.live_allowed:
+            return False
+        if name == "mt5":
+            return True
+        if name == "ctrader":
+            return bool(self.ctrader_execution_enabled)
+        return False
+
+    def deny_reason(self, broker: str) -> str:
+        name = (broker or "").strip().lower()
+        if not self.layer_enabled:
+            return "EXECUTION_LAYER_DISABLED"
+        if self.global_execution_enabled:
+            return "GLOBAL_EXECUTION_FLAG_SET"
+        if name == "ctrader" and not self.ctrader_execution_enabled:
+            return "CTRADER_EXECUTION_DISABLED"
+        if name not in ("mt5", "ctrader"):
+            return "UNKNOWN_BROKER"
+        return "PERMITTED"
 
     def permits(self, mode: ExecutionMode) -> bool:
         """Whether ``mode`` may send an order right now."""
@@ -112,6 +163,15 @@ class ExecutionAuthorisation:
             "permits_orders": self.permits(mode),
             "ctrader_execution_enabled": self.ctrader_execution_enabled,
             "acknowledgement_ok": self.acknowledgement_ok,
+            "global_execution_enabled": self.global_execution_enabled,
+            "all_adapters_simulated": self.simulated_only,
+            "brokers": {
+                name: {
+                    "permitted": self.permits_broker(name),
+                    "reason": self.deny_reason(name),
+                }
+                for name in ("mt5", "ctrader")
+            },
         }
 
     @classmethod
@@ -128,4 +188,7 @@ class ExecutionAuthorisation:
             routing=RoutingMode(cfg.broker_routing),
             dual_execution=bool(cfg.hybrid_dual_execution),
             ctrader_execution_enabled=bool(cfg.ctrader_execution_enabled),
+            global_execution_enabled=bool(cfg.execution_enabled),
+            mt5_simulated=bool(cfg.mt5_simulated),
+            ctrader_simulated=bool(cfg.ctrader_execution_simulated),
         )

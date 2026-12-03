@@ -31,6 +31,7 @@ from app.broker.errors import (
     BrokerError,
     BrokerNotConfigured,
     BrokerRejected,
+    ExecutionDisabled,
     RiskLimitBreached,
 )
 from app.broker.models import (
@@ -49,8 +50,17 @@ from app.broker.models import (
 )
 from app.config import Settings, settings
 from app.execution.authorisation import ExecutionAuthorisation
-from app.execution.state import ExecutionStore, LedgerEntry
+from app.execution.control import (
+    CONTROL_STATE_UNAVAILABLE,
+    GLOBAL_SCOPE,
+    DatabaseExecutionControl,
+    ExecutionControlStore,
+    InMemoryExecutionControl,
+)
+from app.execution.state import DatabaseExecutionStore, ExecutionStore, LedgerEntry
 from app.execution.tracker import PositionTracker, SyncResult
+from app.observability import metrics
+from app.observability.notifications import notify
 from app.risk.gate import RiskContext, RiskDecision, evaluate_signal
 from app.risk.sizing import pip_value_per_lot
 from app.strategies.base import TradeSignal
@@ -222,6 +232,8 @@ class ExecutionEngine:
         mode: ExecutionMode | None = None,
         realised_pnl_provider: Callable[[str], float] | None = None,
         tracker: PositionTracker | None = None,
+        control: ExecutionControlStore | None = None,
+        scope: str = GLOBAL_SCOPE,
     ) -> None:
         self.config = config or settings
         self.authorisation = authorisation or ExecutionAuthorisation.from_settings(
@@ -259,6 +271,41 @@ class ExecutionEngine:
         self._halt_reason = ""
         self._state: dict[str, _BrokerState] = {}
 
+        # The kill switch and the daily counter must outlive the process.  A
+        # durable ledger implies durable control state; an in-memory ledger (a
+        # unit test or the simulated terminal) gets matching in-memory control.
+        self.scope = scope
+        self.control: ExecutionControlStore = control or (
+            DatabaseExecutionControl()
+            if isinstance(store, DatabaseExecutionStore)
+            else InMemoryExecutionControl()
+        )
+        self._control_error = ""
+        try:
+            record = self.control.load(self.scope)
+        except Exception as exc:  # fail closed: unknown state is "halted"
+            self._halted = True
+            self._halt_reason = CONTROL_STATE_UNAVAILABLE
+            self._control_error = type(exc).__name__
+            logger.error(
+                "Execution control state is unavailable; starting halted",
+                extra={
+                    "event": "control_state_unavailable",
+                    "reason": type(exc).__name__,
+                },
+            )
+        else:
+            if record.halted:
+                self._halted = True
+                self._halt_reason = record.halt_reason or "persisted"
+                logger.warning(
+                    "Execution engine restored a persisted kill switch",
+                    extra={
+                        "event": "kill_switch_restored",
+                        "reason": self._halt_reason,
+                    },
+                )
+
     # --- lifecycle ----------------------------------------------------
     @property
     def halted(self) -> bool:
@@ -267,6 +314,12 @@ class ExecutionEngine:
     @property
     def halt_reason(self) -> str:
         return self._halt_reason
+
+    @property
+    def control_error(self) -> str:
+        """Name of the last control-store failure, or an empty string."""
+
+        return self._control_error
 
     def daily_state(self) -> dict[str, dict]:
         """Per-broker day baseline and order count, without side effects."""
@@ -283,11 +336,26 @@ class ExecutionEngine:
                 if fresh and state is not None
                 else float(adapter.account_info().equity)
             )
+            # The counter is read from the durable control record when this
+            # process has not counted a trade yet, so a restart does not make
+            # the dashboard claim "0 trades" for a day that already traded.
+            if fresh and state is not None:
+                trades_today = int(state.trades)
+                counter_source = "memory"
+            else:
+                try:
+                    trades_today = int(self.control.trades_on(name, today))
+                    counter_source = "persisted"
+                except Exception:  # pragma: no cover - control store failure
+                    trades_today = 0
+                    counter_source = "unavailable"
             daily = self.tracker.daily(name) if self.tracker is not None else None
             result[name] = {
                 "day": today.isoformat(),
                 "baseline_equity": round(baseline, 2),
-                "trades_today": int(state.trades) if fresh and state else 0,
+                "trades_today": trades_today,
+                "trades_today_source": counter_source,
+                "max_daily_trades": self.config.max_daily_trades,
                 "opening_balance": None if daily is None else daily["opening_balance"],
                 "realised_pnl": None if daily is None else daily["realised_pnl"],
                 "peak_equity": None if daily is None else daily["peak_equity"],
@@ -341,18 +409,69 @@ class ExecutionEngine:
                 )
 
     def kill_switch(self, reason: str = "manual") -> None:
-        """Stop all new orders.  Protective management keeps working."""
+        """Stop all new orders.  Protective management keeps working.
+
+        The state is written to the control store *before* the in-memory flag is
+        trusted, so a restart cannot re-arm an engine that an operator halted.
+        If the write fails the flag is still set: an in-memory halt is safer
+        than no halt, and the engine reports the persistence failure.
+        """
 
         self._halted = True
         self._halt_reason = reason
+        persisted = True
+        try:
+            self.control.halt(self.scope, reason)
+        except Exception as exc:
+            persisted = False
+            self._control_error = type(exc).__name__
+            logger.error(
+                "Kill switch could not be persisted",
+                extra={
+                    "event": "kill_switch_not_persisted",
+                    "reason": type(exc).__name__,
+                },
+            )
+        metrics.increment("kill_switch_engaged")
         logger.warning(
             "Execution kill switch engaged",
-            extra={"event": "kill_switch", "reason": reason},
+            extra={
+                "event": "kill_switch",
+                "reason": reason,
+                "mode": self.mode.value,
+            },
+        )
+        notify(
+            "kill_switch",
+            "Execution kill switch engaged: no new orders will be accepted.",
+            reason=reason,
+            persisted=persisted,
         )
 
     def release_kill_switch(self) -> None:
+        """Clear the kill switch, refusing to claim success if it is not saved."""
+
+        try:
+            self.control.release(self.scope)
+        except Exception as exc:
+            logger.error(
+                "Kill switch could not be released durably",
+                extra={
+                    "event": "kill_switch_release_failed",
+                    "reason": type(exc).__name__,
+                },
+            )
+            raise BrokerConnectionError(
+                "The kill switch could not be persisted as released; it stays "
+                "engaged so a restart cannot silently re-arm trading."
+            ) from exc
         self._halted = False
         self._halt_reason = ""
+        self._control_error = ""
+        metrics.increment("kill_switch_released")
+        logger.warning(
+            "Execution kill switch released", extra={"event": "kill_switch_released"}
+        )
 
     # --- read surface -------------------------------------------------
     def accounts(self) -> dict[str, dict]:
@@ -399,6 +518,11 @@ class ExecutionEngine:
             "halted": self._halted,
             "halt_reason": self._halt_reason,
             "authorisation": self.authorisation.describe(),
+            "controls": {
+                "scope": self.scope,
+                "durable": bool(getattr(self.control, "durable", False)),
+                "control_error": self._control_error,
+            },
             "brokers": sorted(self.adapters),
             "connected": sorted(
                 name for name, adapter in self.adapters.items() if adapter.is_connected
@@ -499,11 +623,19 @@ class ExecutionEngine:
                 names.append(secondary)
 
         selected = [
-            self.adapters[name] for name in names if name in self.adapters
+            self.adapters[name]
+            for name in names
+            if name in self.adapters and self.authorisation.permits_broker(name)
         ]
         if not selected:
-            raise BrokerNotConfigured(
-                f"routing {routing.value} needs an adapter that is not configured"
+            denied = {
+                name: self.authorisation.deny_reason(name)
+                for name in names
+                if name in self.adapters
+            }
+            raise ExecutionDisabled(
+                "no configured broker is authorised for order submission: "
+                + ", ".join(f"{name}={reason}" for name, reason in denied.items())
             )
         return selected
 
@@ -575,9 +707,23 @@ class ExecutionEngine:
                     message, codes=("DAILY_STATE_UNAVAILABLE",)
                 ) from exc
 
-        context = self._risk_context(adapter, spec, quote, signal.symbol)
+        try:
+            context = self._risk_context(adapter, spec, quote, signal.symbol)
+        except BrokerError as exc:
+            # The daily baseline or counter is unavailable: fail closed with a
+            # audited rejection instead of trading with an unknown limit.
+            self._reject(reservation, exc.code, str(exc))
+            raise
         decision = evaluate_signal(rebased, context, self.config)
         if not decision.approved or decision.sizing is None:
+            metrics.increment("risk_rejections")
+            notify(
+                "risk_rejected",
+                "The risk gate refused a signal; no order was sent.",
+                broker=adapter.name,
+                symbol=signal.symbol,
+                code=decision.display_code,
+            )
             self._reject(
                 reservation,
                 "RISK_LIMIT",
@@ -629,6 +775,28 @@ class ExecutionEngine:
             ).with_result(result)
         )
         self._state_for(adapter).trades += 1
+        try:
+            self.control.record_trade(adapter.name, datetime.now(timezone.utc).date())
+        except Exception as exc:
+            # The cap cannot be trusted once the counter fails to persist, so
+            # trading stops rather than silently exceeding MAX_DAILY_TRADES.
+            logger.error(
+                "Daily trade counter could not be persisted; halting",
+                extra={
+                    "event": "trade_counter_unavailable",
+                    "reason": type(exc).__name__,
+                },
+            )
+            self.kill_switch("trade counter unavailable")
+        metrics.increment("orders_submitted")
+        notify(
+            "signal_generated",
+            "A signal was executed on the demo/paper path.",
+            broker=adapter.name,
+            symbol=spec.symbol,
+            mode=self.mode.value,
+            client_order_id=client_order_id,
+        )
 
         logger.info(
             "Order submitted",
@@ -667,7 +835,21 @@ class ExecutionEngine:
         state = self._state.get(adapter.name)
         if state is None or state.day != today:
             account = adapter.account_info()
-            state = _BrokerState(day=today, baseline=float(account.equity))
+            # A restart must not reset the daily count: the cap is read back
+            # from the durable control record.  An unreadable counter refuses
+            # the submission instead of starting again from zero.
+            try:
+                persisted = int(self.control.trades_on(adapter.name, today))
+            except Exception as exc:
+                self._control_error = type(exc).__name__
+                raise BrokerRejected(
+                    "the persisted daily trade counter could not be read, so "
+                    "MAX_DAILY_TRADES cannot be enforced",
+                    code=CONTROL_STATE_UNAVAILABLE,
+                ) from exc
+            state = _BrokerState(
+                day=today, baseline=float(account.equity), trades=persisted
+            )
             self._state[adapter.name] = state
         return state
 
@@ -682,23 +864,49 @@ class ExecutionEngine:
         state = self._state_for(adapter)
         starting_balance = max(float(state.baseline), 1e-9)
         realised = 0.0
-        daily = self.tracker.daily(adapter.name) if self.tracker is not None else None
-        if daily is not None:
-            # Realised P&L is the broker's own balance movement, and the
-            # baseline is the balance at the day's first reconciliation.
-            starting_balance = max(float(daily["opening_balance"]), 1e-9)
-            realised = float(daily["realised_pnl"])
+        week_realised: float | None = None
+        peak_equity: float | None = None
+        consecutive: int | None = None
+        if self.tracker is not None:
+            daily = self.tracker.daily(adapter.name)
+            if daily is not None:
+                # Realised P&L is the broker's own balance movement, and the
+                # baseline is the balance at the day's first reconciliation.
+                starting_balance = max(float(daily["opening_balance"]), 1e-9)
+                realised = float(daily["realised_pnl"])
+                peak_equity = float(daily["peak_equity"] or 0.0) or None
+            week = self.tracker.week_to_date(adapter.name)
+            if week is not None:
+                week_realised = float(week["realised_pnl"])
+                week_peak = float(week["peak_equity"] or 0.0)
+                if week_peak > 0:
+                    peak_equity = max(peak_equity or 0.0, week_peak)
+            consecutive = self.tracker.consecutive_losses(adapter.name)
         elif self._realised_pnl is not None:
             realised = float(self._realised_pnl(adapter.name))
+
+        positions = adapter.positions()
+        quote_time = quote.time
+        if quote_time.tzinfo is None:  # pragma: no cover - defensive
+            quote_time = quote_time.replace(tzinfo=timezone.utc)
+        quote_age = max(
+            0.0,
+            (datetime.now(timezone.utc) - quote_time).total_seconds() / 60.0,
+        )
         return RiskContext(
             equity=float(account.equity),
             starting_balance=starting_balance,
-            open_positions=len(adapter.positions()),
+            open_positions=len(positions),
             open_risk_amount=self._open_risk(adapter),
             day_realized_pnl=realised,
             trades_today=state.trades,
             symbol_has_open_position=bool(adapter.positions_for(symbol)),
             spread_pips=quote.spread_pips(spec),
+            week_realized_pnl=week_realised,
+            peak_equity=peak_equity,
+            consecutive_losses=consecutive,
+            quote_age_minutes=quote_age,
+            open_symbols=tuple(position.symbol for position in positions),
         )
 
     def _open_risk(self, adapter: BrokerAdapter) -> float:

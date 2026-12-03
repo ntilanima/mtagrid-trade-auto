@@ -1,0 +1,222 @@
+# MtaaGrid Auto — Deployment Guide (Ubuntu VPS)
+
+Target: a single Ubuntu 22.04/24.04 VPS running Docker Compose behind an nginx
+reverse proxy with TLS, PostgreSQL, and the application on the loopback
+interface only.
+
+> **Safety:** this deployment stays in `TRADING_MODE=paper` with live trading
+> disabled. Deploying does not authorise trading, and a connected broker account
+> is never permission to trade.
+
+---
+
+## 1. Prerequisites
+
+* Ubuntu 22.04+, a non-root sudo user, SSH key authentication.
+* Docker Engine 24+ and the Compose plugin.
+* A DNS A/AAAA record (e.g. `mtaagrid.example.com`) pointing at the host.
+* A TLS certificate (certbot/Let's Encrypt is assumed below).
+* 2 vCPU / 2 GB RAM / 20 GB SSD minimum for paper + backtests.
+
+---
+
+## 2. Host preparation
+
+```bash
+sudo apt update && sudo apt upgrade -y
+sudo apt install -y ufw fail2ban nginx certbot python3-certbot-nginx git curl
+
+# Firewall: SSH + HTTP(S) only. Do NOT expose 8000 or 5432.
+sudo ufw allow OpenSSH
+sudo ufw allow 80/tcp
+sudo ufw allow 443/tcp
+sudo ufw --force enable
+sudo ufw status verbose
+```
+
+Install Docker from Docker's repository (not the distro package), then verify:
+
+```bash
+docker --version && docker compose version
+sudo usermod -aG docker "$USER"   # log out and back in
+```
+
+---
+
+## 3. Get the code and configure the environment
+
+```bash
+sudo mkdir -p /opt/mtaagrid && sudo chown "$USER":"$USER" /opt/mtaagrid
+cd /opt/mtaagrid
+git clone <repository-url> .        # or rsync the working tree
+
+cp .env.example .env.production
+chmod 600 .env.production
+python3 -c "import secrets; print(secrets.token_urlsafe(48))"   # API key
+```
+
+Edit `.env.production` — the minimum for a production start:
+
+```ini
+APP_ENV=production
+LOG_JSON=true
+LOG_LEVEL=INFO
+
+# Security (the app refuses to start without these)
+API_AUTH_ENABLED=true
+API_KEY=<the 48-byte key you generated>
+ALLOWED_HOSTS=mtaagrid.example.com,127.0.0.1
+CORS_ALLOWED_ORIGINS=https://mtaagrid.example.com
+RATE_LIMIT_ENABLED=true
+SECURITY_HEADERS_ENABLED=true
+TRUST_FORWARDED_HEADERS=true          # only behind the nginx below
+
+# Database (compose injects the real URL from POSTGRES_*)
+POSTGRES_PASSWORD=<long random password>
+
+# Safety invariants — never change these
+TRADING_MODE=paper
+LIVE_TRADING_ENABLED=false
+EXECUTION_ENABLED=false
+EXECUTION_LAYER_ENABLED=false
+MT5_SIMULATED=true
+CTRADER_EXECUTION_ENABLED=false
+CTRADER_EXECUTION_SIMULATED=true
+HYBRID_DUAL_EXECUTION=false
+MARKET_DATA_PROVIDER=synthetic        # or ctrader, read-only
+
+# Optional monitoring
+TELEGRAM_BOT_TOKEN=
+TELEGRAM_CHAT_ID=
+```
+
+`EXECUTION_LAYER_ENABLED=false` is the recommended production posture for this
+build: nothing is connected, so nothing can be sent. Turning it on is a separate
+decision, demo-only, documented in `docs/EXECUTION.md`.
+
+---
+
+## 4. Build and start
+
+```bash
+docker compose -f docker-compose.prod.yml build
+docker compose -f docker-compose.prod.yml up -d
+docker compose -f docker-compose.prod.yml ps
+
+curl -fsS http://127.0.0.1:8000/livez
+curl -fsS http://127.0.0.1:8000/ready | python3 -m json.tool
+```
+
+The container runs `alembic upgrade head` before uvicorn, so the schema
+(including `execution_control`) exists on first boot.
+
+---
+
+## 5. Reverse proxy and TLS
+
+```bash
+sudo cp deploy/nginx.conf /etc/nginx/sites-available/mtaagrid
+sudo sed -i 's/mtaagrid.example.com/your.domain/g' /etc/nginx/sites-available/mtaagrid
+sudo ln -s /etc/nginx/sites-available/mtaagrid /etc/nginx/sites-enabled/
+sudo rm -f /etc/nginx/sites-enabled/default
+sudo nginx -t && sudo systemctl reload nginx
+sudo certbot --nginx -d your.domain --redirect
+```
+
+Verify from outside: `https://your.domain/` loads the dashboard, and
+`https://your.domain/api/status` returns `401` until the key is supplied.
+
+---
+
+## 6. Service supervision
+
+Docker's `restart: unless-stopped` supervises the containers. Also enable Docker
+at boot:
+
+```bash
+sudo systemctl enable --now docker
+```
+
+If you prefer systemd over Compose restart policies, wrap it:
+
+```ini
+# /etc/systemd/system/mtaagrid.service
+[Unit]
+Description=MtaaGrid Auto
+Requires=docker.service
+After=docker.service network-online.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/mtaagrid
+ExecStart=/usr/bin/docker compose -f docker-compose.prod.yml up -d
+ExecStop=/usr/bin/docker compose -f docker-compose.prod.yml down
+[Install]
+WantedBy=multi-user.target
+```
+
+---
+
+## 7. Backups, restores and log rotation
+
+```bash
+# Nightly at 02:15 UTC
+(crontab -l 2>/dev/null; echo '15 2 * * * cd /opt/mtaagrid && BACKUP_DIR=/opt/mtaagrid/backups ./scripts/backup_db.sh >> /opt/mtaagrid/backups/backup.log 2>&1') | crontab -
+
+# Prove a restore monthly on a scratch host
+./scripts/restore_db.sh --verify backups/<file>.sql.gz
+```
+
+Docker log rotation is configured in `docker-compose.prod.yml`
+(`max-size=10m`, `max-file=5`). Application logs are JSON on stdout:
+`docker compose -f docker-compose.prod.yml logs -f app`.
+
+---
+
+## 8. Upgrades and rollback
+
+```bash
+cd /opt/mtaagrid
+git fetch --all && git checkout <tag-or-commit>
+./scripts/backup_db.sh                      # backup BEFORE migrating
+docker compose -f docker-compose.prod.yml build
+docker compose -f docker-compose.prod.yml up -d
+curl -fsS http://127.0.0.1:8000/ready
+```
+
+Rollback:
+
+```bash
+docker compose -f docker-compose.prod.yml down
+git checkout <previous-commit>
+# restore the database only if the previous release cannot read the new schema
+./scripts/restore_db.sh --yes --force backups/<pre-upgrade>.sql.gz
+docker compose -f docker-compose.prod.yml up -d --build
+```
+
+---
+
+## 9. Scaling notes
+
+* **Run exactly one uvicorn worker.** The execution engine, kill-switch cache and
+  rate limiter are process state; multiple workers would each own an engine.
+  Horizontal scaling requires: a Redis rate limiter, a leader-elected engine and
+  a shared control store (the DB table already exists).
+* PostgreSQL is the only supported production database; SQLite is refused when
+  `APP_ENV=production`.
+* Backtests are CPU-bound: keep `limit` modest on a 2 vCPU host, or run research
+  on a separate instance against a read replica.
+
+---
+
+## 10. Pre-flight checklist
+
+- [ ] `.env.production` is `600`, not committed, and contains no real broker credential
+- [ ] `API_KEY` generated and stored in a password manager
+- [ ] `ALLOWED_HOSTS` and `CORS_ALLOWED_ORIGINS` name the real domain
+- [ ] `TRADING_MODE=paper`, `LIVE_TRADING_ENABLED=false`, `EXECUTION_ENABLED=false`
+- [ ] `MT5_SIMULATED=true`, `CTRADER_EXECUTION_ENABLED=false`, `HYBRID_DUAL_EXECUTION=false`
+- [ ] `/ready` returns 200 from the host, 401/404 from the internet for `/api`
+- [ ] A backup exists and `restore_db.sh --verify` passes
+- [ ] ufw allows only 22/80/443
+- [ ] Containers restart after `sudo reboot`

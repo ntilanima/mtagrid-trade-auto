@@ -44,6 +44,12 @@ os.environ.update(
         "CTRADER_EXECUTION_ENABLED": "false",
         "CTRADER_EXECUTION_SIMULATED": "true",
         "CTRADER_TRANSPORT_ENABLED": "false",
+        # Authentication is exercised by dedicated tests that enable it with
+        # monkeypatch; the general suite runs unauthenticated, as a local
+        # development workstation does.  Rate limiting is off for the same
+        # reason: a test run is a burst, not an attack.
+        "API_AUTH_ENABLED": "false",
+        "RATE_LIMIT_ENABLED": "false",
     }
 )
 

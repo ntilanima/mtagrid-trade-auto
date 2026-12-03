@@ -78,19 +78,24 @@ def test_connecting_is_refused_while_the_layer_is_disabled(client):
 
 
 def test_control_actions_need_a_connection(client):
-    for path in (
-        "/api/autotrader/halt",
-        "/api/autotrader/protect",
-        "/api/autotrader/reconcile",
-    ):
+    # The kill switch is global: it can be engaged before a broker is connected
+    # (that is the point of a pre-emptive halt) and it is persisted.
+    halted = client.post("/api/autotrader/halt", json={})
+    assert halted.status_code == 200
+    assert halted.json()["halted"] is True
+    assert halted.json()["persisted"] is True
+    assert client.get("/api/autotrader").json()["halted"] is True
+
+    # Everything that acts on live broker state still needs a connection.
+    for path in ("/api/autotrader/protect", "/api/autotrader/reconcile"):
         response = client.post(path, json={})
         assert response.status_code == 409, path
-    # release now requires a confirmation field; provide it so the test can
-    # still verify the 409 before-connect behaviour is preserved for the other
-    # endpoints, and that release accepts the confirmation.
+
+    # Releasing is a risk-increasing action, so it needs the layer to be armed
+    # (this test runs with the layer disabled) plus the typed confirmation.
     response = client.post("/api/autotrader/release", json={"confirmation": "demo"})
-    assert response.status_code == 409, "/api/autotrader/release"
-    assert response.json()["detail"]["code"] == "NOT_CONNECTED"
+    assert response.status_code == 403, "/api/autotrader/release"
+    assert response.json()["detail"]["code"] == "EXECUTION_DISABLED"
 
 
 def test_enabled_layer_offers_connect_but_never_an_entry_point(client, enabled):
@@ -105,7 +110,9 @@ def test_enabled_layer_offers_connect_but_never_an_entry_point(client, enabled):
     # No adapter is connected yet, so connect is the only available control.
     assert body["controls"]["connect"] is True
     assert body["controls"]["disconnect"] is False
-    assert body["controls"]["halt"] is False
+    # The halt is a global, persisted switch: it is offered even before a
+    # connection, so a deployment can be disarmed pre-emptively.
+    assert body["controls"]["halt"] is True
     assert body["controls"]["protect"] is False
     # There is no dashboard entry path at all: entries come from the strategy loop.
     assert body["controls"]["open_position"] is False
@@ -147,7 +154,12 @@ def test_halt_stops_new_orders_and_release_restores_them(client, enabled):
 
     halted = client.post("/api/autotrader/halt", json={"reason": "operator"})
     assert halted.status_code == 200
-    assert halted.json() == {"halted": True, "reason": "operator", "mode": "demo"}
+    body = halted.json()
+    assert body["halted"] is True
+    assert body["reason"] == "operator"
+    assert body["mode"] == "demo"
+    assert body["persisted"] is True
+    assert body["kill_switch"]["halted"] is True
 
     status = client.get("/api/autotrader").json()
     assert status["halted"] is True
@@ -216,7 +228,8 @@ def test_disconnect_clears_the_session(client, enabled):
     assert status["accounts"] == {}
     # The layer is still enabled, so connecting again is offered.
     assert status["controls"]["connect"] is True
-    assert status["controls"]["halt"] is False
+    # Not halted, so the (global) halt control is available again.
+    assert status["controls"]["halt"] is True
 
 
 def test_a_live_phrase_is_still_required_for_live_mode(client, monkeypatch):

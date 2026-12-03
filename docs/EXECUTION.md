@@ -103,9 +103,18 @@ broker's live positions and reports `broker_only`, `local_only`, `matched` and
 
 `engine.kill_switch(reason)` refuses every new order and returns a `KILL_SWITCH`
 rejection with `halted: true`. Protective management keeps working: break-even,
-trailing, partial profit taking and time exits only reduce risk. The halt lives
-in the process; restarting the process clears it, and `reconcile` should be run
-first after a restart.
+trailing, partial profit taking and time exits only reduce risk.
+
+The halt is **persisted** in `execution_control` (scope `global`) and restored
+when an engine is constructed, so a restart cannot silently re-arm trading. If
+the record cannot be read the engine starts halted with
+`CONTROL_STATE_UNAVAILABLE`. The switch can be engaged before any broker is
+connected (`POST /api/autotrader/halt`), and `reconcile` should still be run
+first after a restart before any new order.
+
+The same table stores the day's trade counter, so `MAX_DAILY_TRADES` is not
+reset by a restart; an unreadable counter refuses the submission
+(`DAILY_STATE_UNAVAILABLE`) rather than starting again from zero.
 
 Releasing the halt is deliberate: the caller must type the current mode name
 (`demo`). `POST /api/autotrader/release` accepts it under either `confirmation`

@@ -37,11 +37,14 @@ from app.broker.models import Environment, ExecutionMode
 from app.broker.mt5 import MT5Adapter
 from app.config import Settings, settings
 from app.execution.authorisation import ExecutionAuthorisation
+from app.execution.control import DatabaseExecutionControl
 from app.execution.engine import ExecutionEngine, ManagementRules
 from app.db.database import SessionLocal
 from app.execution.state import DatabaseExecutionStore
 from app.execution.tracker import PositionTracker
 from app.execution.validation import compare_paper_and_broker
+from app.observability import metrics
+from app.observability.notifications import notify
 from app.risk.readout import broker_risk, panel_risk
 
 logger = logging.getLogger(__name__)
@@ -161,6 +164,21 @@ def _history(limit: int = 20) -> tuple[list[dict], bool]:
             "Execution ledger unavailable", extra={"event": "ledger_unavailable"}
         )
         return [], False
+
+
+def _kill_switch_snapshot() -> dict:
+    """The persisted kill switch, even when no broker is connected."""
+
+    try:
+        record = DatabaseExecutionControl().load()
+    except Exception as exc:  # fail closed in the report too
+        return {
+            "available": False,
+            "halted": True,
+            "reason": "CONTROL_STATE_UNAVAILABLE",
+            "detail": type(exc).__name__,
+        }
+    return {"available": True, **record.to_dict()}
 
 
 def _warnings(
@@ -300,12 +318,14 @@ def autotrader_status() -> dict:
         for record in history
         if record.get("status") in ("rejected", "cancelled")
     ]
+    kill_switch = _kill_switch_snapshot()
 
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "mode": _mode(authorisation).value,
-        "halted": halted,
-        "halt_reason": halt_reason,
+        "halted": halted or kill_switch["halted"],
+        "halt_reason": halt_reason or kill_switch.get("reason") or "",
+        "kill_switch": kill_switch,
         "connected_at": (
             None
             if _RUNTIME.connected_at is None
@@ -338,15 +358,29 @@ def autotrader_status() -> dict:
             "connect": authorisation.broker_order_capable
             and _RUNTIME.engine is None,
             "disconnect": _RUNTIME.engine is not None,
-            "halt": _RUNTIME.engine is not None and not halted,
-            "release": _RUNTIME.engine is not None
-            and halted
+            # The halt is a global, persisted switch: it can be engaged before a
+            # broker is connected, and it survives a restart.
+            "halt": not kill_switch["halted"],
+            "release": bool(kill_switch["halted"])
             and authorisation.broker_order_capable,
             "protect": _RUNTIME.engine is not None,
             "reconcile": _RUNTIME.engine is not None,
             # There is no entry path here by design: signals come from the
             # strategy loop, never from a dashboard click.
             "open_position": False,
+        },
+        "live_trading": {
+            "authorised": authorisation.live_allowed,
+            "simulated_only": not authorisation.broker_order_capable,
+            "all_adapters_simulated": authorisation.simulated_only,
+            "environment": authorisation.environment.value,
+        },
+        "broker_permissions": {
+            name: {
+                "permitted": authorisation.permits_broker(name),
+                "reason": authorisation.deny_reason(name),
+            }
+            for name in ("mt5", "ctrader")
         },
         "notice": (
             "The panel is read-only until the execution layer is enabled."
@@ -386,6 +420,12 @@ def connect_autotrader() -> dict:
             )
 
     if not adapters:
+        metrics.increment("broker_connect_failures")
+        notify(
+            "broker_connection_failure",
+            "No broker adapter could be built; nothing is connected.",
+            mode=_mode(authorisation).value,
+        )
         raise HTTPException(
             status_code=409,
             detail={
@@ -406,6 +446,12 @@ def connect_autotrader() -> dict:
     connected = engine.connect_all()
     if not connected:
         engine.disconnect_all()
+        metrics.increment("broker_connect_failures")
+        notify(
+            "broker_connection_failure",
+            "No broker adapter connected; no order can be sent.",
+            mode=engine.mode.value,
+        )
         raise HTTPException(
             status_code=503,
             detail={
@@ -446,18 +492,44 @@ def disconnect_autotrader() -> dict:
 
 @router.post("/halt")
 def halt_autotrader(payload: AutotraderHaltRequest | None = None) -> dict:
-    engine = _require_engine()
+    """Engage the global kill switch, with or without a connected broker.
+
+    The switch is persisted before the response is returned, so an operator can
+    halt a deployment that is about to start or one that has just restarted.
+    """
+
     reason = (payload.reason if payload else "") or "operator"
-    engine.kill_switch(reason)
-    return {"halted": True, "reason": reason, "mode": engine.mode.value}
+    engine = _RUNTIME.engine
+    persisted = True
+    if engine is not None:
+        engine.kill_switch(reason)
+        persisted = not engine.control_error
+    else:
+        try:
+            DatabaseExecutionControl().halt("global", reason)
+        except Exception as exc:
+            persisted = False
+            logger.error(
+                "Kill switch could not be persisted",
+                extra={"event": "kill_switch_not_persisted", "reason": type(exc).__name__},
+            )
+    metrics.increment("kill_switch_engaged")
+    return {
+        "halted": True,
+        "reason": reason,
+        "mode": engine.mode.value if engine is not None else _mode(_authorisation()).value,
+        "persisted": persisted,
+        "kill_switch": _kill_switch_snapshot(),
+    }
 
 
 @router.post("/release")
 async def release_autotrader(request: Request) -> dict:
-    engine = _require_engine()
+    engine = _RUNTIME.engine
     authorisation = _authorisation()
+    mode = engine.mode if engine is not None else _mode(authorisation)
     try:
-        authorisation.require(engine.mode)
+        authorisation.require(mode)
     except BrokerError as exc:
         raise _http_error(exc) from exc
     # Releasing the kill switch is deliberate: the caller must type the mode
@@ -485,19 +557,46 @@ async def release_autotrader(request: Request) -> dict:
                 status_code=400,
                 detail={
                     "code": "CONFIRMATION_REQUIRED",
-                    "message": f"Type '{engine.mode.value}' to release the kill switch.",
+                    "message": f"Type '{mode.value}' to release the kill switch.",
                 },
             )
-        if str(supplied).strip().lower() != engine.mode.value.lower():
+        if str(supplied).strip().lower() != mode.value.lower():
             raise HTTPException(
                 status_code=400,
                 detail={
                     "code": "MODE_MISMATCH",
-                    "message": f"Mode must be '{engine.mode.value}' to release the kill switch.",
+                    "message": f"Mode must be '{mode.value}' to release the kill switch.",
                 },
             )
-    engine.release_kill_switch()
-    return {"halted": False, "mode": engine.mode.value}
+    if engine is not None:
+        try:
+            engine.release_kill_switch()
+        except BrokerError as exc:
+            raise _http_error(exc) from exc
+    else:
+        try:
+            DatabaseExecutionControl().release("global")
+        except Exception as exc:
+            logger.error(
+                "Kill switch could not be released durably",
+                extra={
+                    "event": "kill_switch_release_failed",
+                    "reason": type(exc).__name__,
+                },
+            )
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "KILL_SWITCH_NOT_RELEASED",
+                    "message": "The kill switch could not be persisted as released.",
+                },
+            ) from exc
+    metrics.increment("kill_switch_released")
+    return {
+        "halted": False,
+        "mode": mode.value,
+        "kill_switch": _kill_switch_snapshot(),
+    }
 
 
 @router.post("/protect")

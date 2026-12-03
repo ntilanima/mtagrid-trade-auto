@@ -277,7 +277,11 @@ profitability.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/health` | status, safety mode, database, provider |
+| GET | `/livez`, `/healthz` | liveness probes (public) |
+| GET | `/ready` | readiness: database, market data, kill switch, authorisation (public) |
+| GET | `/metrics` | process counters and safety gauges |
+| GET | `/health` | status, safety mode, database, provider (public) |
+| GET | `/api/status` | consolidated safety posture for the dashboard and ops |
 | GET | `/api/meta` | instruments, timeframes, safety payload |
 | GET | `/api/candles` | stored candles with source and quality metadata |
 | POST | `/api/market-data/sync` | incremental fetch/upsert |
@@ -299,6 +303,10 @@ profitability.
 
 Blocked paths (`/orders`, `/execute`, `/live`, `/funding`, `/withdraw`, …) always return
 HTTP 403 with code `EXECUTION_UNAVAILABLE`.
+
+When `API_AUTH_ENABLED=true`, every `/api` route and every control action needs
+`X-API-Key` (or `Authorization: Bearer`). The probes above and `/static/*` stay
+public: they carry booleans and static assets, never account data.
 
 ---
 
@@ -333,11 +341,17 @@ source .venv/bin/activate
 pytest
 ```
 
-The suite covers indicator reference values and warm-up behaviour, no-look-ahead
-guarantees, data-quality detection, storage source-mixing protection, sizing maths,
-every risk-gate rule, backtest determinism and conservative fills, PAPER labelling,
-API behaviour and the safety invariants (unsafe config rejection, blocked execution
-paths, secret redaction, advisory-only AI).
+372 tests. They cover indicator reference values and warm-up behaviour,
+no-look-ahead guarantees, data-quality detection, storage source-mixing
+protection and concurrent-sync safety, sizing maths, every risk-gate rule
+(daily/weekly/drawdown/streak/concentration/freshness), backtest determinism and
+conservative fills, PAPER labelling, API behaviour, authentication, rate
+limiting, security headers, readiness/metrics, notifications, durable execution
+control, and the twelve mandatory safety guarantees (live trading impossible,
+global/cTrader execution gates, simulation-only MT5, no duplicate orders, no
+blind retry after a timeout, mandatory stop loss, excessive-risk rejection,
+stale-data rejection, idempotent replay, no credential fallback, restart
+recovery).
 
 ---
 
@@ -361,13 +375,43 @@ paths, secret redaction, advisory-only AI).
   reconciliation, which means a bot started mid-day only counts what happened
   after it started; a submission is refused while no baseline exists. See
   [docs/EXECUTION.md](docs/EXECUTION.md#realised-pnl-and-the-daily-loss-limit).
-* No authentication is included; run locally or put it behind an authenticated proxy.
+* Authentication is an API key (`API_AUTH_ENABLED`/`API_KEY`), mandatory when
+  `APP_ENV=staging|production`; there is no per-user identity yet. See
+  [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md).
+* Swap/overnight financing and slippage are not modelled in the paper or
+  backtest ledger; margin is reported but not a trade precondition.
 * Position sizing uses static conversion rates for KES accounts rather than live rates.
 * Public holidays are reported as data gaps (weekends are excluded).
 
 ---
 
-## 13. Disclaimer
+## 13. Security, operations and audits
+
+| Document | Contents |
+| --- | --- |
+| [docs/PRODUCTION_READINESS_AUDIT.md](docs/PRODUCTION_READINESS_AUDIT.md) | findings register, verified capabilities, blockers, final classification |
+| [docs/PRODUCTION_REMEDIATION_REPORT.md](docs/PRODUCTION_REMEDIATION_REPORT.md) | every fix, file list, migration, dependencies, test results, outstanding risks |
+| [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) | trust boundaries, authentication, the seven execution controls, fail-closed behaviour, known gaps |
+| [docs/TRADING_RISK_POLICY.md](docs/TRADING_RISK_POLICY.md) | every money limit the code enforces, sizing maths, kill-switch semantics |
+| [docs/BROKER_ADAPTER_STATUS.md](docs/BROKER_ADAPTER_STATUS.md) | per-broker capability matrix, what is simulated vs verified |
+| [docs/BACKTEST_VALIDATION.md](docs/BACKTEST_VALIDATION.md) | what the backtester guarantees, its limitations, and what would be required before any profitability claim |
+| [docs/DEPLOYMENT_GUIDE.md](docs/DEPLOYMENT_GUIDE.md) | Ubuntu VPS, Docker Compose, TLS, firewall, backups, upgrades |
+| [docs/OPERATIONS_RUNBOOK.md](docs/OPERATIONS_RUNBOOK.md) | daily checks, emergency stop, triage, restore, incidents |
+
+Operational quick reference:
+
+```bash
+scripts/healthcheck.sh http://127.0.0.1:8000   # liveness, readiness, posture
+scripts/backup_db.sh                            # backup before any migration
+scripts/restore_db.sh --verify <backup>         # integrity check only
+```
+
+Deployment manifests: `Dockerfile`, `docker-compose.prod.yml`, `deploy/nginx.conf`.
+Dependencies are pinned in `requirements.lock`; `requirements.txt` keeps human-readable ranges.
+
+---
+
+## 14. Disclaimer
 
 MtaaGrid Auto is educational and research software. It does not provide financial advice,
 does not guarantee profitability and must not be used to route real orders. Trading FX

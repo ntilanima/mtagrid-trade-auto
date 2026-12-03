@@ -1,0 +1,189 @@
+"""Out-of-band notifications (Telegram), monitoring only.
+
+Design rules:
+
+* **Disabled by default.**  Nothing is sent unless ``TELEGRAM_BOT_TOKEN`` and
+  ``TELEGRAM_CHAT_ID`` are both set, so a fresh checkout cannot spam anyone.
+* **Monitoring only.**  There is no inbound command path: this module can only
+  send text, never receive, and it has no connection to the execution layer.
+  A Telegram message can never open, close or resize anything.
+* **Never throws.**  Notification failures are logged at WARNING and swallowed;
+  an unreachable chat must not break a trading decision or an HTTP request.
+* **Never leaks a secret.**  Messages pass through the same redaction filter as
+  logs, and the bot token is only ever placed in the request URL.
+* **Rate limited.**  At most ``max_per_minute`` messages are sent; the rest are
+  counted and dropped.  A flapping connection must not become a spam loop.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from collections import deque
+from typing import Any, Callable
+
+import httpx
+
+from app.config import Settings, settings
+from app.observability.logging import scrub_text
+
+__all__ = [
+    "EVENTS",
+    "Notifier",
+    "get_notifier",
+    "notify",
+    "reset_notifier",
+]
+
+logger = logging.getLogger(__name__)
+
+#: Every event the platform emits.  Kept explicit so the documented contract
+#: and the code cannot drift apart.
+EVENTS = (
+    "bot_started",
+    "bot_stopped",
+    "market_data_failure",
+    "broker_connection_failure",
+    "signal_generated",
+    "risk_rejected",
+    "paper_trade_opened",
+    "paper_trade_closed",
+    "daily_summary",
+    "drawdown_warning",
+    "kill_switch",
+    "system_exception",
+)
+
+
+class Notifier:
+    """Sends monitoring messages, or quietly does nothing when unconfigured."""
+
+    def __init__(
+        self,
+        config: Settings | None = None,
+        *,
+        sender: Callable[[str, str], bool] | None = None,
+        max_per_minute: int = 20,
+        timeout_seconds: float = 5.0,
+    ) -> None:
+        self.config = config or settings
+        self._sender = sender or self._send_telegram
+        self._limit = max(1, max_per_minute)
+        self._window: deque[float] = deque()
+        self._lock = threading.Lock()
+        self._timeout = timeout_seconds
+        self.sent = 0
+        self.suppressed = 0
+        self.failures = 0
+
+    @property
+    def enabled(self) -> bool:
+        return bool(
+            self.config.telegram_bot_token.get_secret_value()
+            and self.config.telegram_chat_id
+        )
+
+    def _rate_limited(self) -> bool:
+        now = time.monotonic()
+        cutoff = now - 60.0
+        with self._lock:
+            while self._window and self._window[0] <= cutoff:
+                self._window.popleft()
+            if len(self._window) >= self._limit:
+                self.suppressed += 1
+                return True
+            self._window.append(now)
+            return False
+
+    def _send_telegram(self, text: str, chat_id: str) -> bool:
+        token = self.config.telegram_bot_token.get_secret_value()
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        with httpx.Client(timeout=self._timeout) as client:
+            response = client.post(
+                url,
+                json={
+                    "chat_id": chat_id,
+                    "text": text,
+                    "disable_web_page_preview": True,
+                },
+            )
+        return response.status_code < 300
+
+    def send(self, event: str, message: str, **fields: Any) -> bool:
+        """Send one event.  Returns ``True`` only when it was delivered."""
+
+        if not self.enabled:
+            return False
+        if self._rate_limited():
+            logger.warning(
+                "Notification suppressed by rate limit",
+                extra={"event": "notification_suppressed", "reason": event},
+            )
+            return False
+
+        details = " ".join(
+            f"{key}={value}" for key, value in fields.items() if value is not None
+        )
+        text = scrub_text(f"[MtaaGrid Auto] {event}\n{message}")
+        if details:
+            text += f"\n{scrub_text(details)}"
+        try:
+            delivered = bool(self._sender(text, self.config.telegram_chat_id))
+        except Exception as exc:  # never propagate: notifications are optional
+            self.failures += 1
+            logger.warning(
+                "Notification delivery failed",
+                extra={
+                    "event": "notification_failed",
+                    "reason": type(exc).__name__,
+                },
+            )
+            return False
+        if delivered:
+            self.sent += 1
+        else:
+            self.failures += 1
+        return delivered
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "channel": "telegram" if self.enabled else "none",
+            "monitoring_only": True,
+            "sent": self.sent,
+            "suppressed": self.suppressed,
+            "failures": self.failures,
+            "events": list(EVENTS),
+        }
+
+
+_NOTIFIER: Notifier | None = None
+_NOTIFIER_LOCK = threading.Lock()
+
+
+def get_notifier(config: Settings | None = None) -> Notifier:
+    global _NOTIFIER
+    with _NOTIFIER_LOCK:
+        if _NOTIFIER is None:
+            _NOTIFIER = Notifier(config)
+        return _NOTIFIER
+
+
+def reset_notifier(notifier: Notifier | None = None) -> None:
+    """Replace the process notifier.  Tests use this to inject a fake sender."""
+
+    global _NOTIFIER
+    with _NOTIFIER_LOCK:
+        _NOTIFIER = notifier
+
+
+def notify(event: str, message: str, **fields: Any) -> bool:
+    """Fire-and-forget notification on the shared notifier."""
+
+    if event not in EVENTS:  # a typo must not silently create a new channel
+        logger.warning(
+            "Unknown notification event",
+            extra={"event": "notification_unknown", "reason": event},
+        )
+    return get_notifier().send(event, message, **fields)

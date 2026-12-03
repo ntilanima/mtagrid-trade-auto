@@ -1,0 +1,228 @@
+"""Operational endpoints: readiness, metrics and a consolidated status view.
+
+Everything here is read-only and inexpensive: no broker connection is opened,
+no market data is fetched, and no secret is returned.  ``/health`` (in
+``app.main``) answers "is the process up?"; ``/ready`` answers "can it safely do
+useful work?"; ``/api/status`` is the one call an operator or the dashboard can
+use to see the safety posture at a glance.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, Depends, Response
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+from app.config import settings
+from app.db.database import SessionLocal, engine, get_db
+from app.execution.authorisation import ExecutionAuthorisation
+from app.execution.control import DatabaseExecutionControl
+from app.market_data.service import MarketDataService
+from app.observability import metrics
+from app.observability.notifications import get_notifier
+from app.paper.service import PaperTradingService
+from app.safety import safety_status
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(tags=["system"])
+
+
+def _database_ok() -> tuple[bool, str]:
+    try:
+        with engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+        return True, "ok"
+    except Exception as exc:  # pragma: no cover - infrastructure failure
+        return False, type(exc).__name__
+
+
+def _execution_authorisation() -> dict:
+    authorisation = ExecutionAuthorisation.from_settings(settings)
+    return {
+        "mode": "live" if authorisation.live_allowed else "demo",
+        "real_money_authorised": authorisation.live_allowed,
+        "simulated_only": not authorisation.broker_order_capable,
+        "all_adapters_simulated": authorisation.simulated_only,
+        **authorisation.describe(),
+    }
+
+
+def _kill_switch_state() -> dict:
+    try:
+        record = DatabaseExecutionControl().load()
+    except Exception as exc:  # fail closed in the report too
+        return {
+            "available": False,
+            "halted": True,
+            "reason": "CONTROL_STATE_UNAVAILABLE",
+            "detail": type(exc).__name__,
+        }
+    return {
+        "available": True,
+        "halted": record.halted,
+        "reason": record.halt_reason,
+        "halted_at": None if record.halted_at is None else record.halted_at.isoformat(),
+        "trades_today": record.trades_today,
+        "day": None if record.day is None else record.day.isoformat(),
+    }
+
+
+def _market_data_state(db: Session) -> dict:
+    service = MarketDataService(db, settings)
+    provider = service.health()
+    symbol = settings.default_symbol
+    timeframe = settings.default_timeframe
+    latest = service.latest_timestamp(symbol, timeframe)
+    age_minutes: float | None = None
+    if latest is not None:
+        current = datetime.now(timezone.utc)
+        if latest.tzinfo is None:  # pragma: no cover - defensive
+            latest = latest.replace(tzinfo=timezone.utc)
+        age_minutes = round((current - latest).total_seconds() / 60.0, 1)
+    limit = settings.max_bar_age_minutes(timeframe)
+    return {
+        "provider": provider,
+        "symbol": symbol,
+        "timeframe": timeframe,
+        "latest_bar": None if latest is None else latest.isoformat(),
+        "age_minutes": age_minutes,
+        "max_age_minutes": limit,
+        "fresh": age_minutes is not None and age_minutes <= limit,
+        "synthetic": bool(provider.get("simulated")),
+    }
+
+
+@router.get("/ready", tags=["system"])
+def ready(response: Response) -> dict:
+    """Readiness probe: can this process serve safe, correct work?"""
+
+    database_ok, database_detail = _database_ok()
+    checks: dict[str, dict] = {
+        "database": {"ok": database_ok, "detail": database_detail},
+    }
+    db = SessionLocal()
+    try:
+        try:
+            market = _market_data_state(db)
+            checks["market_data"] = {
+                "ok": market["fresh"] or market["synthetic"],
+                "detail": (
+                    "synthetic feed (explicitly simulated)"
+                    if market["synthetic"]
+                    else f"newest {market['timeframe']} bar is {market['age_minutes']}m old"
+                ),
+            }
+        except Exception as exc:  # pragma: no cover - provider failure
+            market = None
+            checks["market_data"] = {"ok": False, "detail": type(exc).__name__}
+    finally:
+        db.close()
+
+    control = _kill_switch_state()
+    checks["kill_switch"] = {
+        "ok": control["available"],
+        "detail": f"halted: {control['reason']}" if control["halted"] else "released",
+    }
+    authorisation = _execution_authorisation()
+    checks["execution_authorisation"] = {
+        "ok": True,
+        "detail": (
+            "LIVE TRADING AUTHORISED"
+            if authorisation["real_money_authorised"]
+            else "live trading locked; demo/paper only"
+        ),
+    }
+
+    is_ready = database_ok and checks["kill_switch"]["ok"]
+    if not is_ready:
+        response.status_code = 503
+    metrics.gauge("ready", 1 if is_ready else 0)
+    if not is_ready:
+        logger.error("Readiness check failed", extra={"event": "readiness_failed"})
+    return {
+        "ready": is_ready,
+        "status": "ready" if is_ready else "degraded",
+        "environment": settings.app_env,
+        "mode": settings.trading_mode,
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "checks": checks,
+        "authorisation": authorisation,
+        "kill_switch": control,
+        "market_data": market,
+    }
+
+
+@router.get("/metrics", tags=["system"])
+def metrics_endpoint() -> dict:
+    """Process counters and gauges (no identifiers, no balances)."""
+
+    snapshot = metrics.snapshot()
+    control = _kill_switch_state()
+    snapshot["gauges"]["kill_switch_halted"] = 1 if control["halted"] else 0
+    snapshot["gauges"]["kill_switch_available"] = 1 if control["available"] else 0
+    snapshot["gauges"]["live_trading_authorised"] = (
+        1 if _execution_authorisation()["real_money_authorised"] else 0
+    )
+    return snapshot
+
+
+@router.get("/api/status", tags=["system"])
+def status_summary(db: Session = Depends(get_db)) -> dict:
+    """One read-only view of the safety posture, for the dashboard and ops."""
+
+    database_ok, database_detail = _database_ok()
+    market = _market_data_state(db)
+    control = _kill_switch_state()
+    authorisation = _execution_authorisation()
+
+    paper_summary: dict
+    try:
+        paper = PaperTradingService(db, settings)
+        account = paper.account_summary()
+        week_pnl, peak_equity, streak = paper._risk_history(paper.get_account())
+        paper_summary = {
+            "available": True,
+            "account": account,
+            "week_realised_pnl": week_pnl,
+            "peak_equity": peak_equity,
+            "consecutive_losses": streak,
+        }
+    except Exception as exc:  # pragma: no cover - schema not ready
+        paper_summary = {"available": False, "detail": type(exc).__name__}
+
+    return {
+        "app": settings.app_name,
+        "version": settings.app_version,
+        "environment": settings.app_env,
+        "trading_mode": settings.trading_mode,
+        "safety": safety_status(settings),
+        "live_trading": {
+            "authorised": authorisation["real_money_authorised"],
+            "acknowledgement_ok": authorisation["acknowledgement_ok"],
+            "environment": authorisation["environment"],
+            "notice": (
+                "Live trading is locked. No request or dashboard control can "
+                "authorise a real-money order in this deployment."
+                if not authorisation["real_money_authorised"]
+                else "LIVE TRADING IS AUTHORISED by operator configuration."
+            ),
+        },
+        "execution": authorisation,
+        "kill_switch": control,
+        "market_data": market,
+        "risk_policy": settings.risk_policy,
+        "paper": paper_summary,
+        "database": {"ok": database_ok, "detail": database_detail},
+        "notifications": get_notifier().status(),
+        "security": {
+            "api_auth_enabled": settings.api_auth_enabled,
+            "rate_limit_enabled": settings.rate_limit_enabled,
+            "security_headers_enabled": settings.security_headers_enabled,
+            "docs_available": settings.docs_available,
+        },
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+    }

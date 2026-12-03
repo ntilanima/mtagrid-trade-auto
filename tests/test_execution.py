@@ -327,22 +327,19 @@ def test_hybrid_routing_sends_to_the_primary_only():
 
 
 def test_dual_execution_is_opt_in():
+    # One process, one configuration: the engine and both adapters read the same
+    # settings, which is what a real deployment does.  cTrader additionally
+    # needs its own orders-scope approval.
     config = make_config(
         broker_routing="hybrid",
         hybrid_primary="mt5",
         hybrid_dual_execution=True,
+        ctrader_execution_enabled=True,
+        ctrader_api_approved=True,
     )
     adapters = {
         "mt5": MT5Adapter(config),
-        "ctrader": CTraderExecutionAdapter(
-            make_config(
-                ctrader_execution_enabled=True,
-                ctrader_api_approved=True,
-                broker_routing="hybrid",
-                hybrid_primary="mt5",
-                hybrid_dual_execution=True,
-            )
-        ),
+        "ctrader": CTraderExecutionAdapter(config),
     }
     engine = make_engine(config, adapters=adapters)
     report = engine.submit(make_signal())
