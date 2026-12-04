@@ -1,0 +1,396 @@
+"""One engine's tick: paper mode, gate path, containment and blocking."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from datetime import datetime, timezone
+
+import pytest
+
+from app.accounts import AccountService
+from app.broker.base import BrokerAdapter
+from app.broker.models import (
+    AccountInfo,
+    Environment,
+    InstrumentSpec,
+    OrderRequest,
+    OrderResult,
+    OrderSide,
+    OrderStatus,
+    Position,
+    Quote,
+)
+from app.config import Settings
+from app.engines.service import EngineService
+from app.engines.worker import EngineWorker
+from app.execution.account_engine import AccountExecutionEngine
+from app.execution.control import InMemoryExecutionControl
+from app.execution.state import InMemoryExecutionStore
+from app.strategies.base import Strategy, TradeSignal
+
+SYMBOL = "EURUSD"
+
+
+def settings(**overrides) -> Settings:
+    values = dict(_env_file=None, max_spread_pips=2.0, min_reward_risk=1.5)
+    values.update(overrides)
+    return Settings(**values)
+
+
+def rows(count: int = 12) -> list[dict]:
+    start = datetime(2026, 1, 5, tzinfo=timezone.utc).timestamp()
+    return [
+        {
+            "timestamp": datetime.fromtimestamp(start + index * 3600, tz=timezone.utc),
+            "open": 1.1 + index * 0.0001,
+            "high": 1.1005 + index * 0.0001,
+            "low": 1.0995 + index * 0.0001,
+            "close": 1.1 + index * 0.0001,
+            "volume": 100 + index,
+        }
+        for index in range(count)
+    ]
+
+
+def signal(*, direction: str = "BUY") -> TradeSignal:
+    return TradeSignal(
+        strategy="fake",
+        symbol=SYMBOL,
+        timeframe="H1",
+        direction=direction,
+        bar_time=datetime(2026, 1, 5, 10, tzinfo=timezone.utc),
+        entry_price=1.1,
+        stop_price=1.095 if direction == "BUY" else 1.105,
+        target_price=1.11 if direction == "BUY" else 1.09,
+        atr=0.0012,
+        rsi=57.0,
+        adx=28.0,
+    )
+
+
+class FakeStrategy(Strategy):
+    name = "fake"
+    required_history = 5
+
+    def __init__(self, result: TradeSignal | None = None) -> None:
+        self.result = result if result is not None else signal()
+        self.prepares = 0
+        self.evaluations = 0
+
+    def prepare(self, frame):
+        self.prepares += 1
+        return frame
+
+    def evaluate(self, prepared, index: int = -1):
+        self.evaluations += 1
+        return self.result
+
+
+
+class FakeAdapter(BrokerAdapter):
+    name = "mt5"
+
+    def __init__(self) -> None:
+        self.connected = False
+        self.submitted: list[OrderRequest] = []
+        self.disconnects = 0
+        self.position_rows: list[Position] = []
+        self.history: list = []
+        self.history_error: Exception | None = None
+
+    @property
+    def environment(self) -> Environment:
+        return Environment.DEMO
+
+    @property
+    def is_connected(self) -> bool:
+        return self.connected
+
+    def connect(self) -> AccountInfo:
+        self.connected = True
+        return self.account_info()
+
+    def disconnect(self) -> None:
+        self.connected = False
+        self.disconnects += 1
+
+    def account_info(self) -> AccountInfo:
+        return AccountInfo(
+            broker="mt5",
+            account_id="1234567",
+            currency="USD",
+            balance=10_000.0,
+            equity=10_000.0,
+            environment=Environment.DEMO,
+            is_demo=True,
+        )
+
+    def instruments(self) -> dict[str, InstrumentSpec]:
+        return {
+            SYMBOL: InstrumentSpec(
+                broker="mt5",
+                symbol=SYMBOL,
+                broker_symbol=SYMBOL,
+                digits=5,
+                pip_size=0.0001,
+                contract_size=100_000.0,
+                volume_min=0.01,
+                volume_max=50.0,
+                volume_step=0.01,
+            )
+        }
+
+    def quotes(self, symbols: Sequence[str]) -> dict[str, Quote]:
+        return {SYMBOL: Quote(symbol=SYMBOL, bid=1.09995, ask=1.10005)}
+
+    def positions(self) -> list[Position]:
+        return list(self.position_rows)
+
+    def pending_orders(self) -> list:
+        return []
+
+    def trade_history(self, days: int = 7):
+        if self.history_error is not None:
+            raise self.history_error
+        return list(self.history)
+
+    def _submit(self, request: OrderRequest) -> OrderResult:
+        self.submitted.append(request)
+        return OrderResult(
+            broker="mt5",
+            client_order_id=request.client_order_id,
+            status=OrderStatus.FILLED,
+            accepted=True,
+            broker_order_id="9001",
+            filled_volume=request.volume,
+        )
+
+    def modify_position(self, position_id, *, stop_price=None, target_price=None):
+        raise NotImplementedError
+
+    def close_position(self, position_id, volume=None):
+        raise NotImplementedError
+
+    def cancel_order(self, order_id):
+        raise NotImplementedError
+
+    def order_result(self, client_order_id):
+        return None
+
+
+def _engine(mode: str = "demo", name: str = "Worker account") -> dict:
+    accounts = AccountService()
+    account = accounts.create_account(
+        {
+            "name": name,
+            "broker": "mt5",
+            "environment": "demo",
+            "execution_mode": mode,
+            "symbols": [SYMBOL],
+            "timeframes": ["H1"],
+        }
+    )
+    engine = accounts.register_engine(account["id"])
+    return {"engine": EngineService().get(engine["engine_id"]), "account": account}
+
+
+def _worker(
+    bundle: dict,
+    *,
+    adapter=None,
+    execution=None,
+    market_data=None,
+    strategy=None,
+    session_check=None,
+) -> EngineWorker:
+    return EngineWorker(
+        engine=bundle["engine"],
+        account=bundle["account"],
+        strategy=strategy or FakeStrategy(),
+        market_data=market_data or (lambda symbol, timeframe, limit: rows()),
+        service=EngineService(),
+        adapter=adapter,
+        execution=execution,
+        config=settings(),
+        session_check=session_check,
+    )
+
+
+def test_paper_mode_records_the_signal_without_an_order(clean_db):
+    bundle = _engine(mode="paper")
+    worker = _worker(bundle)
+
+    startup = worker.startup()
+    result = worker.tick()
+
+    assert startup["entries_blocked"] is False
+    assert result["signals"] == 1
+    assert result["outcomes"][0]["status"] == "paper"
+    assert result["outcomes"][0]["code"] == "PAPER_SIGNAL"
+    assert result["submitted"] == 0
+    record = EngineService().get(bundle["engine"]["engine_id"])
+    assert record["ticks"] == 1
+    assert record["last_market_data_at"]
+    assert record["orders_submitted"] == 0
+
+
+def test_demo_mode_submits_through_the_gate(clean_db):
+    bundle = _engine(mode="demo")
+    adapter = FakeAdapter()
+    execution = AccountExecutionEngine(
+        adapter,
+        bundle["account"]["id"],
+        store=InMemoryExecutionStore(),
+        control=InMemoryExecutionControl(),
+        config=settings(),
+    )
+    worker = _worker(bundle, adapter=adapter, execution=execution)
+
+    worker.startup()
+    result = worker.tick()
+
+    assert result["submitted"] == 1
+    assert result["outcomes"][0]["status"] == "filled"
+    assert len(adapter.submitted) == 1
+    record = EngineService().get(bundle["engine"]["engine_id"])
+    assert record["orders_submitted"] == 1
+    assert record["last_execution_at"]
+
+
+def test_an_unprotected_position_blocks_new_entries(clean_db):
+    bundle = _engine(mode="demo")
+    adapter = FakeAdapter()
+    adapter.position_rows = [
+        Position(
+            broker="mt5",
+            position_id="555",
+            symbol=SYMBOL,
+            side=OrderSide.BUY,
+            volume=0.1,
+            entry_price=1.1,
+        )
+    ]
+    execution = AccountExecutionEngine(
+        adapter,
+        bundle["account"]["id"],
+        store=InMemoryExecutionStore(),
+        control=InMemoryExecutionControl(),
+        config=settings(),
+    )
+    worker = _worker(bundle, adapter=adapter, execution=execution)
+
+    startup = worker.startup()
+    result = worker.tick()
+
+    assert startup["entries_blocked"] is True
+    assert "without a stop" in startup["reconcile_status"]
+    assert result["outcomes"][0]["status"] == "blocked"
+    assert result["outcomes"][0]["code"] == "ENTRIES_BLOCKED"
+    assert adapter.submitted == []
+
+
+def test_a_protected_position_allows_entries_and_reports_risk(clean_db):
+    bundle = _engine(mode="demo")
+    adapter = FakeAdapter()
+    adapter.position_rows = [
+        Position(
+            broker="mt5",
+            position_id="555",
+            symbol=SYMBOL,
+            side=OrderSide.BUY,
+            volume=0.1,
+            entry_price=1.1,
+            stop_price=1.095,
+        )
+    ]
+    execution = AccountExecutionEngine(
+        adapter,
+        bundle["account"]["id"],
+        store=InMemoryExecutionStore(),
+        control=InMemoryExecutionControl(),
+        config=settings(),
+    )
+    worker = _worker(bundle, adapter=adapter, execution=execution)
+
+    startup = worker.startup()
+
+    assert startup["entries_blocked"] is False
+    assert "risk" in startup["reconcile_status"]
+
+
+def test_not_enough_history_is_a_note_not_a_signal(clean_db):
+    bundle = _engine(mode="paper")
+    worker = _worker(bundle, market_data=lambda s, t, l: rows(2))
+
+    worker.startup()
+    result = worker.tick()
+
+    assert any("NOT_ENOUGH_HISTORY" in note for note in result["notes"])
+    assert result["signals"] == 0
+
+
+def test_a_market_data_failure_is_contained(clean_db):
+    bundle = _engine(mode="paper")
+
+    def boom(symbol, timeframe, limit):
+        raise RuntimeError("provider down")
+
+    worker = _worker(bundle, market_data=boom)
+    worker.startup()
+    result = worker.tick()
+
+    assert any("DATA_ERROR" in note for note in result["notes"])
+    assert result["signals"] == 0
+
+
+def test_the_session_filter_blocks_entries(clean_db):
+    bundle = _engine(mode="paper")
+    worker = _worker(bundle, session_check=lambda: (False, "weekend"))
+
+    worker.startup()
+    result = worker.tick()
+
+    assert result["outcomes"][0]["status"] == "blocked"
+    assert result["outcomes"][0]["code"] == "SESSION"
+
+
+def test_unknown_realised_pnl_blocks_a_demo_entry(clean_db):
+    bundle = _engine(mode="demo")
+    adapter = FakeAdapter()
+    adapter.history_error = RuntimeError("history unavailable")
+    execution = AccountExecutionEngine(
+        adapter,
+        bundle["account"]["id"],
+        store=InMemoryExecutionStore(),
+        control=InMemoryExecutionControl(),
+        config=settings(),
+    )
+    worker = _worker(bundle, adapter=adapter, execution=execution)
+
+    worker.startup()
+    result = worker.tick()
+
+    assert result["outcomes"][0]["code"] == "PNL_UNKNOWN"
+    assert adapter.submitted == []
+
+
+def test_no_instruments_is_reported(clean_db):
+    bundle = _engine(mode="paper")
+    bundle["engine"]["symbols"] = []
+    worker = _worker(bundle)
+
+    worker.startup()
+    result = worker.tick()
+
+    assert any("NO_INSTRUMENTS" in note for note in result["notes"])
+
+
+def test_shutdown_closes_the_session_and_no_position(clean_db):
+    bundle = _engine(mode="demo")
+    adapter = FakeAdapter()
+    worker = _worker(bundle, adapter=adapter)
+    worker.startup()
+
+    worker.shutdown()
+
+    assert adapter.disconnects == 1

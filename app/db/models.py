@@ -674,6 +674,50 @@ class TradingEngineRecord(Base):
         DateTime(timezone=True), nullable=True
     )
     error_state: Mapped[str] = mapped_column(String(200), default="")
+
+    # --- supervision (M4) ---------------------------------------------
+    #: What the operator asked for. ``state`` is what the process is doing; the
+    #: two are separate so a crash can be told apart from a deliberate stop.
+    desired_state: Mapped[str] = mapped_column(
+        String(16), default="STOPPED", server_default="STOPPED", index=True
+    )
+    #: ``host:pid`` of the process that currently owns this engine. A record with
+    #: another owner is not ours to run.
+    owner: Mapped[str] = mapped_column(
+        String(96), default="", server_default="", index=True
+    )
+    pause_reason: Mapped[str] = mapped_column(
+        String(200), default="", server_default=""
+    )
+    started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    stopped_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_tick_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    ticks: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    orders_submitted: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0"
+    )
+    orders_rejected: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0"
+    )
+    last_error: Mapped[str] = mapped_column(
+        String(240), default="", server_default=""
+    )
+    reconcile_status: Mapped[str] = mapped_column(
+        String(240), default="", server_default=""
+    )
+    reconciled_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    peak_equity: Mapped[float | None] = mapped_column(Float, nullable=True)
+    interval_seconds: Mapped[int] = mapped_column(
+        Integer, default=60, server_default="60"
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utc_now
     )

@@ -20,6 +20,7 @@ from app.api import (
     routes_connections,
     routes_ctrader,
     routes_ctrader_oauth,
+    routes_engines,
     routes_market,
     routes_paper,
     routes_research,
@@ -98,9 +99,21 @@ def create_app() -> FastAPI:
         from app.execution.scheduler import scheduler as autotrade_scheduler
 
         await autotrade_scheduler.start()
+        # M4: recover engines left running by a previous process.  They are
+        # marked stopped -- a restart never silently re-arms trading.
+        from app.engines.supervisor import supervisor as engine_supervisor
+
+        recovered = engine_supervisor.service.recover()
+        if recovered:
+            logger.warning(
+                "Engines left running by a previous process were closed: %s",
+                ", ".join(recovered),
+                extra={"event": "engines_recovered", "count": len(recovered)},
+            )
         try:
             yield
         finally:
+            engine_supervisor.shutdown()
             await autotrade_scheduler.stop()
             notify(
                 "bot_stopped",
@@ -181,6 +194,7 @@ def create_app() -> FastAPI:
     application.include_router(routes_autotrader.router)
     application.include_router(routes_ctrader.router)
     application.include_router(routes_ctrader_oauth.router)
+    application.include_router(routes_engines.router)
 
     @application.get("/livez", tags=["system"])
     def liveness() -> dict:

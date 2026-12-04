@@ -42,7 +42,7 @@ def test_alembic_upgrade_head_creates_the_m1_tables(tmp_path, monkeypatch):
             revision = connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
-        assert revision == "0011"
+        assert revision == "0012"
         columns = {col["name"] for col in inspect(engine).get_columns("trading_accounts")}
         assert {
             "owner_scope",
@@ -57,6 +57,23 @@ def test_alembic_upgrade_head_creates_the_m1_tables(tmp_path, monkeypatch):
         for table in ("tracked_positions", "execution_records", "execution_events"):
             names = {col["name"] for col in inspect(engine).get_columns(table)}
             assert "account_id" in names, table
+        # M4 made the registered engine a supervised one.
+        engine_columns = {
+            col["name"] for col in inspect(engine).get_columns("trading_engine_records")
+        }
+        assert {
+            "desired_state",
+            "owner",
+            "last_tick_at",
+            "ticks",
+            "orders_submitted",
+            "orders_rejected",
+            "last_error",
+            "reconcile_status",
+            "reconciled_at",
+            "peak_equity",
+            "interval_seconds",
+        } <= engine_columns
     finally:
         engine.dispose()
 
@@ -71,6 +88,10 @@ def test_migration_chain_ends_at_the_latest_revision():
     m2 = import_module("migrations.versions.0011_account_snapshots")
     assert m2.revision == "0011"
     assert m2.down_revision == "0010"
+
+    m4 = import_module("migrations.versions.0012_engine_supervision")
+    assert m4.revision == "0012"
+    assert m4.down_revision == "0011"
 
 
 def test_no_route_exposes_a_forbidden_path():

@@ -1,0 +1,304 @@
+"""One account's trading loop body.
+
+A worker is deliberately boring: it evaluates the newest closed bar for each
+configured symbol/timeframe, and then either submits through the shared gate or
+records that the signal was paper-only.  All the interesting safety lives in
+:mod:`app.risk.gate`, :mod:`app.execution.account_engine` and the supervisor;
+this class only decides *when* to ask.
+
+``entries_blocked`` is set at startup when the broker holds a position without a
+stop, or one the instrument table cannot price.  A blocked engine still ticks (so
+heartbeats and market data stay live) but refuses new entries, and says why.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Callable, Mapping
+
+import pandas as pd
+
+from app.broker.base import BrokerAdapter
+from app.broker.errors import BrokerError
+from app.config import Settings, settings
+from app.engines.context import build_context, summarise_positions
+from app.engines.service import EngineService
+from app.execution.account_engine import AccountExecutionEngine
+from app.market_data.base import CANDLE_COLUMNS
+from app.risk.gate import evaluate_signal
+from app.strategies.base import Strategy, TradeSignal
+
+__all__ = ["EngineWorker", "frame_from_rows"]
+
+logger = logging.getLogger(__name__)
+
+FrameBuilder = Callable[[list[dict[str, Any]]], pd.DataFrame]
+
+
+def frame_from_rows(rows: Any) -> pd.DataFrame:
+    """Normalise broker candles into the frame the strategy expects."""
+
+    frame = pd.DataFrame(list(rows or []))
+    if frame.empty:
+        return pd.DataFrame(columns=CANDLE_COLUMNS)
+    for column in CANDLE_COLUMNS:
+        if column not in frame.columns:
+            frame[column] = 0.0 if column != "timestamp" else pd.Timestamp.utcnow()
+    frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True)
+    for column in ("open", "high", "low", "close", "volume"):
+        frame[column] = pd.to_numeric(frame[column], errors="coerce").astype(float)
+    frame = frame.dropna(subset=["open", "high", "low", "close"])
+    return frame.sort_values("timestamp").reset_index(drop=True)
+
+
+@dataclass
+class TickSummary:
+    engine_id: str
+    ticks: int = 0
+    signals: int = 0
+    outcomes: list[dict[str, Any]] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    market_data: bool = False
+    submitted: int = 0
+    rejected: int = 0
+    equity: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "engine_id": self.engine_id,
+            "ticks": self.ticks,
+            "signals": self.signals,
+            "outcomes": self.outcomes,
+            "notes": self.notes,
+            "market_data": self.market_data,
+            "submitted": self.submitted,
+            "rejected": self.rejected,
+            "equity": self.equity,
+        }
+
+
+class EngineWorker:
+    """Evaluate signals for exactly one account."""
+
+    def __init__(
+        self,
+        *,
+        engine: Mapping[str, Any],
+        account: Mapping[str, Any],
+        strategy: Strategy,
+        market_data: Callable[[str, str, int], Any],
+        service: EngineService,
+        adapter: BrokerAdapter | None = None,
+        execution: AccountExecutionEngine | None = None,
+        snapshot: Callable[[], Mapping[str, Any]] | None = None,
+        config: Settings | None = None,
+        history_limit: int = 400,
+        session_check: Callable[[], tuple[bool, str]] | None = None,
+    ) -> None:
+        self.engine = dict(engine)
+        self.account = dict(account)
+        self.engine_id = str(engine.get("engine_id") or "")
+        self.account_id = str(account.get("id") or "")
+        self.strategy = strategy
+        self.market_data = market_data
+        self.service = service
+        self.adapter = adapter
+        self.execution = execution
+        self.snapshot = snapshot
+        self.config = config or settings
+        self.history_limit = int(history_limit)
+        self.session_check = session_check
+
+        self.symbols = [str(item).upper() for item in engine.get("symbols") or []]
+        self.timeframes = [str(item).upper() for item in engine.get("timeframes") or []]
+        self.mode = str(account.get("execution_mode") or "disabled")
+        self.entries_blocked = False
+        self.block_reason = ""
+        self.peak_equity: float | None = engine.get("peak_equity")
+        self.started = False
+
+    # --- lifecycle -----------------------------------------------------
+    def startup(self) -> dict[str, Any]:
+        """Connect, reconcile the book, and decide whether entries are allowed."""
+
+        if self.adapter is not None and not self.adapter.is_connected:
+            self.adapter.connect()
+        positions = []
+        equity: float | None = None
+        if self.adapter is not None:
+            positions = self.adapter.positions()
+            equity = self.adapter.account_info().equity
+        elif self.snapshot is not None:
+            # Paper mode: read the book without an execution adapter.
+            payload = self.snapshot()
+            equity = payload.get("equity")
+        summary = summarise_positions(positions, self.config)
+        reasons: list[str] = []
+        if summary["unprotected"]:
+            reasons.append(
+                f"{len(summary['unprotected'])} position(s) without a stop"
+            )
+        if summary["unpriced"]:
+            reasons.append(f"{len(summary['unpriced'])} position(s) that cannot be priced")
+        self.entries_blocked = bool(reasons)
+        self.block_reason = "; ".join(reasons)
+        status = (
+            f"reconciled: {summary['open_positions']} open position(s), "
+            f"risk {summary['open_risk_amount']:.2f}; "
+            + (self.block_reason if self.entries_blocked else "entries allowed")
+        )
+        self.service.record_reconcile(self.engine_id, status)
+        if equity is not None:
+            self.peak_equity = self.service.record_peak(self.engine_id, equity)
+        self.started = True
+        logger.info(
+            "Engine worker started",
+            extra={
+                "event": "engine_worker_started",
+                "engine": self.engine_id,
+                "account": self.account_id,
+                "mode": self.mode,
+                "entries_blocked": self.entries_blocked,
+            },
+        )
+        return {
+            "engine_id": self.engine_id,
+            "started": True,
+            "mode": self.mode,
+            "entries_blocked": self.entries_blocked,
+            "block_reason": self.block_reason,
+            "reconcile_status": status,
+            "equity": equity,
+            "positions": summary["open_positions"],
+        }
+
+    def shutdown(self) -> None:
+        if self.adapter is not None:
+            try:
+                self.adapter.disconnect()
+            except Exception:  # noqa: BLE001 - teardown is best effort
+                logger.debug(
+                    "Engine adapter disconnect failed",
+                    extra={"event": "engine_disconnect_failed", "engine": self.engine_id},
+                )
+        self.started = False
+
+    # --- the loop body -------------------------------------------------
+    def tick(self) -> dict[str, Any]:
+        """One evaluation pass.  Raises only for a programming error."""
+
+        summary = TickSummary(engine_id=self.engine_id)
+        if not self.started:
+            self.startup()
+        if not self.symbols or not self.timeframes:
+            summary.notes.append("NO_INSTRUMENTS: the engine has no symbol/timeframe")
+            self.service.heartbeat(self.engine_id, tick=True)
+            return summary.to_dict()
+
+        for symbol in self.symbols:
+            for timeframe in self.timeframes:
+                self._evaluate(symbol, timeframe, summary)
+
+        self.service.heartbeat(
+            self.engine_id,
+            tick=True,
+            market_data=summary.market_data,
+            executed=summary.submitted > 0,
+        )
+        self.service.bump_orders(
+            self.engine_id, submitted=summary.submitted, rejected=summary.rejected
+        )
+        return summary.to_dict()
+
+    def _evaluate(self, symbol: str, timeframe: str, summary: TickSummary) -> None:
+        try:
+            rows = self.market_data(symbol, timeframe, self.history_limit)
+        except BrokerError as exc:
+            summary.notes.append(f"{symbol} {timeframe}: DATA_UNAVAILABLE ({exc.code})")
+            return
+        except Exception as exc:  # noqa: BLE001 - a provider failure is data, not a crash
+            summary.notes.append(
+                f"{symbol} {timeframe}: DATA_ERROR ({type(exc).__name__})"
+            )
+            return
+        frame = frame_from_rows(rows)
+        if len(frame) < getattr(self.strategy, "required_history", 1):
+            summary.notes.append(f"{symbol} {timeframe}: NOT_ENOUGH_HISTORY")
+            return
+        summary.market_data = True
+        prepared = self.strategy.prepare(frame)
+        signal = self.strategy.evaluate(prepared, len(prepared) - 1)
+        summary.ticks += 1
+        if signal is None:
+            return
+        summary.signals += 1
+        summary.outcomes.append(self._act(signal, symbol, timeframe, summary))
+
+    def _act(
+        self,
+        signal: TradeSignal,
+        symbol: str,
+        timeframe: str,
+        summary: TickSummary,
+    ) -> dict[str, Any]:
+        base = {
+            "symbol": symbol,
+            "timeframe": timeframe,
+            "signal": signal.to_dict(),
+        }
+        if self.session_check is not None:
+            allowed, reason = self.session_check()
+            if not allowed:
+                return {**base, "status": "blocked", "code": "SESSION", "message": reason}
+        if self.entries_blocked:
+            return {
+                **base,
+                "status": "blocked",
+                "code": "ENTRIES_BLOCKED",
+                "message": self.block_reason,
+            }
+
+        if self.mode != "demo" or self.execution is None or self.adapter is None:
+            # Paper mode: the signal is recorded, no broker order is created.
+            return {
+                **base,
+                "status": "paper",
+                "code": "PAPER_SIGNAL",
+                "message": (
+                    "execution_mode is paper: the signal was recorded and no order "
+                    "was submitted"
+                ),
+            }
+
+        quote = self.adapter.quote(symbol)
+        context, facts = build_context(
+            self.adapter,
+            symbol=symbol,
+            spread_pips=quote.spread_pips(self.adapter.instrument(symbol)),
+            peak_equity=self.peak_equity,
+            config=self.config,
+        )
+        summary.equity = facts["equity"]
+        if facts["equity"]:
+            self.peak_equity = self.service.record_peak(self.engine_id, facts["equity"])
+        if not facts.get("history_available", True):
+            return {
+                **base,
+                "status": "blocked",
+                "code": "PNL_UNKNOWN",
+                "message": (
+                    "realised P&L could not be read, so the daily and weekly loss "
+                    "limits cannot be checked"
+                ),
+            }
+
+        outcome = self.execution.execute(
+            signal, context=context, timeframe=timeframe
+        )
+        if outcome.order_submitted:
+            summary.submitted += 1
+        elif outcome.status == "rejected":
+            summary.rejected += 1
+        return {**base, **outcome.to_dict()}

@@ -66,6 +66,9 @@ class LedgerEntry:
     client_order_id: str
     broker: str
     symbol: str
+    #: The trading account this order belongs to. ``None`` for rows written
+    #: before accounts existed; the per-account engine always sets it.
+    account_id: str | None = None
     status: str = OrderStatus.SUBMITTED.value
     signal_id: str = ""
     side: str = ""
@@ -129,12 +132,14 @@ class LedgerEntry:
         *,
         broker: str,
         mode: str,
+        account_id: str | None = None,
     ) -> "LedgerEntry":
         now = datetime.now(timezone.utc)
         return cls(
             client_order_id=request.client_order_id,
             broker=broker,
             symbol=request.symbol,
+            account_id=account_id,
             signal_id=request.signal_id,
             side=request.side.value,
             order_type=request.order_type.value,
@@ -301,6 +306,7 @@ def _to_entry(record: ExecutionRecord) -> LedgerEntry:
         client_order_id=record.client_order_id,
         broker=record.broker,
         symbol=record.symbol,
+        account_id=getattr(record, "account_id", None),
         status=record.status,
         signal_id=record.signal_id,
         side=record.side,
@@ -339,6 +345,7 @@ class DatabaseExecutionStore(ExecutionStore):
                 ExecutionRecord(
                     client_order_id=entry.client_order_id,
                     broker=entry.broker,
+                    account_id=entry.account_id,
                     signal_id=entry.signal_id,
                     symbol=entry.symbol,
                     side=entry.side,

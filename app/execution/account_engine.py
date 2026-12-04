@@ -1,0 +1,244 @@
+"""Per-account order submission, reusing the shared risk gate and ledger.
+
+M2/M3 gave each account its own adapter.  This is the piece that turns a
+strategy signal into an order *for that account* without inventing a second risk
+engine:
+
+1. :func:`app.risk.gate.evaluate_signal` is applied to a context built from the
+   account's own broker data;
+2. the request gets a deterministic ``client_order_id`` (account + symbol +
+   timeframe + bar time + strategy), so re-evaluating the same bar cannot submit
+   twice;
+3. the ledger row is reserved **before** the broker is called, and carries the
+   account id;
+4. only then is the adapter asked to submit.
+
+Nothing here can be switched on by a signal: the adapter was already built
+inside the execution-layer gates, the durable kill switch is checked on every
+call, and paper-mode engines never reach this class.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any
+
+from app.broker.base import BrokerAdapter
+from app.broker.errors import BrokerError
+from app.broker.models import (
+    OrderRequest,
+    OrderResult,
+    OrderSide,
+    OrderStatus,
+    OrderType,
+)
+from app.config import Settings, settings
+from app.execution.control import GLOBAL_SCOPE, DatabaseExecutionControl
+from app.execution.state import DatabaseExecutionStore, LedgerEntry
+from app.risk.gate import RiskContext, RiskDecision, evaluate_signal
+from app.strategies.base import TradeSignal
+
+__all__ = ["AccountExecutionEngine", "ExecutionOutcome"]
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ExecutionOutcome:
+    """One attempt to act on a signal, with the reason it ended that way."""
+
+    status: str
+    code: str = ""
+    message: str = ""
+    client_order_id: str = ""
+    decision: RiskDecision | None = None
+    order_result: OrderResult | None = None
+
+    @property
+    def order_submitted(self) -> bool:
+        return self.status in ("submitted", "filled", "placed")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "code": self.code,
+            "message": self.message,
+            "client_order_id": self.client_order_id,
+            "decision": None if self.decision is None else self.decision.to_dict(),
+            "order": None if self.order_result is None else self.order_result.to_dict(),
+        }
+
+
+def deterministic_client_order_id(
+    *, account_id: str, signal: TradeSignal, timeframe: str, strategy: str
+) -> str:
+    """Stable id for one bar's signal on one account.
+
+    ``TradeSignal`` carries the bar time, so a second tick on the same closed
+    bar produces the same id and the ledger refuses the duplicate.
+    """
+
+    bar = getattr(signal, "bar_time", None) or getattr(signal, "timestamp", None)
+    token = "|".join(
+        [
+            account_id[:8],
+            strategy,
+            signal.symbol,
+            (timeframe or "").upper(),
+            str(getattr(signal, "direction", "")),
+            bar.isoformat() if isinstance(bar, datetime) else str(bar or ""),
+        ]
+    )
+    return "eng-" + hashlib.sha256(token.encode("utf-8")).hexdigest()[:32]
+
+
+class AccountExecutionEngine:
+    """Submit one account's orders through the shared gate and ledger."""
+
+    def __init__(
+        self,
+        adapter: BrokerAdapter,
+        account_id: str,
+        *,
+        store: DatabaseExecutionStore | None = None,
+        control: DatabaseExecutionControl | None = None,
+        config: Settings | None = None,
+        strategy: str = "ema_trend",
+    ) -> None:
+        self.adapter = adapter
+        self.account_id = account_id
+        self.store = store or DatabaseExecutionStore()
+        self.control = control or DatabaseExecutionControl()
+        self.config = config or settings
+        self.strategy = strategy
+        self.submissions = 0
+
+    # --- guards --------------------------------------------------------
+    def _kill_switch_reason(self) -> str | None:
+        try:
+            record = self.control.load(GLOBAL_SCOPE)
+        except Exception as exc:  # noqa: BLE001 - unknown state is halted
+            logger.error(
+                "Kill switch state could not be read",
+                extra={"event": "kill_switch_unavailable", "reason": type(exc).__name__},
+            )
+            return "CONTROL_STATE_UNAVAILABLE"
+        if record.halted:
+            return record.halt_reason or "halted"
+        return None
+
+    # --- execution -----------------------------------------------------
+    def execute(
+        self,
+        signal: TradeSignal,
+        *,
+        context: RiskContext,
+        timeframe: str,
+    ) -> ExecutionOutcome:
+        """Gate, reserve, submit, record.  Never raises for a broker refusal."""
+
+        halted = self._kill_switch_reason()
+        if halted is not None:
+            return ExecutionOutcome(
+                status="blocked", code="KILL_SWITCH", message=halted
+            )
+
+        decision = evaluate_signal(signal, context, self.config)
+        if not decision.approved:
+            return ExecutionOutcome(
+                status="blocked",
+                code=decision.display_code,
+                message="; ".join(decision.reasons) or "the risk gate refused the signal",
+                decision=decision,
+            )
+
+        reference = signal.entry_price
+        if reference is None or reference <= 0:  # pragma: no cover - defensive
+            return ExecutionOutcome(
+                status="blocked", code="NO_REFERENCE_PRICE", message="no entry price"
+            )
+        side = OrderSide.BUY if signal.direction.upper() == "BUY" else OrderSide.SELL
+        client_order_id = deterministic_client_order_id(
+            account_id=self.account_id,
+            signal=signal,
+            timeframe=timeframe,
+            strategy=self.strategy,
+        )
+        try:
+            request = OrderRequest(
+                client_order_id=client_order_id,
+                signal_id=f"{signal.symbol}-{timeframe}-{getattr(signal, 'bar_time', '')}",
+                symbol=signal.symbol,
+                side=side,
+                volume=decision.lots,
+                stop_price=signal.stop_price,
+                target_price=signal.target_price,
+                order_type=OrderType.MARKET,
+                reference_price=reference,
+                strategy=self.strategy,
+            )
+        except ValueError as exc:
+            return ExecutionOutcome(
+                status="blocked",
+                code="INVALID_ORDER",
+                message=str(exc),
+                decision=decision,
+            )
+
+        entry = LedgerEntry.from_request(
+            request, broker=self.adapter.name, mode="demo", account_id=self.account_id
+        )
+        if not self.store.reserve(entry):
+            return ExecutionOutcome(
+                status="duplicate",
+                code="DUPLICATE_ORDER",
+                message="this bar's signal was already reserved for this account",
+                client_order_id=client_order_id,
+                decision=decision,
+            )
+
+        try:
+            result = self.adapter.submit_order(request)
+        except BrokerError as exc:
+            # The broker refused before any fill could exist.  The ledger keeps
+            # the refusal so the same bar is not retried automatically.
+            self.store.update(
+                entry.with_result(
+                    OrderResult(
+                        broker=self.adapter.name,
+                        client_order_id=client_order_id,
+                        status=OrderStatus.REJECTED,
+                        accepted=False,
+                        code=getattr(exc, "code", type(exc).__name__),
+                        message=str(exc),
+                    )
+                )
+            )
+            return ExecutionOutcome(
+                status="rejected",
+                code=getattr(exc, "code", type(exc).__name__),
+                message=str(exc),
+                client_order_id=client_order_id,
+                decision=decision,
+            )
+
+        self.store.update(entry.with_result(result))
+        self.submissions += 1
+        status = (
+            "filled"
+            if result.status.value == "filled"
+            else "placed"
+            if result.accepted
+            else "rejected"
+        )
+        return ExecutionOutcome(
+            status=status,
+            code=result.code,
+            message=result.message,
+            client_order_id=client_order_id,
+            decision=decision,
+            order_result=result,
+        )

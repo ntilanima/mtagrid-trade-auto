@@ -202,6 +202,19 @@ export const endpoints = {
   registerEngine: (id) => api.post(`/api/accounts/${id}/engine`, {}),
   accountEngine: (id) => api.get(`/api/accounts/${id}/engine`),
   engines: () => api.get('/api/accounts/engines'),
+
+  // --- engine supervision (M4) -------------------------------------------
+  engineStatus: () => api.get('/api/engines'),
+  engine: (engineId) => api.get(`/api/engines/${engineId}`),
+  startEngine: (engineId) => api.post(`/api/engines/${engineId}/start`, {}),
+  pauseEngine: (engineId) => api.post(`/api/engines/${engineId}/pause`, {}),
+  resumeEngine: (engineId) => api.post(`/api/engines/${engineId}/resume`, {}),
+  stopEngine: (engineId, reason) =>
+    api.post(`/api/engines/${engineId}/stop`, { reason: reason || 'operator' }),
+  restartEngine: (engineId) => api.post(`/api/engines/${engineId}/restart`, {}),
+  reconcileEngine: (engineId) => api.post(`/api/engines/${engineId}/reconcile`, {}),
+  emergencyStopEngines: (reason) =>
+    api.post('/api/engines/emergency-stop', { reason: reason || 'operator emergency stop' }),
   connections: () => api.get('/api/broker-connections'),
   createConnection: (payload) => api.post('/api/broker-connections', payload),
 

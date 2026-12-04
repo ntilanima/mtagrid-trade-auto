@@ -347,6 +347,8 @@ function AccountDetail({ account, options, onChanged, notify }) {
 
       <CredentialForm account={account} options={options} onSaved={onChanged} notify={notify} />
 
+      <EngineControlPanel account={account} notify={notify} onChanged={onChanged} />
+
       <BrokerSessionPanel account={account} notify={notify} onChanged={onChanged} />
 
       <Card className="p-4 space-y-2">
@@ -372,6 +374,164 @@ function AccountDetail({ account, options, onChanged, notify }) {
         </div>
       </Card>
     </div>
+  );
+}
+
+
+/**
+ * Trading-engine control for one account.
+ *
+ * Every button maps to a durable state transition on the server, and the text
+ * next to them says what the action does *not* do: stopping an engine closes its
+ * broker session, never its positions. The panel polls the supervisor view so a
+ * crashed or stale engine is visible without a refresh.
+ */
+function EngineControlPanel({ account, notify, onChanged }) {
+  const status = useApi(() => endpoints.engineStatus(), [account.id], { pollMs: 5000 });
+  const [busy, setBusy] = useState(null);
+  const [confirmStop, setConfirmStop] = useState(false);
+
+  const engines = status.data?.engines || [];
+  const engine = engines.find((item) => item.account_id === account.id) || account.engine || null;
+
+  const act = async (kind, action) => {
+    setBusy(kind);
+    try {
+      const payload = await action();
+      notify?.(payload?.note || `${kind} accepted`, 'success');
+      await status.refresh();
+      await onChanged?.();
+    } catch (error) {
+      notify?.(error.message || 'The control request was refused', 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  if (!engine) {
+    return (
+      <Card className="p-4 space-y-2">
+        <h3 className="text-sm font-semibold">Trading engine</h3>
+        <p className="text-[11px] text-zinc-400">
+          No engine is registered for this account. Register one above to start, pause and monitor an
+          independent worker for it.
+        </p>
+      </Card>
+    );
+  }
+
+  const state = engine.state || 'STOPPED';
+  const variant =
+    state === 'RUNNING' ? 'success' : state === 'ERROR' ? 'danger' : state === 'PAUSED' ? 'warning' : 'neutral';
+  const active = ['STARTING', 'RUNNING', 'PAUSED', 'STOPPING', 'RECOVERING'].includes(state);
+  const lastError = engine.last_error || engine.error_state || '';
+
+  return (
+    <Card className="p-4 space-y-3">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div>
+          <h3 className="text-sm font-semibold">Trading engine</h3>
+          <p className="text-[11px] text-zinc-400 font-mono">
+            {engine.engine_id} · owner {engine.owner || 'none'} · every {engine.interval_seconds || 60}s
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Badge variant={variant}>{state}</Badge>
+          <Badge variant={engine.desired_state === 'RUNNING' ? 'purple' : 'neutral'}>
+            WANT {engine.desired_state || 'STOPPED'}
+          </Badge>
+          {engine.stale ? <Badge variant="danger">NO HEARTBEAT</Badge> : null}
+          <Badge variant={engine.thread_alive ? 'success' : 'neutral'}>
+            {engine.thread_alive ? 'WORKER LIVE' : 'NO WORKER'}
+          </Badge>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] font-mono">
+        <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">ticks {engine.ticks || 0}</div>
+        <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">orders {engine.orders_submitted || 0}</div>
+        <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">rejected {engine.orders_rejected || 0}</div>
+        <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">
+          beat {engine.heartbeat_at ? timestamp(engine.heartbeat_at) : '—'}
+        </div>
+      </div>
+
+      <p className="text-[11px] text-zinc-400">
+        {engine.reconcile_status || 'No reconciliation has run yet.'}
+      </p>
+      {lastError ? (
+        <p className="text-[11px] text-rose-300 font-mono break-words">last error: {lastError}</p>
+      ) : null}
+
+      <div className="flex flex-wrap items-center gap-2">
+        <Button
+          variant="secondary"
+          disabled={busy !== null || active || account.execution_mode === 'disabled'}
+          onClick={() => act('start', () => endpoints.startEngine(engine.engine_id))}
+        >
+          Start
+        </Button>
+        <Button
+          variant="secondary"
+          disabled={busy !== null || state !== 'RUNNING'}
+          onClick={() => act('pause', () => endpoints.pauseEngine(engine.engine_id))}
+        >
+          Pause
+        </Button>
+        <Button
+          variant="secondary"
+          disabled={busy !== null || state !== 'PAUSED'}
+          onClick={() => act('resume', () => endpoints.resumeEngine(engine.engine_id))}
+        >
+          Resume
+        </Button>
+        <Button
+          variant="secondary"
+          disabled={busy !== null || state === 'STOPPED'}
+          onClick={() => act('restart', () => endpoints.restartEngine(engine.engine_id))}
+        >
+          Restart
+        </Button>
+        <Button
+          variant="secondary"
+          disabled={busy !== null || !engine.thread_alive}
+          onClick={() => act('reconcile', () => endpoints.reconcileEngine(engine.engine_id))}
+        >
+          Reconcile
+        </Button>
+        {confirmStop ? (
+          <div className="flex items-center gap-1.5">
+            <Button
+              variant="ghost"
+              disabled={busy !== null}
+              onClick={async () => {
+                await act('stop', () => endpoints.stopEngine(engine.engine_id, 'operator'));
+                setConfirmStop(false);
+              }}
+            >
+              Confirm stop
+            </Button>
+            <Button variant="ghost" disabled={busy !== null} onClick={() => setConfirmStop(false)}>
+              Cancel
+            </Button>
+          </div>
+        ) : (
+          <Button
+            variant="ghost"
+            disabled={busy !== null || state === 'STOPPED'}
+            onClick={() => setConfirmStop(true)}
+          >
+            Stop engine
+          </Button>
+        )}
+      </div>
+      <p className="text-[11px] text-zinc-500">
+        Stopping closes this engine's broker session and stops new entries. It never closes a position the
+        broker holds. An engine left running by a restart is reported as stopped and must be started again by
+        hand.
+      </p>
+      <ErrorNote error={status.error} onRetry={status.refresh} />
+    </Card>
   );
 }
 
@@ -768,6 +928,7 @@ export default function AccountRegistryPanel({ notify }) {
   const options = useApi(() => endpoints.accountOptions(), []);
   const connections = useApi(() => endpoints.connections(), [], { pollMs: 60000 });
   const [selectedId, setSelectedId] = useState(null);
+  const [emergency, setEmergency] = useState({ confirming: false, busy: false });
 
   const list = accounts.data?.accounts || [];
   const summary = accounts.data?.summary || {};
@@ -795,6 +956,55 @@ export default function AccountRegistryPanel({ notify }) {
         <Button variant="secondary" onClick={refreshAll} disabled={accounts.loading}>
           <RefreshCw className={`w-3.5 h-3.5 ${accounts.loading ? 'animate-spin' : ''}`} /> Refresh
         </Button>
+      </Card>
+
+      <Card className="p-3.5 flex flex-wrap items-start justify-between gap-2 border border-rose-900/40">
+        <div className="space-y-1 max-w-xl">
+          <h3 className="text-sm font-semibold flex items-center gap-2">
+            <ShieldAlert className="w-4 h-4 text-rose-300" /> Emergency stop
+          </h3>
+          <p className="text-[11px] text-zinc-400">
+            Halts the durable kill switch and stops every engine in this deployment. Open positions stay with the
+            broker and are reported, never closed, by this action. Releasing the halt is a separate, deliberate step
+            in the safety panel.
+          </p>
+        </div>
+        {emergency.confirming ? (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              variant="danger"
+              disabled={emergency.busy}
+              onClick={async () => {
+                setEmergency({ confirming: true, busy: true });
+                try {
+                  const result = await endpoints.emergencyStopEngines('operator emergency stop');
+                  notify?.(
+                    `Kill switch ${result.halted ? 'halted' : 'NOT halted'} · ${result.stopped.length} engine(s) stopped`,
+                    result.halted ? 'success' : 'error'
+                  );
+                  await refreshAll();
+                } catch (error) {
+                  notify?.(error.message || 'The emergency stop was refused', 'error');
+                } finally {
+                  setEmergency({ confirming: false, busy: false });
+                }
+              }}
+            >
+              {emergency.busy ? 'Stopping…' : 'Confirm emergency stop'}
+            </Button>
+            <Button
+              variant="ghost"
+              disabled={emergency.busy}
+              onClick={() => setEmergency({ confirming: false, busy: false })}
+            >
+              Cancel
+            </Button>
+          </div>
+        ) : (
+          <Button variant="ghost" onClick={() => setEmergency({ confirming: true, busy: false })}>
+            Emergency stop all engines
+          </Button>
+        )}
       </Card>
 
       <Callout tone="info" title="What this registry does and does not do">

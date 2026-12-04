@@ -75,7 +75,7 @@ preceded this work.
   request with an actor and a timestamp. Activation stays refused while
   `LIVE_TRADING_ENABLED` is false; the UI reports the request, not a capability.
 * **Engines** — `POST /api/accounts/{id}/engine` registers the account's single
-  engine (state `STOPPED`). Supervision arrives in M4.
+  engine (state `STOPPED`).
 * **cTrader OAuth (M2)** — `GET /api/ctrader/oauth/authorisation` returns the
 documented authorisation URL plus a short-lived state; `POST /api/ctrader/oauth/token`
 exchanges the code, stores the encrypted token pair on *that* account and verifies the
@@ -93,6 +93,15 @@ position reports a P&L.
   `MT5_GATEWAY_NOT_CONFIGURED` instead of inventing a balance. Execution for one
   account is available through `app/broker/mt5_account.py` inside the existing
   gates; M4 wires one adapter per engine.
+* **Engine supervision (M4)** — `GET /api/engines` lists every engine with its
+  durable state, owner, heartbeat and counters; `POST /api/engines/{id}/start|
+  pause|resume|stop|restart|reconcile` controls one account's worker, and
+  `POST /api/engines/emergency-stop` halts the durable kill switch and stops them
+  all. Each worker runs its own loop over the account's own session, applies the
+  shared risk gate against that account's broker facts, and reserves a
+  deterministic `client_order_id` before the adapter is called. A restart never
+  re-arms trading: engines left running are reported `STOPPED`. Isolation is one
+  thread per engine today; process-per-engine is M7 (see `docs/M4_PLAN.md`).
 * **Console** — Settings → *Account registry* and *Configuration centre*.
 
 Set the credential key before storing secrets:
