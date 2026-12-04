@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 from sqlalchemy.orm import Session
 
@@ -40,6 +41,15 @@ class Explanation:
     observations: list[str]
     data_source: str = "unknown"
     is_synthetic: bool = False
+    #: Provenance and freshness travel with the note: a reader has to be able to
+    #: tell an unverified feed or a stale bar from a current, verified one.
+    provider: str = "unknown"
+    provider_verified: bool | None = None
+    stale: bool | None = None
+    bar_age_minutes: float | None = None
+    max_age_minutes: float | None = None
+    bars: int = 0
+    generated_at: str = ""
     advisory_only: bool = True
     can_execute: bool = False
     can_approve_trades: bool = False
@@ -62,6 +72,13 @@ class Explanation:
             "disclaimer": self.disclaimer,
             "data_source": self.data_source,
             "is_synthetic": self.is_synthetic,
+            "provider": self.provider,
+            "provider_verified": self.provider_verified,
+            "stale": self.stale,
+            "bar_age_minutes": self.bar_age_minutes,
+            "max_age_minutes": self.max_age_minutes,
+            "bars": self.bars,
+            "generated_at": self.generated_at,
         }
 
 
@@ -161,4 +178,14 @@ class MarketExplainer:
         )
         explanation.data_source = bundle.source
         explanation.is_synthetic = bundle.is_synthetic
+        # Provenance and freshness come from the same bundle the numbers did, so
+        # the note cannot describe a feed it did not read.
+        meta = bundle.meta()
+        explanation.provider = str(meta.get("provider") or "unknown")
+        explanation.provider_verified = meta.get("provider_verified")
+        explanation.stale = meta.get("stale")
+        explanation.bar_age_minutes = meta.get("data_age_minutes")
+        explanation.max_age_minutes = meta.get("max_age_minutes")
+        explanation.bars = int(meta.get("rows") or 0)
+        explanation.generated_at = datetime.now(timezone.utc).isoformat()
         return explanation.to_dict()

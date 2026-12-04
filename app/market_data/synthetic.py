@@ -24,6 +24,7 @@ from app.market_data.instruments import (
     normalise_symbol,
     normalise_timeframe,
 )
+from app.market_data.quality import session_open_mask
 
 ANCHOR = datetime(2024, 1, 1, tzinfo=timezone.utc)
 
@@ -61,7 +62,11 @@ def _timeline(timeframe: str, end: datetime) -> pd.DatetimeIndex:
         floored = total - (total % minutes)
         end = end.replace(hour=floored // 60, minute=floored % 60)
     index = pd.date_range(ANCHOR, end, freq=f"{minutes}min", tz="UTC", inclusive="left")
-    return index[index.dayofweek < 5]
+    #: The same FX-week window the quality report uses: bars exist from Sunday
+    #: evening to Friday evening and nowhere else. A plain weekday filter would
+    #: invent Friday-night bars and omit the Sunday open, which then showed up
+    #: as "missing bars" in the report.
+    return index[session_open_mask(index)]
 
 
 def generate_synthetic_candles(

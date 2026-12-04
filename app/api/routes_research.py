@@ -20,10 +20,16 @@ from app.db.models import BacktestRun, BacktestTrade, PaperAccount, SignalRecord
 from app.market_data.service import MarketDataError, MarketDataService
 from app.risk.gate import STATUS_BLOCKED as BLOCKED
 from app.risk.gate import STATUS_NO_SIGNAL as NO_SIGNAL
+from app.indicators.technical import SR_LOOKBACK
+from app.market_data.instruments import get_instrument
 from app.services.analysis import AnalysisService, indicator_snapshot
 from app.strategies import STRATEGIES, get_strategy
 
 router = APIRouter(prefix="/api", tags=["research"])
+
+#: Bars of indicator series returned for charting. The route also reports how
+#: many it returned, so a consumer never has to guess which number is which.
+SERIES_TAIL = 200
 
 
 @router.post("/analysis/scan")
@@ -86,7 +92,7 @@ def indicators(
 
     strategy = get_strategy()
     prepared = strategy.prepare(bundle.frame)
-    tail = prepared.tail(200)
+    tail = prepared.tail(SERIES_TAIL)
     series = [
         {
             "timestamp": row.timestamp.isoformat(),
@@ -104,10 +110,55 @@ def indicators(
         }
         for row in tail.itertuples(index=False)
     ]
+    snapshot = indicator_snapshot(prepared)
+    close = snapshot.get("close")
+    spec = get_instrument(symbol)
+
+    def level(price_value: float | None, kind: str) -> dict:
+        """A level with its basis and distance, never a trade instruction.
+
+        The console used to draw these as STOP and TARGET, which they are not:
+        a swing pivot says where price turned before, not where an order should
+        end.
+        """
+
+        basis = (
+            f"nearest confirmed swing pivot {kind} "
+            f"({SR_LOOKBACK}-bar window, confirmed {SR_LOOKBACK} bars later)"
+        )
+        if price_value is None or not close:
+            return {"price": None, "basis": basis, "distance": None,
+                    "distance_pct": None, "pips": None, "side": None}
+        distance = round(float(price_value) - float(close), 6)
+        return {
+            "price": round(float(price_value), 6),
+            "basis": basis,
+            "distance": distance,
+            "distance_pct": round(distance / float(close) * 100.0, 3),
+            "pips": (
+                round(abs(distance) / spec.pip_size, 1) if spec.pip_size else None
+            ),
+            "side": "below" if distance < 0 else "above",
+        }
+
     return {
         **bundle.meta(),
-        "indicators": indicator_snapshot(prepared),
+        "indicators": snapshot,
+        #: The bar the snapshot was taken from; a tile with no as-of is
+        #: indistinguishable from a stale one.
+        "indicator_as_of": snapshot.get("bar_time"),
+        "levels": {
+            "support": level(snapshot.get("support"), "low"),
+            "resistance": level(snapshot.get("resistance"), "high"),
+        },
         "series": series,
+        "series_returned": len(series),
+        "series_limit": SERIES_TAIL,
+        #: Read-only by construction: this route has no side, size or price
+        #: parameter, so the flags can be asserted rather than assumed.
+        "read_only": True,
+        "advisory_only": True,
+        "can_trade": False,
     }
 
 

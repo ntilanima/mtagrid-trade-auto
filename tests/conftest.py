@@ -47,6 +47,11 @@ os.environ.update(
         # a local .env that enables demo order submission must not change what
         # the suite asserts.  Tests that need it turn it on explicitly.
         "CTRADER_DEMO_AUTOTRADE_ENABLED": "false",
+        # The loop is pinned off for the same reason: enabling it in a local
+        # .env must not start a background cycle during a test run, and the
+        # settings validator refuses scheduler-on with the driver off.
+        "AUTOTRADE_SCHEDULER_ENABLED": "false",
+        "AUTOTRADE_INTERVAL_SECONDS": "60",
         "CTRADER_TRANSPORT_ENABLED": "false",
         # Authentication is exercised by dedicated tests that enable it with
         # monkeypatch; the general suite runs unauthenticated, as a local

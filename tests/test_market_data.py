@@ -11,7 +11,9 @@ from app.market_data.instruments import SUPPORTED_SYMBOLS, SUPPORTED_TIMEFRAMES
 from app.market_data.quality import (
     find_missing,
     normalise_candles,
+    expected_timestamps,
     quality_report,
+    session_open_mask,
     validate_ohlc,
 )
 from app.market_data.storage import load_candles, upsert_candles
@@ -37,10 +39,18 @@ def test_synthetic_covers_every_symbol_and_timeframe():
             assert validate_ohlc(frame) == []
 
 
-def test_synthetic_weekends_are_excluded():
+def test_synthetic_candles_follow_the_fx_week():
+    """No bars outside the FX session, and no phantom gaps because of it."""
+
     frame = generate_synthetic_candles("EURUSD", "H1", 200, end=END)
-    assert (frame["timestamp"].dt.dayofweek < 5).all()
-    assert quality_report(frame, "H1")["missing_bars"] == 0
+    index = pd.DatetimeIndex(frame["timestamp"])
+
+    assert session_open_mask(index).all()
+    # Friday from 21:00 and the Saturday/Sunday daytime are not trading time.
+    assert not ((index.dayofweek == 4) & (index.hour >= 21)).any()
+    report = quality_report(frame, "H1")
+    assert report["missing_bars"] == 0
+    assert report["coverage_pct"] == 100.0
 
 
 def test_quality_report_detects_missing_bars():
@@ -156,3 +166,59 @@ def test_the_conflict_safe_insert_is_idempotent(session, clean_db):
     _insert_ignoring_conflicts(session, rows)  # must not raise
     session.flush()
     session.rollback()
+
+
+def test_weekend_boundaries_are_not_reported_as_missing_bars():
+    """A normal FX weekend must not look like a data defect.
+
+    The grid used to include Friday night, so every week contributed phantom
+    "missing" bars and the console showed a gap count that meant nothing.
+    """
+
+    frame = generate_synthetic_candles("EURUSD", "H1", 400, end=END)
+    report = quality_report(frame, "H1")
+
+    assert report["missing_bars"] == 0
+    assert report["coverage_pct"] == 100.0
+    assert report["session"]["weekends_excluded"] is True
+    assert report["session"]["holidays_modelled"] is False
+
+
+def test_the_expected_grid_stops_at_the_friday_close():
+    frame = generate_synthetic_candles("EURUSD", "H1", 400, end=END)
+    grid = expected_timestamps(frame, "H1")
+
+    friday_night = (grid.dayofweek == 4) & (grid.hour >= 21)
+    assert not friday_night.any()
+    assert not (grid.dayofweek == 5).any()
+    # Sunday evening is trading time.
+    assert ((grid.dayofweek == 6) & (grid.hour >= 21)).any()
+
+
+def test_coverage_cannot_exceed_one_hundred_percent():
+    """A bar outside the session must not inflate coverage."""
+
+    frame = generate_synthetic_candles("EURUSD", "H1", 120, end=END)
+    extra = frame.tail(1).copy()
+    extra["timestamp"] = pd.Timestamp("2025-05-30 22:00", tz="UTC")  # Friday night
+    stretched = pd.concat([frame, extra], ignore_index=True).sort_values("timestamp")
+
+    report = quality_report(stretched, "H1")
+
+    assert report["coverage_pct"] <= 100.0
+
+
+def test_the_expected_grid_opens_at_the_sunday_session_start():
+    """22:00 UTC is what this broker does; 21:00 produced three phantom gaps."""
+
+    from app.market_data.quality import FX_WEEK_OPEN_HOUR_UTC, FX_WEEK_CLOSE_HOUR_UTC
+
+    assert FX_WEEK_OPEN_HOUR_UTC == 22
+    assert FX_WEEK_CLOSE_HOUR_UTC == 21
+
+    frame = generate_synthetic_candles("EURUSD", "H1", 400, end=END)
+    grid = expected_timestamps(frame, "H1")
+    sunday = grid[grid.dayofweek == 6]
+
+    assert sunday.hour.min() == FX_WEEK_OPEN_HOUR_UTC
+    assert 21 not in set(sunday.hour.tolist())

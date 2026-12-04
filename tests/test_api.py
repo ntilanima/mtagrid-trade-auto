@@ -144,6 +144,78 @@ def test_ai_is_advisory_only(client):
     assert "not financial advice" in body["disclaimer"].lower()
 
 
+def test_indicators_report_provenance_freshness_and_a_read_only_contract(client):
+    """The page reads these instead of re-deriving them from a single flag."""
+
+    body = client.get(
+        "/api/analysis/indicators?symbol=EURUSD&timeframe=H1&limit=300"
+    ).json()
+
+    provenance = body["provenance"]
+    assert set(provenance) >= {
+        "source",
+        "provider",
+        "provider_verified",
+        "is_synthetic",
+        "synced",
+        "trusted",
+    }
+    # "trusted" is the conjunction, not a synonym for either half.
+    assert provenance["trusted"] == (
+        bool(provenance["provider_verified"]) and not provenance["is_synthetic"]
+    )
+
+    freshness = body["freshness"]
+    assert set(freshness) >= {
+        "age_minutes",
+        "max_age_minutes",
+        "fresh",
+        "stale",
+        "minutes_until_stale",
+    }
+
+    assert body["read_only"] is True
+    assert body["advisory_only"] is True
+    assert body["can_trade"] is False
+    assert body["series_returned"] == len(body["series"])
+    assert body["indicator_as_of"] == body["indicators"]["bar_time"]
+
+
+def test_indicator_levels_carry_a_basis_and_a_distance(client):
+    """A level must explain itself: the page used to draw these as STOP/TARGET."""
+
+    body = client.get(
+        "/api/analysis/indicators?symbol=EURUSD&timeframe=H1&limit=300"
+    ).json()
+    close = body["indicators"]["close"]
+
+    for key in ("support", "resistance"):
+        level = body["levels"][key]
+        assert "swing pivot" in level["basis"]
+        if level["price"] is None:
+            continue
+        assert level["distance"] == round(level["price"] - close, 6)
+        assert level["side"] in ("above", "below")
+
+
+def test_the_advisory_note_carries_its_own_provenance(client):
+    body = client.post(
+        "/api/ai/explain", json={"symbol": "EURUSD", "timeframe": "H1", "limit": 300}
+    ).json()
+
+    for key in (
+        "provider",
+        "provider_verified",
+        "stale",
+        "bar_age_minutes",
+        "max_age_minutes",
+        "bars",
+        "generated_at",
+    ):
+        assert key in body, key
+    assert body["bars"] > 0
+
+
 def test_execution_paths_are_blocked(client):
     for path in ("/api/orders", "/api/live/execute", "/api/paper/orders", "/api/funding"):
         response = client.get(path)
@@ -239,7 +311,13 @@ def test_backtest_respects_the_configured_risk_budget(client):
     assert metrics["risk_budget_per_trade"] == budget
     assert metrics["risk_budget_breaches"] == 0
     if metrics["largest_planned_loss"] is not None:
-        assert metrics["largest_planned_loss"] <= budget + 1e-9
+        # The budget is a percentage of *current* equity, so it grows (and
+        # shrinks) with the account: comparing the largest planned loss with the
+        # starting-balance budget asserts the wrong thing. The exact invariant
+        # is the ratio of planned loss to the budget that applied at that trade,
+        # which is what a breach is counted on.
+        assert metrics["max_planned_loss_ratio"] <= 1.0
+        assert metrics["largest_planned_loss"] <= budget * 1.5  # sanity bound
         assert metrics["max_planned_loss_ratio"] <= 1.0 + 1e-9
 
 

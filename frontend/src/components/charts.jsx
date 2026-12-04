@@ -31,9 +31,27 @@ const TOOLTIP_STYLE = {
  * SVG has no runtime charting dependency and cannot interpolate a price the
  * backend never sent.
  */
-export function CandlestickChart({ candles = [], overlays = {}, height = 260, digits = 5, entry, stop, target }) {
+/**
+ * Candles with optional overlays and horizontal levels.
+ *
+ * ``entry``/``stop``/``target`` are for a page that really is previewing an
+ * order (the trade terminal). An analysis page passes ``levels`` instead: a
+ * swing pivot is support or resistance, not a stop, and drawing it as STOP
+ * turns an observation into an instruction.
+ */
+export function CandlestickChart({
+  candles = [],
+  overlays = {},
+  height = 260,
+  digits = 5,
+  entry,
+  stop,
+  target,
+  levels = [],
+  window: windowSize = 80,
+}) {
   const [hover, setHover] = useState(null);
-  const data = candles.slice(-80);
+  const data = candles.slice(-windowSize);
 
   // A candle needs a finite open/high/low/close to be drawable.  Feeding the
   // SVG a NaN coordinate renders every <line> and <rect> invisible, which is
@@ -115,6 +133,34 @@ export function CandlestickChart({ candles = [], overlays = {}, height = 260, di
               </text>
             </g>
           ))}
+
+          {(levels || []).map((level, index) => {
+            const value = Number(level?.price);
+            if (!Number.isFinite(value)) return null;
+            const tone =
+              level.tone === 'support'
+                ? '#34D399'
+                : level.tone === 'resistance'
+                  ? '#FB7185'
+                  : '#A78BFA';
+            return (
+              <g key={`level-${level.label || index}`}>
+                <line
+                  x1="44"
+                  y1={y(value)}
+                  x2={chartRight}
+                  y2={y(value)}
+                  stroke={tone}
+                  strokeWidth="1"
+                  strokeDasharray="2 4"
+                  opacity="0.75"
+                />
+                <text x="48" y={y(value) - 3} fill={tone} fontSize="9" fontFamily="monospace">
+                  {level.label || 'LEVEL'} {fmtPrice(value, digits)}
+                </text>
+              </g>
+            );
+          })}
 
           {[entry, stop, target].map((level, index) => {
             if (!Number.isFinite(Number(level))) return null;

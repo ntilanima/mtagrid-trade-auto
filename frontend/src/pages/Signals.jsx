@@ -14,8 +14,13 @@ function gateVariant(status) {
   return 'danger';
 }
 
-export default function Signals({ meta, notify }) {
-  const [timeframe, setTimeframe] = useState(meta?.default_timeframe || 'H1');
+export default function Signals({ meta, notify, focus }) {
+  //: A handoff from another page can pre-select the symbol and timeframe, so
+  //: "open these signals" lands on the same slice the operator was reading.
+  const [timeframe, setTimeframe] = useState(
+    focus?.timeframe || meta?.default_timeframe || 'H1'
+  );
+  const [symbolFilter, setSymbolFilter] = useState(focus?.symbol || 'ALL');
   const [selected, setSelected] = useState(null);
   const [scan, setScan] = useState(null);
   const [scanning, setScanning] = useState(false);
@@ -26,9 +31,15 @@ export default function Signals({ meta, notify }) {
   const rows = signals.data?.signals || [];
 
   const filtered = useMemo(
-    () => rows.filter((row) => (filter === 'ALL' ? true : row.display_code === filter)),
-    [rows, filter]
+    () =>
+      rows.filter(
+        (row) =>
+          (filter === 'ALL' ? true : row.display_code === filter) &&
+          (symbolFilter === 'ALL' ? true : row.symbol === symbolFilter)
+      ),
+    [rows, filter, symbolFilter]
   );
+  const symbols = meta?.symbols || [];
 
   const inspected = selected || filtered[0] || rows[0] || null;
 
@@ -54,6 +65,18 @@ export default function Signals({ meta, notify }) {
         subtitle="Every evaluated setup with the risk gate's own verdict. A blocked signal is a decision, not an error."
         right={
           <>
+            <Field label="Symbol">
+              <select
+                value={symbolFilter}
+                onChange={(event) => setSymbolFilter(event.target.value)}
+                className={inputClass}
+              >
+                <option value="ALL">All symbols</option>
+                {symbols.map((item) => (
+                  <option key={item} value={item}>{item}</option>
+                ))}
+              </select>
+            </Field>
             <Field label="Scan timeframe">
               <select value={timeframe} onChange={(event) => setTimeframe(event.target.value)} className={inputClass}>
                 {TIMEFRAMES.map((item) => (

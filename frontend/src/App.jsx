@@ -125,6 +125,13 @@ const NAV_ITEMS = [
 
 export default function App() {
   const [page, setPage] = useState('overview');
+  //: Cross-page handoff ("open these signals for EURUSD H1"). Kept in one place
+  //: so a page can preselect, and cleared when navigation carries no context.
+  const [focus, setFocus] = useState(null);
+  const navigate = useCallback((next, params) => {
+    setFocus(params || null);
+    setPage(next);
+  }, []);
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [toast, setToast] = useState(null);
@@ -175,7 +182,8 @@ export default function App() {
     meta: meta.data,
     refreshStatus: status.refresh,
     notify,
-    navigate: setPage,
+    navigate,
+    focus,
     apiKeyPresent: !authRequired,
   };
 
@@ -338,7 +346,7 @@ ${accountsSummary(automation)}`}
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setPage(item.id)}
+                  onClick={() => navigate(item.id)}
                   title={collapsed ? item.label : undefined}
                   className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium ${
                     active

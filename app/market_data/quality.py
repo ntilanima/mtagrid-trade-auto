@@ -15,6 +15,17 @@ from app.market_data.instruments import (
     timeframe_minutes,
 )
 
+#: The FX week, in UTC: opens Sunday evening and closes Friday evening. Modelled
+#: explicitly because a plain weekday grid turns every normal weekend into
+#: "missing bars", which reads as a data defect it is not.
+#:
+#: 22:00 UTC is what the cTrader feed actually does (verified against 400 stored
+#: EURUSD H1 bars: the first Sunday bar is 22:00, the last Friday bar is 20:00).
+#: A broker on a different server offset would differ by an hour, which is why
+#: the report echoes these values back instead of leaving them implicit.
+FX_WEEK_OPEN_HOUR_UTC = 22
+FX_WEEK_CLOSE_HOUR_UTC = 21
+
 
 class CandleValidationError(ValueError):
     """Raised when a candle frame structurally cannot be used."""
@@ -77,8 +88,24 @@ def find_duplicates(frame: pd.DataFrame) -> list[str]:
     return [ts.isoformat() for ts in duplicates.unique()]
 
 
+def session_open_mask(index: pd.DatetimeIndex) -> np.ndarray:
+    """True where the FX week is open (UTC), so weekends are not gaps.
+
+    Friday from ``FX_WEEK_CLOSE_HOUR_UTC`` and Sunday before
+    ``FX_WEEK_OPEN_HOUR_UTC`` are closed. Public holidays are still not
+    modelled, so a holiday gap is genuinely reported as missing.
+    """
+
+    days = index.dayofweek
+    hours = index.hour
+    saturday = days == 5
+    sunday_before_open = (days == 6) & (hours < FX_WEEK_OPEN_HOUR_UTC)
+    friday_after_close = (days == 4) & (hours >= FX_WEEK_CLOSE_HOUR_UTC)
+    return ~(saturday | sunday_before_open | friday_after_close)
+
+
 def expected_timestamps(frame: pd.DataFrame, timeframe: str) -> pd.DatetimeIndex:
-    """Expected weekday bar grid between first and last candle (UTC)."""
+    """Expected bar grid inside the FX trading week (UTC)."""
 
     if frame.empty:
         return pd.DatetimeIndex([], tz="UTC")
@@ -89,7 +116,7 @@ def expected_timestamps(frame: pd.DataFrame, timeframe: str) -> pd.DatetimeIndex
         freq=f"{minutes}min",
         tz="UTC",
     )
-    return grid[grid.dayofweek < 5]
+    return grid[session_open_mask(grid)]
 
 
 def find_missing(frame: pd.DataFrame, timeframe: str) -> list[str]:
@@ -154,7 +181,11 @@ def quality_report(
     ohlc_errors = validate_ohlc(frame)
     expected = expected_timestamps(frame, timeframe)
     rows = int(len(frame))
-    coverage = round(100.0 * rows / len(expected), 2) if len(expected) else 0.0
+    #: Coverage counts bars that fall inside the session grid, so a few off-grid
+    #: bars (a broker that publishes a Friday 22:00 candle) cannot push it past
+    #: 100%.
+    inside = pd.DatetimeIndex(frame["timestamp"]).intersection(expected)
+    coverage = round(100.0 * len(inside) / len(expected), 2) if len(expected) else 0.0
 
     last = frame["timestamp"].max()
     current = now or datetime.now(timezone.utc)
@@ -165,7 +196,10 @@ def quality_report(
     if duplicates:
         issues.append(f"{len(duplicates)} duplicate timestamp(s)")
     if missing:
-        issues.append(f"{len(missing)} missing bar(s) inside the covered range")
+        issues.append(
+            f"{len(missing)} missing bar(s) inside the FX session "
+            "(public holidays are not modelled)"
+        )
     issues.extend(ohlc_errors)
 
     return {
@@ -185,6 +219,13 @@ def quality_report(
         "validation_ok": not ohlc_errors and not duplicates,
         "last_bar_age_minutes": round(age_minutes, 1),
         "holidays_not_modelled": True,
+        "session": {
+            "model": "FX week",
+            "open_sunday_utc_hour": FX_WEEK_OPEN_HOUR_UTC,
+            "close_friday_utc_hour": FX_WEEK_CLOSE_HOUR_UTC,
+            "weekends_excluded": True,
+            "holidays_modelled": False,
+        },
         "issues": issues,
     }
 

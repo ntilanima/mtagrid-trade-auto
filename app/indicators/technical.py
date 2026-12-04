@@ -180,6 +180,13 @@ def average_volume(volume: pd.Series, period: int = 20) -> pd.Series:
     return volume.rolling(period, min_periods=period).mean()
 
 
+#: Lookback of the swing-pivot window used for support/resistance: the extreme
+#: of a ``2*lookback+1`` bar centred window, confirmed ``lookback`` bars later so
+#: the level exists without look-ahead. Exported so a consumer can state the
+#: basis instead of presenting a level as self-evident.
+SR_LOOKBACK = 20
+
+
 def support_resistance(
     frame: pd.DataFrame, lookback: int = 20
 ) -> pd.DataFrame:
@@ -225,7 +232,7 @@ def add_indicators(frame: pd.DataFrame, config: dict | None = None) -> pd.DataFr
         "bb_std": 2.0,
         "stoch_period": 14,
         "volume_period": 20,
-        "sr_lookback": 20,
+        "sr_lookback": SR_LOOKBACK,
     }
     if config:
         cfg.update(config)

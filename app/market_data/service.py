@@ -59,6 +59,13 @@ class MarketDataBundle:
             if self.max_age_minutes is not None
             else None
         )
+        stale = None if fresh is None else not fresh
+        minutes_until_stale = (
+            round(float(self.max_age_minutes) - float(age), 1)
+            if age is not None and self.max_age_minutes is not None
+            else None
+        )
+        last_candle_at = self.quality.get("end") if self.quality else None
         return {
             "symbol": self.symbol,
             "timeframe": self.timeframe,
@@ -70,11 +77,30 @@ class MarketDataBundle:
             "synced": self.synced,
             "warnings": self.warnings,
             "quality": self.quality,
-            "last_candle_at": self.quality.get("end") if self.quality else None,
+            "last_candle_at": last_candle_at,
             "data_age_minutes": age,
             "max_age_minutes": self.max_age_minutes,
             "fresh": fresh,
-            "stale": None if fresh is None else not fresh,
+            "stale": stale,
+            #: Grouped forms of the fields above, so a consumer does not have to
+            #: re-derive provenance or freshness (and cannot get it subtly wrong
+            #: by, say, treating "unsynced" as "synthetic").
+            "provenance": {
+                "source": self.source,
+                "provider": self.provider,
+                "provider_verified": self.provider_verified,
+                "is_synthetic": self.is_synthetic,
+                "synced": self.synced,
+                "last_candle_at": last_candle_at,
+                "trusted": bool(self.provider_verified) and not self.is_synthetic,
+            },
+            "freshness": {
+                "age_minutes": age,
+                "max_age_minutes": self.max_age_minutes,
+                "fresh": fresh,
+                "stale": stale,
+                "minutes_until_stale": minutes_until_stale,
+            },
         }
 
 

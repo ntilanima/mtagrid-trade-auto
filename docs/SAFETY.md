@@ -48,6 +48,19 @@ as code, not as documentation promises.
     the console renders an em dash with the reason instead
     (`frontend/src/lib/format.js:ratioMetric`).
 
+13. **Data says what it is.** Every candle response states provenance
+    (`source`, `provider`, `provider_verified`, `is_synthetic`, `synced`, and a
+    `trusted` conjunction of them) and freshness (`age_minutes`,
+    `max_age_minutes`, `stale`, `minutes_until_stale`), so a consumer cannot
+    present stored, unverified or stale bars as current broker data. Gaps are
+    counted inside the modelled FX week (Sunday 22:00 → Friday 21:00 UTC), so a
+    normal weekend is never reported as a defect; holidays are declared as not
+    modelled rather than silently excused.
+14. **A level is not an order.** Support/resistance ship with their basis
+    (confirmed swing pivot, 20-bar window, confirmed 20 bars later) and a
+    distance. The analysis page draws them as levels; `ENTRY`/`STOP`/`TARGET`
+    exist only on pages that really are previewing an order.
+
 ## Threat model
 
 | Threat | Control |
