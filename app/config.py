@@ -86,6 +86,22 @@ class Settings(BaseSettings):
     # --- persistence --------------------------------------------------
     database_url: str = "sqlite:///./mtaagrid_auto.db"
 
+    # --- credential encryption ----------------------------------------
+    # Account credentials (broker passwords, OAuth tokens) are encrypted at
+    # rest with this key.  It lives only in the environment: a database
+    # compromise must not yield a usable secret.  Generate one with
+    #   python -m app.credentials.cipher --generate
+    # and keep it out of version control.  ``_PREVIOUS`` supports a rotation
+    # window: both keys decrypt, only the current one encrypts.
+    credential_encryption_key: SecretStr = SecretStr("")
+    credential_encryption_key_previous: SecretStr = SecretStr("")
+
+    # --- tenancy ------------------------------------------------------
+    #: Ownership partition for trading accounts. Until real users exist (M1.5),
+    #: every request acts inside this one scope, which is what makes the
+    #: isolation checks testable now: a lookup outside the scope is not found.
+    owner_scope: str = "default"
+
     # --- safety -------------------------------------------------------
     trading_mode: Literal["research", "paper"] = "paper"
     live_trading_enabled: bool = False
@@ -250,6 +266,47 @@ class Settings(BaseSettings):
     telegram_chat_id: str = ""
 
     # --- validators ----------------------------------------------------
+    @field_validator(
+        "credential_encryption_key", "credential_encryption_key_previous"
+    )
+    @classmethod
+    def _credential_key_shape(cls, value: SecretStr) -> SecretStr:
+        """A configured key must be a real Fernet key (32 bytes, base64url).
+
+        The check runs at start-up so a malformed key is a boot failure, not a
+        surprise on the first credential write.
+        """
+
+        text = value.get_secret_value().strip()
+        if not text:
+            return value
+        import base64
+        import binascii
+
+        try:
+            decoded = base64.urlsafe_b64decode(text.encode("ascii"))
+        except (binascii.Error, UnicodeEncodeError, ValueError) as exc:
+            raise ValueError(
+                "credential encryption keys must be URL-safe base64 "
+                "(generate one with `python -m app.credentials.cipher --generate`)"
+            ) from exc
+        if len(decoded) != 32:
+            raise ValueError(
+                "a credential encryption key must decode to 32 bytes; "
+                "generate one with `python -m app.credentials.cipher --generate`"
+            )
+        return value
+
+    @field_validator("owner_scope")
+    @classmethod
+    def _owner_scope_shape(cls, value: str) -> str:
+        text = (value or "").strip().lower()
+        if not text or len(text) > 64:
+            raise ValueError("owner_scope must be 1-64 characters")
+        if not all(char.isalnum() or char in "-_." for char in text):
+            raise ValueError("owner_scope may only contain letters, digits, '-', '_' and '.'")
+        return text
+
     @field_validator("live_trading_enabled")
     @classmethod
     def _no_live_trading(cls, value: bool) -> bool:
@@ -577,6 +634,11 @@ class Settings(BaseSettings):
                     "a deployed environment needs PostgreSQL "
                     "(DATABASE_URL=postgresql+psycopg://...)"
                 )
+            if not self.credential_encryption_key.get_secret_value().strip():
+                problems.append(
+                    "CREDENTIAL_ENCRYPTION_KEY must be set: account credentials "
+                    "are encrypted at rest and cannot be stored without it"
+                )
             if problems:
                 raise ValueError(
                     f"APP_ENV={self.app_env} requires a hardened configuration: "
@@ -682,6 +744,12 @@ class Settings(BaseSettings):
         return bool(
             self.mt5_login and self.mt5_password.get_secret_value() and self.mt5_server
         )
+
+    @property
+    def credential_key_configured(self) -> bool:
+        """Whether per-account credential storage is usable at all."""
+
+        return bool(self.credential_encryption_key.get_secret_value().strip())
 
     # --- security helpers ---------------------------------------------
     @property

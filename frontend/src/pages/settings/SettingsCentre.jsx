@@ -10,6 +10,8 @@ import { useCallback, useMemo, useState } from 'react';
 import { RefreshCw, ShieldCheck } from 'lucide-react';
 import { Badge, Button, Callout, Card, ConfirmDialog, ErrorNote, Loading, SectionHeader } from '../../components/ui.jsx';
 import SectionForm from './SectionForm.jsx';
+import AccountRegistryPanel from './AccountRegistryPanel.jsx';
+import ConfigRegistryPanel from './ConfigRegistryPanel.jsx';
 import { AccountsPanel, BrokersPanel, SecurityPanel, TradingModePanel } from './panels.jsx';
 import { endpoints } from '../../lib/api.js';
 import { useApi } from '../../lib/hooks.js';
@@ -22,6 +24,8 @@ const TABS = [
   { id: 'general', label: 'General', kind: 'section', section: 'general' },
   { id: 'brokers', label: 'Broker connections', kind: 'panel' },
   { id: 'accounts', label: 'Account management', kind: 'panel' },
+  { id: 'account-registry', label: 'Account registry', kind: 'panel' },
+  { id: 'config-registry', label: 'Configuration centre', kind: 'panel' },
   { id: 'trading-mode', label: 'Trading mode', kind: 'panel' },
   { id: 'routing', label: 'Broker routing', kind: 'section', section: 'routing' },
   { id: 'risk', label: 'Risk management', kind: 'section', section: 'risk' },
@@ -143,6 +147,10 @@ export default function SettingsCentre({ status, meta, notify, navigate, onDirty
           <BrokersPanel document={document} notify={notify} />
         ) : active.id === 'accounts' ? (
           <AccountsPanel notify={notify} navigate={navigate} />
+        ) : active.id === 'account-registry' ? (
+          <AccountRegistryPanel notify={notify} />
+        ) : active.id === 'config-registry' ? (
+          <ConfigRegistryPanel notify={notify} />
         ) : active.id === 'trading-mode' ? (
           <TradingModePanel document={document} status={status} navigate={navigate} />
         ) : (

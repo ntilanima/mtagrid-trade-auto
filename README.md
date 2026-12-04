@@ -52,6 +52,41 @@ See [docs/SAFETY.md](docs/SAFETY.md) for the full threat model and review checkl
 
 ---
 
+## 2b. Multi-account platform (M1)
+
+Accounts are database records, not environment variables: adding one is an API
+or UI operation. See [docs/WHITEPAPER.md](docs/WHITEPAPER.md) for the product
+model, [docs/CONSTITUTION.md](docs/CONSTITUTION.md) for the invariants and
+[docs/ARCHITECTURE_AUDIT.md](docs/ARCHITECTURE_AUDIT.md) for the audit that
+preceded this work.
+
+* **Accounts** — `POST /api/accounts` creates one with a UUID, its own broker,
+  environment (demo/live), currency, strategy, symbols and execution mode.
+  Duplicate names are refused per owner scope; environment is immutable because
+  it is the account's identity.
+* **Credentials** — `PUT /api/accounts/{id}/credentials` stores secrets
+  encrypted (Fernet) with a key that stays in the environment. No endpoint ever
+  returns a value: only field names and a `****abcd` hint.
+* **Scoped configuration** — `GET/PUT /api/config/{scope}/{id}/{section}` with
+  precedence `global → broker → account → engine → strategy`, per-field
+  provenance, preview, append-only revisions and rollback. `global` is the
+  existing settings service, so there is one source of truth.
+* **Live authorisation** — `POST /api/accounts/{id}/authorisation` records a
+  request with an actor and a timestamp. Activation stays refused while
+  `LIVE_TRADING_ENABLED` is false; the UI reports the request, not a capability.
+* **Engines** — `POST /api/accounts/{id}/engine` registers the account's single
+  engine (state `STOPPED`). Supervision arrives in M4.
+* **Console** — Settings → *Account registry* and *Configuration centre*.
+
+Set the credential key before storing secrets:
+
+```bash
+python -m app.credentials.cipher --generate   # put the value in .env
+python -m app.credentials.cipher --fingerprint
+```
+
+---
+
 ## 3. Quick start (local, SQLite)
 
 ```bash

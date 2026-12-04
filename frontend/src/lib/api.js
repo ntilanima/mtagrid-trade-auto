@@ -104,6 +104,9 @@ export const api = {
     request(path, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) }),
   put: (path, body) =>
     request(path, { method: 'PUT', body: body === undefined ? undefined : JSON.stringify(body) }),
+  patch: (path, body) =>
+    request(path, { method: 'PATCH', body: body === undefined ? undefined : JSON.stringify(body) }),
+  del: (path) => request(path, { method: 'DELETE' }),
 };
 
 /* --- typed-ish endpoint helpers ------------------------------------------ */
@@ -177,4 +180,48 @@ export const endpoints = {
   settingsAudit: (limit = 100) => api.get(`/api/settings/audit?limit=${limit}`),
   testNotification: () => api.post('/api/settings/notifications/test'),
   testBroker: (broker) => api.post(`/api/settings/brokers/${broker}/test`),
+
+  // --- account registry --------------------------------------------------
+  accounts: () => api.get('/api/accounts'),
+  accountOptions: () => api.get('/api/accounts/options'),
+  account: (id) => api.get(`/api/accounts/${id}`),
+  createAccount: (payload) => api.post('/api/accounts', payload),
+  updateAccount: (id, payload) => api.patch(`/api/accounts/${id}`, payload),
+  retireAccount: (id, confirm) =>
+    api.del(`/api/accounts/${id}?confirm=${encodeURIComponent(confirm)}`),
+  writeCredentials: (id, credentials, acknowledgeLive = false) =>
+    api.put(`/api/accounts/${id}/credentials`, {
+      credentials,
+      acknowledge_live: Boolean(acknowledgeLive),
+    }),
+  deleteCredentials: (id) => api.del(`/api/accounts/${id}/credentials`),
+  verifyAccount: (id) => api.post(`/api/accounts/${id}/verification`),
+  requestLiveAuthorisation: (id, acknowledgement) =>
+    api.post(`/api/accounts/${id}/authorisation`, { acknowledgement }),
+  revokeLiveAuthorisation: (id) => api.del(`/api/accounts/${id}/authorisation`),
+  registerEngine: (id) => api.post(`/api/accounts/${id}/engine`, {}),
+  accountEngine: (id) => api.get(`/api/accounts/${id}/engine`),
+  engines: () => api.get('/api/accounts/engines'),
+  connections: () => api.get('/api/broker-connections'),
+  createConnection: (payload) => api.post('/api/broker-connections', payload),
+
+  // --- scoped configuration ---------------------------------------------
+  configSections: () => api.get('/api/config/sections'),
+  accountEffectiveConfig: (id) => api.get(`/api/config/accounts/${id}/effective`),
+  configResolve: (scopeType, scopeId, section) =>
+    api.get(`/api/config/${scopeType}/${encodeURIComponent(scopeId)}/${section}`),
+  configPreview: (scopeType, scopeId, section, patch) =>
+    api.post(`/api/config/${scopeType}/${encodeURIComponent(scopeId)}/${section}/preview`, patch),
+  configWrite: (scopeType, scopeId, section, patch) =>
+    api.put(`/api/config/${scopeType}/${encodeURIComponent(scopeId)}/${section}`, patch),
+  configReset: (scopeType, scopeId, section) =>
+    api.post(`/api/config/${scopeType}/${encodeURIComponent(scopeId)}/${section}/reset`),
+  configRevisions: (scopeType, scopeId, section, limit = 50) =>
+    api.get(
+      `/api/config/${scopeType}/${encodeURIComponent(scopeId)}/${section}/revisions?limit=${limit}`
+    ),
+  configRollback: (scopeType, scopeId, section, revisionId) =>
+    api.post(
+      `/api/config/${scopeType}/${encodeURIComponent(scopeId)}/${section}/rollback/${revisionId}`
+    ),
 };

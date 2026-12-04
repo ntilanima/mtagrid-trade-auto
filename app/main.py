@@ -13,8 +13,11 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 
 from app.api import (
+    routes_accounts,
     routes_ai,
     routes_autotrader,
+    routes_config_registry,
+    routes_connections,
     routes_ctrader,
     routes_market,
     routes_paper,
@@ -167,6 +170,9 @@ def create_app() -> FastAPI:
 
     application.include_router(routes_system.router)
     application.include_router(routes_settings.router)
+    application.include_router(routes_accounts.router)
+    application.include_router(routes_connections.router)
+    application.include_router(routes_config_registry.router)
     application.include_router(routes_market.router)
     application.include_router(routes_research.router)
     application.include_router(routes_paper.router)
@@ -246,6 +252,12 @@ def create_app() -> FastAPI:
                 "/api/reports/performance",
                 "/api/ai/explain",
                 "/api/autotrader",
+                "/api/accounts",
+                "/api/accounts/options",
+                "/api/accounts/engines",
+                "/api/broker-connections",
+                "/api/config/sections",
+                "/api/config/{scope_type}/{scope_id}/{section}",
             ],
             "execution": "NONE (research/paper only)",
             "auth_required": settings.auth_required,

@@ -1,0 +1,80 @@
+"""The migration chain must run, and must not open a forbidden route."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import create_engine, inspect, text
+
+from app.safety import FORBIDDEN_REQUEST_PATTERN
+
+ROOT = Path(__file__).resolve().parent.parent
+M1_TABLES = (
+    "broker_connections",
+    "trading_accounts",
+    "account_credentials",
+    "trading_engine_records",
+    "configuration_entries",
+    "configuration_revisions",
+)
+
+
+def test_alembic_upgrade_head_creates_the_m1_tables(tmp_path, monkeypatch):
+    from app.config import settings
+
+    database = tmp_path / "migration.db"
+    url = f"sqlite:///{database}"
+    monkeypatch.setattr(settings, "database_url", url)
+
+    config = Config(str(ROOT / "alembic.ini"))
+    config.set_main_option("script_location", str(ROOT / "migrations"))
+    config.set_main_option("sqlalchemy.url", url)
+    command.upgrade(config, "head")
+
+    engine = create_engine(url)
+    try:
+        tables = set(inspect(engine).get_table_names())
+        missing = [name for name in M1_TABLES if name not in tables]
+        assert not missing, f"migration did not create: {missing}"
+        with engine.connect() as connection:
+            revision = connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+        assert revision == "0010"
+        columns = {col["name"] for col in inspect(engine).get_columns("trading_accounts")}
+        assert {"owner_scope", "environment", "live_trading_authorised"} <= columns
+    finally:
+        engine.dispose()
+
+
+def test_migration_chain_ends_at_the_m1_revision():
+    from importlib import import_module
+
+    module = import_module("migrations.versions.0010_multi_account_foundation")
+    assert module.revision == "0010"
+    assert module.down_revision == "0009"
+
+
+def test_no_route_exposes_a_forbidden_path():
+    """A new feature must never need the safety middleware relaxed."""
+
+    from app.main import app
+
+    # FastAPI 0.16x includes routers lazily, so the OpenAPI document is the
+    # reliable view of every published path.
+    paths = list(app.openapi()["paths"])
+    offenders = [path for path in paths if FORBIDDEN_REQUEST_PATTERN.search(path)]
+    assert offenders == [], f"forbidden path(s) exposed: {offenders}"
+
+
+def test_account_and_config_routes_exist_on_the_app():
+    from app.main import app
+
+    paths = set(app.openapi()["paths"])
+    assert "/api/accounts" in paths
+    assert "/api/accounts/{account_id}/credentials" in paths
+    assert "/api/accounts/{account_id}/authorisation" in paths
+    assert "/api/broker-connections" in paths
+    assert "/api/config/{scope_type}/{scope_id}/{section}" in paths

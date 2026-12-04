@@ -14,6 +14,17 @@ from pathlib import Path
 _TEST_DIR = Path(tempfile.mkdtemp(prefix="mtaagrid-tests-"))
 _TEST_DB = _TEST_DIR / "mtaagrid_test.db"
 
+#: A deterministic, obviously-fake credential key for the suite.  A test needs a
+#: real Fernet key to exercise encryption; this one is derived from a fixed
+#: string so it is reproducible, and it is never used by a deployment (which
+#: refuses to boot without its own key).
+import base64 as _base64  # noqa: E402
+import hashlib as _hashlib  # noqa: E402
+
+_TEST_CREDENTIAL_KEY = _base64.urlsafe_b64encode(
+    _hashlib.sha256(b"mtaagrid-tests-not-a-secret").digest()
+).decode("ascii")
+
 os.environ.update(
     {
         "APP_ENV": "test",
@@ -59,6 +70,8 @@ os.environ.update(
         # reason: a test run is a burst, not an attack.
         "API_AUTH_ENABLED": "false",
         "RATE_LIMIT_ENABLED": "false",
+        "CREDENTIAL_ENCRYPTION_KEY": _TEST_CREDENTIAL_KEY,
+        "OWNER_SCOPE": "default",
     }
 )
 

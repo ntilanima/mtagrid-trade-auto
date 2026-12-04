@@ -457,3 +457,270 @@ class SettingsAudit(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utc_now
     )
+
+
+# ---------------------------------------------------------------------------
+# Multi-account platform (M1)
+#
+# The models below are the platform's identity layer. They are deliberately
+# separate from the broker adapters: an account is a durable record with its own
+# credentials, environment, configuration scope and engine registration, so
+# adding one is a data operation rather than a code change.
+# ---------------------------------------------------------------------------
+
+
+class BrokerConnection(Base):
+    """One broker endpoint for one environment.
+
+    ``broker`` is the adapter family (``ctrader`` or ``mt5``) and
+    ``environment`` is the broker-side account type (``demo`` or ``live``).
+    They are part of the identity, so a demo endpoint can never be reused for a
+    live account by editing a field: that is a different connection row.
+
+    No credential is stored here. Secrets live, encrypted, in
+    :class:`AccountCredential`; this row holds only non-secret endpoint detail
+    (host, server name, gateway URL) that an operator may read back.
+    """
+
+    __tablename__ = "broker_connections"
+    __table_args__ = (
+        UniqueConstraint("name", name="uq_broker_connection_name"),
+        Index("ix_broker_connection_env", "broker", "environment"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    name: Mapped[str] = mapped_column(String(64), index=True)
+    broker: Mapped[str] = mapped_column(String(16), index=True)
+    environment: Mapped[str] = mapped_column(String(8), index=True)
+    #: ``configured`` until a verification proves otherwise. A connection test
+    #: is not execution authorisation, so this never implies orders are allowed.
+    status: Mapped[str] = mapped_column(String(16), default="configured")
+    #: Broker server / host name (e.g. ``demo.ctraderapi.com``).
+    server: Mapped[str] = mapped_column(String(120), default="")
+    #: MT5 gateway base URL, when this connection is served by the Windows host.
+    gateway_url: Mapped[str] = mapped_column(String(200), default="")
+    #: Non-secret adapter settings (ports, symbol suffix, magic number, ...).
+    settings: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, onupdate=_utc_now
+    )
+
+
+class TradingAccount(Base):
+    """One funded trading account, identified by a UUID.
+
+    Isolation is structural, not conventional:
+
+    * ``broker`` + ``environment`` decide which adapter family and which
+      broker-side identity the account belongs to;
+    * ``owner_scope`` partitions ownership so a lookup outside the caller's
+      scope returns nothing;
+    * ``is_deleted`` is a soft delete, because orders, positions and audit rows
+      reference the account and must keep resolving after it is retired.
+
+    ``live_trading_authorised`` is never set by an ordinary update: only the
+    dedicated authorisation workflow may change it, and that workflow records an
+    actor and a timestamp.
+    """
+
+    __tablename__ = "trading_accounts"
+    __table_args__ = (
+        UniqueConstraint("owner_scope", "name", name="uq_trading_account_name"),
+        Index("ix_trading_account_env", "broker", "environment"),
+        Index("ix_trading_account_owner", "owner_scope", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    broker_connection_id: Mapped[str] = mapped_column(
+        ForeignKey("broker_connections.id", ondelete="RESTRICT"), index=True
+    )
+    owner_scope: Mapped[str] = mapped_column(String(64), default="default", index=True)
+    name: Mapped[str] = mapped_column(String(64), index=True)
+    broker: Mapped[str] = mapped_column(String(16), index=True)
+    environment: Mapped[str] = mapped_column(String(8), index=True)
+    #: The broker's own account number. Masked in every API response.
+    account_number: Mapped[str] = mapped_column(String(64), default="")
+    currency: Mapped[str] = mapped_column(String(8), default="USD")
+    leverage: Mapped[float] = mapped_column(Float, default=0.0)
+    #: ``registered`` | ``verification_pending`` | ``verified`` | ``disabled`` |
+    #: ``deleted``. Verification is reported, never assumed.
+    status: Mapped[str] = mapped_column(String(24), default="registered", index=True)
+    is_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    is_deleted: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    #: What an engine for this account may do: ``disabled`` | ``paper`` |
+    #: ``demo`` | ``live``. ``live`` additionally requires authorisation.
+    execution_mode: Mapped[str] = mapped_column(String(8), default="disabled")
+    #: ``not_requested`` | ``requested`` | ``refused`` | ``authorised`` |
+    #: ``revoked``. The money path also needs the deployment to permit live
+    #: trading, which it does not in this build.
+    live_authorisation_state: Mapped[str] = mapped_column(
+        String(16), default="not_requested"
+    )
+    live_trading_authorised: Mapped[bool] = mapped_column(Boolean, default=False)
+    live_authorised_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    live_authorised_by: Mapped[str] = mapped_column(String(64), default="")
+    strategy_key: Mapped[str] = mapped_column(String(64), default="ema_trend")
+    risk_profile: Mapped[str] = mapped_column(String(64), default="default")
+    symbols: Mapped[list] = mapped_column(JSON, default=list)
+    timeframes: Mapped[list] = mapped_column(JSON, default=list)
+    settings: Mapped[dict] = mapped_column(JSON, default=dict)
+    last_verified_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    verification_detail: Mapped[str] = mapped_column(String(240), default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, onupdate=_utc_now
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+
+class AccountCredential(Base):
+    """The encrypted credential blob for exactly one account.
+
+    ``ciphertext`` is produced by :class:`app.credentials.CredentialCipher` and
+    is never selected into an API response. ``fields`` stores the *names* of the
+    fields that are present so the console can say "password set, token missing"
+    without ever holding a value.
+    """
+
+    __tablename__ = "account_credentials"
+    __table_args__ = (
+        UniqueConstraint("account_id", name="uq_account_credential_account"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    account_id: Mapped[str] = mapped_column(
+        ForeignKey("trading_accounts.id", ondelete="CASCADE"), index=True
+    )
+    ciphertext: Mapped[str] = mapped_column(Text)
+    #: Rotation bookkeeping: which format wrote this row.
+    key_version: Mapped[int] = mapped_column(Integer, default=1)
+    fields: Mapped[list] = mapped_column(JSON, default=list)
+    #: ``****abcd`` of the primary secret, for operator recognition only.
+    hint: Mapped[str] = mapped_column(String(32), default="")
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, onupdate=_utc_now
+    )
+    updated_by: Mapped[str] = mapped_column(String(64), default="system")
+
+
+class TradingEngineRecord(Base):
+    """Durable registration of one account's trading engine.
+
+    M1 registers the engine and records its declared configuration. M4 adds the
+    supervisor that drives ``state``, ``heartbeat_at`` and recovery. The unique
+    ``account_id`` is what makes "one engine per account" a database fact rather
+    than a convention.
+    """
+
+    __tablename__ = "trading_engine_records"
+    __table_args__ = (
+        UniqueConstraint("account_id", name="uq_engine_account"),
+    )
+
+    engine_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    account_id: Mapped[str] = mapped_column(
+        ForeignKey("trading_accounts.id", ondelete="CASCADE"), index=True
+    )
+    #: STOPPED | STARTING | RUNNING | PAUSED | STOPPING | ERROR | RECOVERING
+    state: Mapped[str] = mapped_column(String(16), default="STOPPED", index=True)
+    strategy_key: Mapped[str] = mapped_column(String(64), default="ema_trend")
+    risk_profile: Mapped[str] = mapped_column(String(64), default="default")
+    symbols: Mapped[list] = mapped_column(JSON, default=list)
+    timeframes: Mapped[list] = mapped_column(JSON, default=list)
+    config: Mapped[dict] = mapped_column(JSON, default=dict)
+    heartbeat_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_market_data_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_execution_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    error_state: Mapped[str] = mapped_column(String(200), default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, onupdate=_utc_now
+    )
+
+
+
+class ConfigurationEntry(Base):
+    """A *partial* settings document at one scope.
+
+    Missing keys inherit from the layer above, which is why a whole section is
+    never copied per account: an unset field must keep following the global
+    policy rather than freezing it at the value it had on the day the account
+    was created.
+    """
+
+    __tablename__ = "configuration_entries"
+    __table_args__ = (
+        UniqueConstraint(
+            "scope_type", "scope_id", "section", name="uq_configuration_scope"
+        ),
+        Index("ix_configuration_lookup", "scope_type", "scope_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    #: global | broker | account | engine | strategy
+    scope_type: Mapped[str] = mapped_column(String(16), index=True)
+    #: ``*`` for the global scope, otherwise the broker/account/engine/strategy id.
+    scope_id: Mapped[str] = mapped_column(String(64), index=True)
+    section: Mapped[str] = mapped_column(String(32), index=True)
+    values: Mapped[dict] = mapped_column(JSON, default=dict)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    updated_by: Mapped[str] = mapped_column(String(64), default="system")
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, onupdate=_utc_now
+    )
+
+
+class ConfigurationRevision(Base):
+    """Append-only history of a configuration scope.
+
+    A rollback writes a *new* revision carrying the old values; rows are never
+    updated or deleted, so the audit trail of "who changed what, when, and what
+    it was before" is complete.
+    """
+
+    __tablename__ = "configuration_revisions"
+    __table_args__ = (
+        Index(
+            "ix_configuration_revision_lookup",
+            "scope_type",
+            "scope_id",
+            "section",
+            "version",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    scope_type: Mapped[str] = mapped_column(String(16), index=True)
+    scope_id: Mapped[str] = mapped_column(String(64), index=True)
+    section: Mapped[str] = mapped_column(String(32), index=True)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    #: ``None`` records a reset (no explicit values remain at this scope).
+    values: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    #: update | reset | rollback
+    action: Mapped[str] = mapped_column(String(16), default="update")
+    actor: Mapped[str] = mapped_column(String(64), default="operator")
+    source: Mapped[str] = mapped_column(String(32), default="api")
+    note: Mapped[str] = mapped_column(String(200), default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, index=True
+    )
+

@@ -1,0 +1,504 @@
+/**
+ * Account registry — add and configured broker accounts from the browser.
+ *
+ * Every control calls a working endpoint. Credentials are write-only: the form
+ * sends values once and the API answers with field *names* and a last-four
+ * hint, never a value. Live authorisation is presented for what it is in this
+ * build: a recorded request that the deployment cannot activate.
+ */
+import { useMemo, useState } from 'react';
+import { KeyRound, Plus, RefreshCw, ShieldAlert, Trash2, Wifi } from 'lucide-react';
+import {
+  Badge,
+  Button,
+  Callout,
+  Card,
+  ErrorNote,
+  Field,
+  Loading,
+  inputClass,
+} from '../../components/ui.jsx';
+import { endpoints } from '../../lib/api.js';
+import { useApi } from '../../lib/hooks.js';
+import { timestamp } from '../../lib/format.js';
+
+const EMPTY_FORM = {
+  name: '',
+  broker: 'ctrader',
+  environment: 'demo',
+  currency: 'USD',
+  account_number: '',
+  execution_mode: 'paper',
+  strategy_key: 'ema_trend',
+  risk_profile: 'default',
+  symbols: 'EURUSD,GBPUSD',
+  timeframes: 'H1',
+};
+
+const splitList = (value) =>
+  String(value || '')
+    .split(',')
+    .map((item) => item.trim().toUpperCase())
+    .filter(Boolean);
+
+function CreateAccountForm({ options, onCreated, notify }) {
+  const [form, setForm] = useState(EMPTY_FORM);
+  const [busy, setBusy] = useState(false);
+  const [errors, setErrors] = useState({});
+  const [error, setError] = useState(null);
+
+  const set = (key, value) => setForm((prev) => ({ ...prev, [key]: value }));
+  const modes = (options?.execution_modes || ['disabled', 'paper']).filter((mode) => {
+    if (form.environment === 'demo') return mode !== 'live';
+    return mode !== 'demo';
+  });
+
+  const submit = async () => {
+    setBusy(true);
+    setErrors({});
+    setError(null);
+    try {
+      const created = await endpoints.createAccount({
+        ...form,
+        symbols: splitList(form.symbols),
+        timeframes: splitList(form.timeframes),
+        leverage: 0,
+      });
+      notify(`Account ${created.name} created`);
+      setForm(EMPTY_FORM);
+      onCreated(created);
+    } catch (err) {
+      if (err.errors?.length) {
+        const mapped = {};
+        err.errors.forEach((row) => {
+          mapped[String(row.field).split('.').pop()] = row.message;
+        });
+        setErrors(mapped);
+        notify(err.message || 'The account was rejected', 'warning');
+      } else {
+        setError(err);
+        notify(err.message || 'Could not create the account', 'error');
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Card className="p-4 space-y-3">
+      <div className="flex items-center justify-between gap-2">
+        <h2 className="text-sm font-semibold">Add a trading account</h2>
+        <Badge variant="neutral">no code change required</Badge>
+      </div>
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+        <Field label="Name" hint={errors.name}>
+          <input className={inputClass} value={form.name} onChange={(e) => set('name', e.target.value)} placeholder="cTrader demo 1" />
+        </Field>
+        <Field label="Broker" hint={errors.broker}>
+          <select className={inputClass} value={form.broker} onChange={(e) => set('broker', e.target.value)}>
+            {(options?.brokers || ['ctrader', 'mt5']).map((broker) => (
+              <option key={broker} value={broker}>{broker.toUpperCase()}</option>
+            ))}
+          </select>
+        </Field>
+        <Field label="Environment" hint={errors.environment}>
+          <select className={inputClass} value={form.environment} onChange={(e) => set('environment', e.target.value)}>
+            {(options?.environments || ['demo', 'live']).map((env) => (
+              <option key={env} value={env}>{env.toUpperCase()}</option>
+            ))}
+          </select>
+        </Field>
+        <Field label="Currency" hint={errors.currency}>
+          <input className={`${inputClass} font-mono`} value={form.currency} onChange={(e) => set('currency', e.target.value.toUpperCase())} maxLength={5} />
+        </Field>
+        <Field label="Broker account number" hint={errors.account_number}>
+          <input className={`${inputClass} font-mono`} value={form.account_number} onChange={(e) => set('account_number', e.target.value)} placeholder="stored masked" />
+        </Field>
+        <Field label="Execution mode" hint={errors.execution_mode}>
+          <select className={inputClass} value={form.execution_mode} onChange={(e) => set('execution_mode', e.target.value)}>
+            {modes.map((mode) => (
+              <option key={mode} value={mode}>{mode}</option>
+            ))}
+          </select>
+        </Field>
+        <Field label="Strategy" hint={errors.strategy_key}>
+          <input className={inputClass} value={form.strategy_key} onChange={(e) => set('strategy_key', e.target.value)} />
+        </Field>
+        <Field label="Risk profile" hint={errors.risk_profile}>
+          <input className={inputClass} value={form.risk_profile} onChange={(e) => set('risk_profile', e.target.value)} />
+        </Field>
+        <Field label="Symbols" hint={errors.symbols || 'comma separated'}>
+          <input className={`${inputClass} font-mono`} value={form.symbols} onChange={(e) => set('symbols', e.target.value)} />
+        </Field>
+        <Field label="Timeframes" hint={errors.timeframes || 'comma separated'}>
+          <input className={`${inputClass} font-mono`} value={form.timeframes} onChange={(e) => set('timeframes', e.target.value)} />
+        </Field>
+      </div>
+      <ErrorNote error={error} />
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="text-[11px] text-zinc-500">
+          Environment is part of the account identity: it cannot be edited later. A demo account can never run a live
+          execution mode, and vice versa.
+        </p>
+        <Button onClick={submit} disabled={busy || !form.name.trim()}>
+          <Plus className="w-3.5 h-3.5" /> {busy ? 'Creating…' : 'Create account'}
+        </Button>
+      </div>
+    </Card>
+  );
+}
+
+function CredentialForm({ account, options, onSaved, notify }) {
+  const fields = options?.credential_fields?.[account.broker] || [];
+  const [values, setValues] = useState({});
+  const [acknowledge, setAcknowledge] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+
+  const submit = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const payload = Object.fromEntries(
+        Object.entries(values).filter(([, value]) => String(value || '').trim())
+      );
+      if (!Object.keys(payload).length) {
+        notify('Enter at least one credential field', 'warning');
+        return;
+      }
+      const result = await endpoints.writeCredentials(account.id, payload, acknowledge);
+      setValues({});
+      setAcknowledge(false);
+      notify(`Stored ${result.credentials.fields.length} encrypted field(s)`);
+      await onSaved();
+    } catch (err) {
+      setError(err);
+      notify(err.message || 'Credentials were refused', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Card className="p-4 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-sm font-semibold">Credentials</h3>
+        <Badge variant={account.credentials.present ? 'success' : 'warning'}>
+          {account.credentials.present ? `STORED ${account.credentials.hint || ''}` : 'NOT STORED'}
+        </Badge>
+      </div>
+      {account.credentials.present ? (
+        <p className="text-[11px] text-zinc-400 font-mono">
+          fields: {(account.credentials.fields || []).join(', ') || '—'} · updated{' '}
+          {timestamp(account.credentials.updated_at)} by {account.credentials.updated_by || '—'}
+        </p>
+      ) : null}
+      {options?.credential_storage_configured === false ? (
+        <Callout tone="warning" title="Credential storage is not configured">
+          Set <span className="font-mono">CREDENTIAL_ENCRYPTION_KEY</span> in the deployment and restart. Until then the server
+          refuses to store a secret rather than storing one in clear text.
+        </Callout>
+      ) : null}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        {fields.map((field) => (
+          <Field key={field} label={field.replace(/_/g, ' ')}>
+            <input
+              type="password"
+              autoComplete="new-password"
+              className={`${inputClass} font-mono`}
+              value={values[field] || ''}
+              onChange={(event) => setValues((prev) => ({ ...prev, [field]: event.target.value }))}
+              placeholder="write-only"
+            />
+          </Field>
+        ))}
+      </div>
+      {account.environment === 'live' ? (
+        <label className="flex items-start gap-2 text-[11px] text-amber-200/90">
+          <input type="checkbox" className="mt-0.5 accent-violet-500" checked={acknowledge} onChange={(e) => setAcknowledge(e.target.checked)} />
+          <span>I understand this stores live-account credentials. It is a risk acknowledgement, not execution authorisation.</span>
+        </label>
+      ) : null}
+      <ErrorNote error={error} />
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="text-[11px] text-zinc-500">
+          Values are encrypted before storage and never returned by any endpoint. Only field names and a last-four hint are
+          shown here.
+        </p>
+        <Button onClick={submit} disabled={busy}>
+          <KeyRound className="w-3.5 h-3.5" /> {busy ? 'Storing…' : 'Store credentials'}
+        </Button>
+      </div>
+    </Card>
+  );
+}
+
+function AccountDetail({ account, options, onChanged, notify }) {
+  const [busy, setBusy] = useState(null);
+  const [result, setResult] = useState(null);
+  const [confirmName, setConfirmName] = useState('');
+  const [acknowledgement, setAcknowledgement] = useState('');
+
+  const run = async (kind, action) => {
+    setBusy(kind);
+    try {
+      const payload = await action();
+      setResult({ kind, payload });
+      await onChanged();
+      return payload;
+    } catch (error) {
+      setResult({ kind, payload: { code: error.code, detail: error.message } });
+      notify(error.message || 'The request was refused', 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <div className="space-y-3">
+      <Card className="p-4 space-y-3">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold">{account.name}</h2>
+            <p className="text-[11px] text-zinc-400 font-mono">
+              {(account.broker || '').toUpperCase()} · {account.environment} · {account.currency} · masked {account.account || '—'}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Badge variant={account.environment === 'live' ? 'danger' : 'warning'}>{account.environment.toUpperCase()}</Badge>
+            <Badge variant={account.is_enabled ? 'success' : 'neutral'}>{account.is_enabled ? 'ENABLED' : 'DISABLED'}</Badge>
+            <Badge variant={account.execution_mode === 'disabled' ? 'neutral' : 'purple'}>{account.execution_mode}</Badge>
+            <Badge variant={account.live_trading_authorised ? 'danger' : 'neutral'}>
+              {account.live_trading_authorised ? 'LIVE AUTHORISED' : 'LIVE LOCKED'}
+            </Badge>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] font-mono">
+          <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">strategy {account.strategy_key}</div>
+          <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">risk {account.risk_profile}</div>
+          <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">symbols {account.symbols.length}</div>
+          <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">engines {account.engine ? account.engine.state : 'not registered'}</div>
+        </div>
+        <p className="text-[11px] text-zinc-500">{account.verification_detail || 'No verification has been attempted.'}</p>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="secondary"
+            disabled={busy === 'verify'}
+            onClick={() => run('verify', () => endpoints.verifyAccount(account.id))}
+          >
+            <Wifi className="w-3.5 h-3.5" /> {busy === 'verify' ? 'Checking…' : 'Check credentials'}
+          </Button>
+          <Button
+            variant="secondary"
+            disabled={busy === 'engine' || Boolean(account.engine)}
+            onClick={() => run('engine', () => endpoints.registerEngine(account.id))}
+          >
+            {account.engine ? 'Engine registered' : busy === 'engine' ? 'Registering…' : 'Register engine'}
+          </Button>
+          {account.environment === 'live' ? (
+            <Button
+              variant="ghost"
+              disabled={busy === 'revoke' || !account.live_trading_authorised}
+              onClick={() => run('revoke', () => endpoints.revokeLiveAuthorisation(account.id))}
+            >
+              <ShieldAlert className="w-3.5 h-3.5" /> Revoke live authorisation
+            </Button>
+          ) : null}
+        </div>
+
+        {result ? (
+          <div className="p-2.5 rounded border border-[#252A3C] bg-[#0B0D12] text-[11px] font-mono text-zinc-300">
+            {result.payload?.code ? `${result.payload.code}: ` : ''}
+            {result.payload?.detail || result.payload?.note || 'done'}
+          </div>
+        ) : null}
+      </Card>
+
+      {account.environment === 'live' ? (
+        <Card className="p-4 space-y-2">
+          <div className="flex items-center gap-2">
+            <ShieldAlert className="w-4 h-4 text-amber-300" />
+            <h3 className="text-sm font-semibold">Live authorisation request</h3>
+          </div>
+          <p className="text-[11px] text-zinc-400">
+            State: <span className="font-mono">{account.live_authorisation_state}</span>. The acknowledgement is checked
+            server-side, and this deployment does not permit live activation
+            ({options?.live_trading_permitted_by_deployment ? 'it does' : 'LIVE_TRADING_ENABLED is false'}).
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              className={`${inputClass} flex-1 min-w-[16rem] font-mono`}
+              value={acknowledgement}
+              onChange={(event) => setAcknowledgement(event.target.value)}
+              placeholder="I ACCEPT THE RISK OF REAL-MONEY LOSS"
+            />
+            <Button
+              variant="secondary"
+              disabled={busy === 'authorise' || !acknowledgement.trim()}
+              onClick={() => run('authorise', () => endpoints.requestLiveAuthorisation(account.id, acknowledgement))}
+            >
+              {busy === 'authorise' ? 'Submitting…' : 'Request authorisation'}
+            </Button>
+          </div>
+        </Card>
+      ) : null}
+
+      <CredentialForm account={account} options={options} onSaved={onChanged} notify={notify} />
+
+      <Card className="p-4 space-y-2">
+        <h3 className="text-sm font-semibold">Retire this account</h3>
+        <p className="text-[11px] text-zinc-400">
+          Retiring removes the registry record and destroys its encrypted credentials. A position the broker holds is
+          never closed by this action.
+        </p>
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            className={`${inputClass} flex-1 min-w-[12rem]`}
+            value={confirmName}
+            onChange={(event) => setConfirmName(event.target.value)}
+            placeholder={`type "${account.name}" to confirm`}
+          />
+          <Button
+            variant="ghost"
+            disabled={busy === 'retire' || confirmName !== account.name}
+            onClick={() => run('retire', () => endpoints.retireAccount(account.id, confirmName))}
+          >
+            <Trash2 className="w-3.5 h-3.5" /> Retire
+          </Button>
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+export default function AccountRegistryPanel({ notify }) {
+  const accounts = useApi(() => endpoints.accounts(), [], { pollMs: 30000 });
+  const options = useApi(() => endpoints.accountOptions(), []);
+  const connections = useApi(() => endpoints.connections(), [], { pollMs: 60000 });
+  const [selectedId, setSelectedId] = useState(null);
+
+  const list = accounts.data?.accounts || [];
+  const summary = accounts.data?.summary || {};
+  const selected = useMemo(
+    () => list.find((item) => item.id === selectedId) || list[0] || null,
+    [list, selectedId]
+  );
+
+  const refreshAll = async () => {
+    await Promise.all([accounts.refresh(), connections.refresh()]);
+  };
+
+  return (
+    <div className="space-y-4">
+      <Card className="p-3.5 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge variant="purple">{summary.accounts || 0} ACCOUNTS</Badge>
+          <Badge variant="warning">{summary.demo_accounts || 0} DEMO</Badge>
+          <Badge variant={(summary.live_accounts || 0) > 0 ? 'danger' : 'neutral'}>
+            {summary.live_accounts || 0} LIVE
+          </Badge>
+          <Badge variant="neutral">{summary.credentials_stored || 0} WITH CREDENTIALS</Badge>
+          <Badge variant="neutral">{summary.engines || 0} ENGINES</Badge>
+        </div>
+        <Button variant="secondary" onClick={refreshAll} disabled={accounts.loading}>
+          <RefreshCw className={`w-3.5 h-3.5 ${accounts.loading ? 'animate-spin' : ''}`} /> Refresh
+        </Button>
+      </Card>
+
+      <Callout tone="info" title="What this registry does and does not do">
+        Accounts and their scoped configuration are real and durable. A per-account broker session is M2 (cTrader) and M3
+        (MT5) work: until then the server stores credentials encrypted, reports them as present, and refuses to claim a
+        balance it has not read.
+      </Callout>
+
+      <ErrorNote error={accounts.error || options.error || connections.error} onRetry={refreshAll} />
+      {accounts.loading && !accounts.data ? <Loading label="Loading accounts…" /> : null}
+
+      <CreateAccountForm options={options.data} notify={notify} onCreated={async (created) => {
+        setSelectedId(created.id);
+        await refreshAll();
+      }} />
+
+      {list.length ? (
+        <Card className="overflow-hidden">
+          <div className="flex items-center justify-between px-4 py-3 border-b border-[#1E2230]">
+            <h2 className="text-sm font-semibold">Registered accounts</h2>
+            <span className="text-[10px] font-mono text-zinc-500">select to inspect</span>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs text-left">
+              <thead className="bg-[#0B0D12] text-[11px] uppercase text-zinc-400 border-b border-[#1E2230]">
+                <tr>
+                  <th className="py-2.5 px-3">Name</th>
+                  <th className="py-2.5 px-2">Broker</th>
+                  <th className="py-2.5 px-2">Environment</th>
+                  <th className="py-2.5 px-2">Currency</th>
+                  <th className="py-2.5 px-2">Mode</th>
+                  <th className="py-2.5 px-2">Credentials</th>
+                  <th className="py-2.5 px-2">Engine</th>
+                  <th className="py-2.5 px-3 text-right">Created</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#181C28] font-mono">
+                {list.map((account) => (
+                  <tr
+                    key={account.id}
+                    onClick={() => setSelectedId(account.id)}
+                    className={`cursor-pointer ${selected?.id === account.id ? 'bg-violet-600/10' : 'hover:bg-[#151822]'}`}
+                  >
+                    <td className="py-2.5 px-3 font-sans font-semibold">{account.name}</td>
+                    <td className="py-2.5 px-2">{(account.broker || '').toUpperCase()}</td>
+                    <td className="py-2.5 px-2">{account.environment}</td>
+                    <td className="py-2.5 px-2">{account.currency}</td>
+                    <td className="py-2.5 px-2">{account.execution_mode}</td>
+                    <td className="py-2.5 px-2">
+                      <Badge variant={account.credentials.present ? 'success' : 'neutral'}>
+                        {account.credentials.present ? account.credentials.hint || 'stored' : 'none'}
+                      </Badge>
+                    </td>
+                    <td className="py-2.5 px-2">{account.engine ? account.engine.state : '—'}</td>
+                    <td className="py-2.5 px-3 text-right text-zinc-400">{timestamp(account.created_at)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+      ) : (
+        <Card className="p-4 text-xs text-zinc-400">
+          No account is registered yet. Adding one writes a database row — no Python change is needed.
+        </Card>
+      )}
+
+      {selected ? (
+        <AccountDetail account={selected} options={options.data} onChanged={refreshAll} notify={notify} />
+      ) : null}
+
+      <Card className="p-4 space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold">Broker connections</h3>
+          <Badge variant="neutral">{`${connections.data?.count ?? 0} CONFIGURED`}</Badge>
+        </div>
+        <p className="text-[11px] text-zinc-400">
+          A connection records which broker and which environment an account belongs to. Creating an account with no
+          connection id provisions a default one for that broker/environment pair.
+        </p>
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-2 text-[11px] font-mono">
+          {(connections.data?.connections || []).map((connection) => (
+            <div key={connection.id} className="p-2.5 rounded bg-[#0B0D12] border border-[#1E2230]">
+              <div className="text-zinc-200">{connection.name}</div>
+              <div className="text-zinc-500 mt-0.5">
+                {connection.broker}/{connection.environment} · {connection.status}
+              </div>
+            </div>
+          ))}
+          {!(connections.data?.connections || []).length ? (
+            <div className="text-zinc-500">No connection yet — the first account creates one.</div>
+          ) : null}
+        </div>
+      </Card>
+    </div>
+  );
+}
