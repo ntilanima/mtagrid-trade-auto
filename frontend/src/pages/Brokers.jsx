@@ -16,10 +16,77 @@ function valueOrUnavailable(value, formatter) {
   return value === null || value === undefined ? 'Unavailable' : formatter(value);
 }
 
+//: How each adapter state reads to an operator. "healthy" is only ever true
+//: for a connected adapter whose account the broker verified as demo.
+const BROKER_STATE_TONES = {
+  connected: 'success',
+  authenticated: 'warning',
+  simulated: 'warning',
+  disconnected: 'neutral',
+  not_configured: 'neutral',
+  unknown: 'warning',
+  bridge_unreachable: 'danger',
+  terminal_unavailable: 'danger',
+  not_authenticated: 'danger',
+  live_account_refused: 'danger',
+  account_mismatch: 'danger',
+  unavailable: 'danger',
+};
+
+function HealthRow({ label, value }) {
+  return (
+    <div className="flex items-center justify-between gap-2">
+      <dt className="text-zinc-500">{label}</dt>
+      <dd className="text-zinc-300">{value}</dd>
+    </div>
+  );
+}
+
+function BrokerStateCard({ name, health, error }) {
+  const state = health?.state || (error ? 'unavailable' : 'unknown');
+  const tone = BROKER_STATE_TONES[state] || 'warning';
+  const simulated = Boolean(health?.simulated);
+  return (
+    <Card className="p-3.5 space-y-2">
+      <div className="flex items-start justify-between gap-2">
+        <div>
+          <h2 className="text-sm font-semibold">{name}</h2>
+          <p className="text-[11px] text-zinc-500">
+            {simulated
+              ? 'simulated terminal — no broker is contacted'
+              : 'reported by the adapter and the terminal/bridge'}
+          </p>
+        </div>
+        <Badge variant={tone}>{String(state).replace(/_/g, ' ').toUpperCase()}</Badge>
+      </div>
+      <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 text-[11px] font-mono">
+        <HealthRow label="Connected" value={health?.connected ? 'yes' : 'no'} />
+        <HealthRow label="Healthy" value={health?.healthy ? 'yes' : 'no'} />
+        <HealthRow label="Demo verified" value={health?.account_verified ? 'yes' : 'no'} />
+        <HealthRow
+          label="Bridge"
+          value={
+            health?.bridge_configured
+              ? health?.bridge_reachable === false
+                ? 'unreachable'
+                : 'configured'
+              : 'not configured'
+          }
+        />
+      </dl>
+      {health?.detail ? <p className="text-[11px] text-zinc-400">{health.detail}</p> : null}
+      {error ? (
+        <p className="text-[11px] text-rose-300">Health unavailable: {error.message || 'request failed'}</p>
+      ) : null}
+    </Card>
+  );
+}
+
 export default function Brokers({ notify }) {
   const autotrader = useApi(() => endpoints.autotrader(), [], { pollMs: 20000 });
   const health = useApi(() => endpoints.marketDataHealth(), [], { pollMs: 30000 });
   const ctrader = useApi(() => endpoints.ctraderAccount(), [], { pollMs: 30000 });
+  const executionHealth = useApi(() => endpoints.brokerHealth(), [], { pollMs: 20000 });
   const [busy, setBusy] = useState(null);
   const [actionError, setActionError] = useState(null);
   const [verification, setVerification] = useState(null);
@@ -85,6 +152,19 @@ export default function Brokers({ notify }) {
         same normalised intent onto MT5 or cTrader, and each adapter reports its own capability. Only demo/simulated
         execution is reachable in this build.
       </Callout>
+
+      <div className="grid gap-3 sm:grid-cols-2">
+        <BrokerStateCard
+          name="MetaTrader 5 execution"
+          health={executionHealth.data?.brokers?.mt5}
+          error={executionHealth.error}
+        />
+        <BrokerStateCard
+          name="cTrader execution"
+          health={executionHealth.data?.brokers?.ctrader}
+          error={executionHealth.error}
+        />
+      </div>
 
       <ErrorNote
         error={actionError || autotrader.error || health.error || ctrader.error}

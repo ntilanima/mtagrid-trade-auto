@@ -372,9 +372,15 @@ session built on 5035 can never authenticate — that was a real defect, now cov
 | unrealized P&L (equity) | 2187 / 2188 |
 | heartbeat | 51 |
 | orders | 2106, 2108, 2109, 2110, 2111 |
+| realised deals (read-only) | **2133 / 2134** |
 
 Funding, deposits, withdrawals and transfers are absent: there is no code path that can
 encode them.
+
+`ProtoOADealListReq` (2133) is allowed on this session but kept out of
+`CTRADER_EXECUTION_REQUEST_TYPES`: it cannot change broker state, so unlike an
+order it must not invalidate the position snapshot. It is the only source of
+realised `profit`, `commission` and `swap` for cTrader.
 
 ### What the session derives, and how
 
@@ -471,3 +477,31 @@ need the authorisation gate.
 * cTrader's **order id and position id are different numbers**; the ledger now
   records the position id (in the audit JSON, so it survives a restart) or a
   close could never be matched back to its row.
+
+### Realised deal history (`ProtoOADealListReq`)
+
+Verified against the EGM Securities demo account on 2026-12-04: the session
+accepted payload **2133** and returned 13 deals from a 7-day window.
+
+What the live message taught us — all of it now encoded, and pinned by
+`tests/test_ctrader_deals.py`:
+
+* A **closing** deal carries `closePositionDetail`, and that is where the money
+  is: `grossProfit`, `swap`, `commission`, `entryPrice`, `closedVolume`. The
+  deal's own `commission` on the same message is only the closing leg, so using
+  both would double count. The decoder prefers the detail.
+* The nested `closePositionDetail.moneyDigits` (not the envelope's) scales those
+  amounts: `grossProfit: -180` with two digits is **-1.80**.
+* `executionPrice` arrives as a **decimal already** (1.08215), unlike the
+  int64-scaled fields around it.
+* `volume`/`filledVolume` are in lot-size cents: `900000` is **0.09 lots** for a
+  `lotSize` of 10,000,000.
+* An **entry** deal has commission but no profit — reporting a profit there would
+  invent money.
+* The API bounds one request to seven days (`DEAL_LIST_MAX_PERIOD_DAYS`), so the
+  adapter clamps the window instead of sending something the broker must refuse.
+
+The records surface at `GET /api/autotrader/trade-history?days=7` (add
+`include_raw=1` to see the broker's own message per deal), and
+`ExecutionEngine.close_position()` uses the same records to write the realised
+`profit`/`commission`/`swap` onto the ledger row after a close.

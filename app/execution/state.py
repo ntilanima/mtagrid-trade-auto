@@ -70,6 +70,12 @@ class LedgerEntry:
     broker_order_id: str | None = None
     filled_volume: float = 0.0
     average_price: float | None = None
+    #: Realised money the broker reported for this order. ``None`` means the
+    #: broker did not report it; it is never defaulted to zero, because paying
+    #: nothing and not knowing are different facts.
+    commission: float | None = None
+    swap: float | None = None
+    profit: float | None = None
     code: str = ""
     message: str = ""
     mode: str = "demo"
@@ -100,6 +106,9 @@ class LedgerEntry:
             "broker_order_id": self.broker_order_id,
             "filled_volume": round(float(self.filled_volume), 4),
             "average_price": self.average_price,
+            "commission": self.commission,
+            "swap": self.swap,
+            "profit": self.profit,
             "code": self.code,
             "message": self.message,
             "mode": self.mode,
@@ -151,6 +160,11 @@ class LedgerEntry:
                 if result.average_price is not None
                 else self.average_price
             ),
+            commission=(
+                result.commission if result.commission is not None else self.commission
+            ),
+            swap=result.swap if result.swap is not None else self.swap,
+            profit=result.profit if result.profit is not None else self.profit,
             code=result.code,
             message=result.message,
             request=request,
@@ -266,6 +280,9 @@ def _to_entry(record: ExecutionRecord) -> LedgerEntry:
         broker_order_id=record.broker_order_id,
         filled_volume=float(record.filled_volume),
         average_price=record.average_price,
+        commission=record.commission,
+        swap=record.swap,
+        profit=record.profit,
         code=record.code,
         message=record.message,
         mode=record.mode,
@@ -302,6 +319,9 @@ class DatabaseExecutionStore(ExecutionStore):
                     broker_order_id=entry.broker_order_id,
                     filled_volume=entry.filled_volume,
                     average_price=entry.average_price,
+                    commission=entry.commission,
+                    swap=entry.swap,
+                    profit=entry.profit,
                     code=entry.code,
                     message=entry.message,
                     mode=entry.mode,
@@ -337,6 +357,11 @@ class DatabaseExecutionStore(ExecutionStore):
             record.volume = float(entry.volume or 0.0)
             record.stop_price = float(entry.stop_price or 0.0)
             record.target_price = entry.target_price
+            # Costs stay NULL until the broker reports them; writing 0.0 here
+            # would turn "not reported" into "free".
+            record.commission = entry.commission
+            record.swap = entry.swap
+            record.profit = entry.profit
             record.broker_order_id = entry.broker_order_id
             record.filled_volume = entry.filled_volume
             record.average_price = entry.average_price

@@ -141,6 +141,15 @@ export const endpoints = {
   autotraderRelease: (confirmation) => api.post('/api/autotrader/release', { confirmation }),
   autotraderProtect: (broker) => api.post('/api/autotrader/protect', broker ? { broker } : {}),
   autotraderReconcile: (broker) => api.post('/api/autotrader/reconcile', broker ? { broker } : {}),
+  brokerHealth: () => api.get('/api/autotrader/brokers/health'),
+  executions: (params) => {
+    const query = new URLSearchParams();
+    if (params?.broker) query.set('broker', params.broker);
+    if (params?.status) query.set('status', params.status);
+    if (params?.limit) query.set('limit', String(params.limit));
+    const suffix = query.toString();
+    return api.get(`/api/autotrader/executions${suffix ? `?${suffix}` : ''}`);
+  },
   backtests: () => api.get('/api/backtests'),
   backtest: (id) => api.get(`/api/backtests/${id}`),
   runBacktest: (payload) => api.post('/api/backtests', payload),

@@ -1,0 +1,257 @@
+# MtaaGrid Auto — Windows MT5 bridge
+
+The trading application runs on Ubuntu. The official `MetaTrader5` Python
+package is **Windows-only** and drives an installed desktop terminal, so Ubuntu
+cannot reach EGM Securities directly. The bridge closes that gap:
+
+```
+Ubuntu Forex AutoBot                    Windows host
+┌──────────────────────┐   HTTPS +      ┌───────────────────────────┐
+│ MT5Adapter           │   bearer       │ mt5_bridge (FastAPI)      │
+│  └ MT5BridgeBackend  │───────────────▶│  └ MT5Terminal            │
+│ ExecutionEngine      │   JSON         │      └ MetaTrader5 package│
+│ Risk gate / ledger   │◀───────────────│          └ terminal64.exe │
+└──────────────────────┘                │              └ EGM DEMO   │
+                                        └───────────────────────────┘
+```
+
+The bridge is a **terminal adapter, not a strategy**. It has no risk engine, no
+signal logic and no order ideas of its own: the Ubuntu side decides what to
+trade; the bridge only refuses anything invalid, unsafe or not demo. That
+separation is deliberate — the risk gate and the idempotency ledger stay in one
+place.
+
+---
+
+## 1. What the bridge implements
+
+`bridge/mt5_bridge/` is a self-contained service (it never imports `app.*`).
+
+| Route | Purpose |
+|---|---|
+| `GET /livez` | process liveness only; the one unauthenticated route |
+| `GET /health` | diagnostic state (see §4) |
+| `POST /connect` | log the terminal in, verify demo, select symbols |
+| `POST /disconnect` | release the terminal |
+| `GET /account` | balance, equity, margin, free margin, leverage, currency, server |
+| `GET /symbols` | contract metadata for the allowlist only |
+| `GET /quote?symbol=EURUSD` | bid / ask / spread / time |
+| `GET /positions` | open positions, allowlist-filtered |
+| `GET /orders` | pending orders, allowlist-filtered |
+| `GET /history?days=7` | closed deals with profit, commission and swap |
+| `POST /order` | market **or** pending order with a mandatory stop |
+| `GET /order/{client_order_id}` | result from the live session, then trade history |
+| `POST /modify` | change stop and/or target |
+| `POST /close` | full or partial close |
+| `POST /cancel` | cancel a pending order |
+
+These are exactly the paths `app/broker/mt5.py:MT5BridgeBackend` already calls,
+so the Ubuntu application needed no protocol change to gain a real MT5 path.
+
+### Validation performed before anything reaches the terminal
+
+* symbol must be on `MT5_BRIDGE_SYMBOLS`, with `MT5_SYMBOL_SUFFIX` applied once
+* volume must be finite, positive, above the broker minimum, at or below the
+  bridge ceiling, and **exactly** on the broker's volume step — the bridge never
+  rounds a size up past the requested risk
+* a stop loss is mandatory; a take profit is optional
+* stop and target must be on the correct side of the entry and outside
+  `trade_stops_level` / `trade_freeze_level` × `point`
+* a pending price must sit on the correct side of the market and outside the
+  minimum distance
+* the account must still be a demo account (`trade_mode == 0`) and the login
+  must match `MT5_LOGIN` — re-checked on every state-changing call, so a
+  terminal switched to a live account mid-session is refused
+
+### "Acknowledged" is not "opened"
+
+After a market deal the bridge reads the position back with
+`positions_get(ticket=order)`. The response carries `position`,
+`position_opened` and the raw `retcode`, so a caller can never mistake an
+accepted request for a position that exists.
+
+---
+
+## 2. Security model
+
+| Concern | Control |
+|---|---|
+| Caller identity | `Authorization: Bearer <MT5_BRIDGE_TOKEN>`, compared with `hmac.compare_digest` |
+| Unconfigured bridge | an empty or short token fails at start-up **and** denies every request |
+| Live accounts | refused with `403 LIVE_ACCOUNT_REFUSED`; no setting disables this |
+| Exposure | binds `127.0.0.1` by default; TLS via `MT5_BRIDGE_TLS_CERTFILE` / `_KEYFILE` |
+| Secrets | the password only reaches `mt5.initialize()`; responses and logs never carry it or the token |
+| Schema disclosure | FastAPI docs, redoc and openapi are disabled |
+| Ambiguous outcomes | `order_send` returning nothing becomes `502 ORDER_OUTCOME_UNKNOWN`, never a fabricated fill |
+
+The bridge logs the event, symbol, side, volume and `retcode` — never an order
+body, an idempotency key or a credential.
+
+**Never expose the bridge port to the internet.** If the Ubuntu host and the
+Windows terminal are on different networks, put the bridge behind a VPN or a TLS
+reverse proxy; the bearer token is a shared secret, not a substitute for network
+isolation.
+---
+
+## 3. Install on the Windows host
+
+1. **Install the terminal.** Install MetaTrader 5, then log into the EGM
+   Securities **DEMO** account once so it downloads history and can populate
+   Market Watch.
+2. **Install Python 3.11 or 3.12** (64-bit) on the same machine.
+3. **Install the bridge dependencies:**
+   ```bat
+   cd C:\mtagrid\forex-autobot
+   py -3.12 -m venv .venv-bridge
+   .venv-bridge\Scripts\pip install -r bridge\requirements.txt
+   ```
+4. **Create `bridge\.env.bridge`** from the example and fill it in:
+   ```bat
+   copy bridge\.env.bridge.example bridge\.env.bridge
+   notepad bridge\.env.bridge
+   ```
+   Generate the token once and use the **same value** on the Ubuntu side:
+   ```bat
+   .venv-bridge\Scripts\python -c "import secrets; print(secrets.token_urlsafe(32))"
+   ```
+   Required: `MT5_BRIDGE_TOKEN`, `MT5_LOGIN`, `MT5_PASSWORD`, `MT5_SERVER`.
+   Set `MT5_SYMBOL_SUFFIX` if EGM appends one (for example `.r`).
+5. **Start it** with the terminal open and logged in:
+   ```bat
+   cd C:\mtagrid\forex-autobot
+   .venv-bridge\Scripts\python -m bridge.mt5_bridge
+   ```
+6. **Verify from Windows:**
+   ```bat
+   curl -H "Authorization: Bearer <token>" http://127.0.0.1:8765/livez
+   curl -H "Authorization: Bearer <token>" http://127.0.0.1:8765/health
+   curl -X POST -H "Authorization: Bearer <token>" http://127.0.0.1:8765/connect
+   ```
+   `state` becomes `connected` after a successful `POST /connect`.
+
+### Run it as a service
+
+Use [NSSM](https://nssm.cc/) so the bridge survives a reboot:
+
+```bat
+nssm install MT5Bridge "C:\mtagrid\forex-autobot\.venv-bridge\Scripts\python.exe" "-m bridge.mt5_bridge"
+nssm set MT5Bridge AppDirectory "C:\mtagrid\forex-autobot"
+nssm set MT5Bridge Start SERVICE_AUTO_START
+nssm start MT5Bridge
+```
+
+The terminal must also auto-start and auto-login to the demo account. The bridge
+can call `initialize()` with credentials, but a terminal that has never run has
+no history and no symbols.
+
+---
+
+## 4. State vocabulary
+
+`GET /health` (and `GET /api/autotrader/brokers/health` on the Ubuntu side)
+returns one `state`, so the console can tell these apart instead of showing a
+single "disconnected":
+
+| `state` | Meaning | Trading possible |
+|---|---|---|
+| `connected` | terminal logged in, demo verified, bridge initialised | yes |
+| `authenticated` | terminal logged in and demo verified, `/connect` not called yet | no |
+| `not_authenticated` | terminal running, no account logged in | no |
+| `terminal_unavailable` | `MetaTrader5` package or the terminal itself is missing | no |
+| `bridge_unreachable` | the Ubuntu host cannot reach the bridge | no |
+| `live_account_refused` | the terminal is on a **live** account | no |
+| `account_mismatch` | the terminal is on a different login than `MT5_LOGIN` | no |
+| `simulated` | `MT5_SIMULATED=true`; no terminal is contacted | n/a |
+| `disconnected` | an adapter exists but this process is not connected | no |
+
+---
+
+## 5. Ubuntu-side configuration
+
+In the application's `.env`:
+
+```env
+# The terminal is reachable through the bridge, not through this host.
+MT5_SIMULATED=false
+MT5_BRIDGE_URL=https://mt5-bridge.internal:8765
+MT5_BRIDGE_TOKEN=<the same token as bridge/.env.bridge>
+MT5_SYMBOL_SUFFIX=
+# Execution still needs the layer and a routing that includes MT5.
+EXECUTION_LAYER_ENABLED=true
+EXECUTION_ENVIRONMENT=demo
+BROKER_ROUTING=mt5_only        # or hybrid, with HYBRID_DUAL_EXECUTION=false
+```
+
+With `MT5_SIMULATED=false` and no bridge URL the adapter falls back to the
+native `MetaTrader5` package, which cannot import on Ubuntu — the adapter then
+reports `state: terminal_unavailable` instead of pretending to be connected.
+
+Diagnostics: `GET /api/autotrader/brokers/health` returns both brokers with
+`state`, `healthy`, `connected`, `bridge_reachable` and the demo verification.
+
+---
+
+## 6. Verification status — read this before claiming MT5 works
+
+| Step | Status |
+|---|---|
+| Bridge service implemented, unit + integration tested against a fake terminal | **verified** (65 tests) |
+| Ubuntu `MT5BridgeBackend` protocol compatibility | **tested** against the same fake terminal |
+| Adapter health vocabulary end to end | **verified** via `/api/autotrader/brokers/health` |
+| Real Windows terminal installed and logged in | **not done** — no Windows host on this workstation |
+| Real EGM demo login through the bridge | **not verified** |
+| Real MT5 demo order → position → SL/TP → close | **not verified** |
+
+Nothing here should be reported as a live MT5 demo execution. The blocker is
+external (a Windows host running the terminal), not code. Once the bridge is
+reachable, the checklist is:
+
+1. `GET /health` → `state: connected`, `is_demo: true`
+2. `GET /account` → the real EGM balance, currency and server
+3. `GET /quote?symbol=EURUSD` → a live bid/ask
+4. `POST /order` with the minimum valid volume and a stop → `retcode: 10009`,
+   `position_opened: true`
+5. `GET /positions` → the position with its stop and target
+6. `POST /close` → `retcode: 10009`, position gone
+7. Ubuntu: `POST /api/autotrader/connect`, then `POST /api/autotrader/reconcile`
+   → the broker's position set matches the ledger
+
+---
+
+## 7. Troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `401 UNAUTHORIZED` | missing/wrong token, or an empty token in the bridge env | copy the exact token to both hosts |
+| `403 LIVE_ACCOUNT_REFUSED` | terminal logged into a real account | log the terminal into the EGM DEMO account |
+| `409 ACCOUNT_MISMATCH` | terminal logged into a different login | align `MT5_LOGIN` with the terminal |
+| `409 TERMINAL_NOT_AUTHENTICATED` | terminal closed or logged out | start the terminal, log in, `POST /connect` |
+| `503 TERMINAL_UNAVAILABLE` | package missing or terminal path wrong | install it; set `MT5_TERMINAL_PATH` |
+| `422 SYMBOL_NOT_ALLOWED` | symbol missing from the allowlist or wrong suffix | fix `MT5_BRIDGE_SYMBOLS` / `MT5_SYMBOL_SUFFIX` |
+| `422 INVALID_ORDER` "minimum distance" | stop too close to the market | widen it past `trade_stops_level × point` |
+| `422 INVALID_ORDER` "never rounds" | volume off the broker step | size to `volume_step` |
+| `502 ORDER_OUTCOME_UNKNOWN` | the terminal did not answer `order_send` | reconcile positions before retrying |
+
+---
+
+## 8. Known limitations
+
+* **Server time, not UTC.** MT5 stamps positions and deals in the broker's
+  server timezone; the bridge forwards the raw epoch value, which the Ubuntu
+  adapter displays as UTC, so a UTC+2 server reads two hours ahead. Display
+  only — nothing in the risk gate depends on it.
+* **Comment truncation.** MT5 stores at most 31 characters of `comment`. The
+  bridge keeps the full idempotency key in the live session and falls back to a
+  31-character history match after a restart; the Ubuntu ledger remains the
+  durable source of truth.
+* **Position identity in netting accounts.** A netting account merges positions,
+  so `positions_get(ticket=order)` can be empty while a position exists under a
+  different ticket. The bridge then reports `position_opened: false` instead of
+  guessing, and reconciliation resolves it.
+* **One order at a time.** The `MetaTrader5` package is not thread safe, so
+  every call is serialised behind one lock. That suits this system's order rate;
+  it is not built for high-frequency use.
+* **No candle endpoint.** Historical bars belong to the market-data layer
+  (`app/market_data`), which owns provenance and quality. A second, unvalidated
+  price path through the execution adapter was deliberately avoided.
+

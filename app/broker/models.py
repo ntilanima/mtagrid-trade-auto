@@ -448,6 +448,11 @@ class OrderResult:
     average_price: float | None = None
     code: str = ""
     message: str = ""
+    #: What the broker says this execution cost or earned, when it says
+    #: anything. Always ``None`` when unreported, never a fabricated zero.
+    commission: float | None = None
+    swap: float | None = None
+    profit: float | None = None
     recorded_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     raw: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
@@ -470,7 +475,73 @@ class OrderResult:
             "average_price": self.average_price,
             "code": self.code,
             "message": self.message,
+            "commission": self.commission,
+            "swap": self.swap,
+            "profit": self.profit,
             "recorded_at": self.recorded_at.isoformat(),
+        }
+
+
+@dataclass(frozen=True)
+class TradeRecord:
+    """One closed deal exactly as the broker reported it.
+
+    Realised money, never a projection: ``profit`` plus every cost the broker
+    charged. A broker that cannot report a component leaves it ``None``; the
+    aggregate :attr:`net` is then ``None`` too, because a total that silently
+    omits a cost is worse than no total.
+    """
+
+    broker: str
+    position_id: str
+    symbol: str
+    side: OrderSide
+    volume: float
+    price: float
+    profit: float | None = None
+    commission: float | None = None
+    swap: float | None = None
+    fee: float | None = None
+    #: True when this deal *closed* the position. A broker usually reports both
+    #: legs, and its closing leg already carries the round-trip commission, so an
+    #: aggregator must sum only these — never both legs — to stay correct.
+    closed: bool = False
+    closed_at: datetime | None = None
+    comment: str = ""
+    raw: Mapping[str, Any] = field(default_factory=dict, repr=False)
+
+    def __post_init__(self) -> None:
+        _positive("volume", self.volume)
+        _positive("price", self.price)
+
+    @property
+    def net(self) -> float | None:
+        """Profit after the known costs, or ``None`` when profit is unknown."""
+
+        if self.profit is None:
+            return None
+        costs = [value for value in (self.commission, self.swap, self.fee) if value is not None]
+        return round(float(self.profit) + sum(float(value) for value in costs), 2)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "broker": self.broker,
+            "position_id": self.position_id,
+            "symbol": self.symbol,
+            "side": self.side.value,
+            "volume": round(float(self.volume), 4),
+            "price": self.price,
+            "profit": self.profit,
+            "commission": self.commission,
+            "swap": self.swap,
+            "fee": self.fee,
+            "net": self.net,
+            "closed": self.closed,
+            "closed_at": None if self.closed_at is None else self.closed_at.isoformat(),
+            "comment": self.comment,
+            # The broker's own message, for reconciliation. The API strips it
+            # unless the caller asks for it.
+            "raw": dict(self.raw or {}),
         }
 
 
@@ -486,6 +557,11 @@ class Position:
     target_price: float | None = None
     opened_at: datetime | None = None
     unrealised_pnl: float = 0.0
+    #: Costs the broker has already charged on this position. ``None`` means the
+    #: broker did not report them — never 0.0, because "unknown" and "free" are
+    #: different facts and only one of them is safe to display as a number.
+    commission: float | None = None
+    swap: float | None = None
     comment: str = ""
     raw: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
@@ -524,6 +600,10 @@ class Position:
             "target_price": self.target_price,
             "protected": self.protected,
             "unrealised_pnl": round(float(self.unrealised_pnl), 2),
+            "commission": (
+                None if self.commission is None else round(float(self.commission), 2)
+            ),
+            "swap": None if self.swap is None else round(float(self.swap), 2),
             "opened_at": None if self.opened_at is None else self.opened_at.isoformat(),
         }
 

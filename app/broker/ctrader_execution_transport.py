@@ -45,9 +45,12 @@ from typing import Any, Protocol
 from app.broker.ctrader_account import is_live_host
 from app.broker.ctrader_orders import (
     CTRADER_EXECUTION_REQUEST_TYPES,
+    CTRADER_READ_REQUEST_TYPES,
     AMEND_POSITION_SLTP_REQ,
     CANCEL_ORDER_REQ,
     CLOSE_POSITION_REQ,
+    DEAL_LIST_REQ,
+    DEAL_LIST_RES,
     NEW_ORDER_REQ,
     ORDER_ERROR_EVENT,
     order_type_name,
@@ -143,6 +146,10 @@ ALLOWED_SESSION_TYPES = frozenset(
         PROTO_OA_GET_POSITION_UNREALIZED_PNL_REQ,
         PAYLOAD_TYPE_HEARTBEAT,
         *CTRADER_EXECUTION_REQUEST_TYPES,
+        # Read-only realised-deal history: it belongs to the trading scope, but
+        # it cannot change broker state, so it is allowed separately from the
+        # order messages (which invalidate the position snapshot).
+        *CTRADER_READ_REQUEST_TYPES,
     }
 )
 
@@ -154,6 +161,7 @@ _EXPECTED_BY_REQUEST = {
     PROTO_OA_RECONCILE_REQ: PROTO_OA_RECONCILE_RES,
     PROTO_OA_SUBSCRIBE_SPOTS_REQ: PROTO_OA_SUBSCRIBE_SPOTS_RES,
     PROTO_OA_GET_POSITION_UNREALIZED_PNL_REQ: PROTO_OA_GET_POSITION_UNREALIZED_PNL_RES,
+    DEAL_LIST_REQ: DEAL_LIST_RES,
 }
 
 
@@ -987,6 +995,16 @@ class CTraderWebSocketExecutionBackend:
         return self._send(
             self._payload_type(payload, CANCEL_ORDER_REQ), self._body(payload)
         )
+
+    def deal_list(self, payload: Mapping[str, Any]) -> Mapping[str, Any]:
+        """``ProtoOADealListReq``: realised deals for a bounded window.
+
+        Read-only, so unlike an order it does not invalidate the position
+        snapshot, and the reply is validated as a deal list rather than being
+        mistaken for an execution event.
+        """
+
+        return self._send(DEAL_LIST_REQ, self._body(payload))
 
     # --- diagnostics ---------------------------------------------------
     def buffered_events(self) -> list[dict[str, Any]]:

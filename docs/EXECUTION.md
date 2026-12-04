@@ -408,6 +408,100 @@ mode and says so; the control buttons are disabled rather than failing when
 clicked. Account numbers are masked, and no password, token or secret is ever in
 a response (a test asserts this).
 
+## Lifecycle log and the Execution Centre
+
+`execution_records` answers *"what is the state of this order now?"*. It cannot
+answer *"what happened to it?"*: a signal refused by the risk gate, retried on
+the next bar and then filled is one ledger row, and the refusal vanishes.
+
+`app/execution/events.py` closes that gap with an append-only table,
+`execution_events`, written by the engine at every stage:
+
+| Stage | Written when | Example codes |
+| --- | --- | --- |
+| `signal` | a signal reaches the engine | `SIGNAL` |
+| `submission` | the idempotency key is reserved, or a duplicate is refused | `RESERVED`, `DUPLICATE` |
+| `risk` | the gate approves or refuses, or the kill switch / pause / routing stops it | `RISK_APPROVED`, `RISK_LIMIT`, `KILL_SWITCH`, `EXECUTION_PAUSED`, `RESEARCH_ONLY` |
+| `authorisation` | the execution layer refuses the mode | `EXECUTION_DISABLED`, `LIVE_TRADING_REFUSED` |
+| `acknowledgement` | the broker answers the request | the broker's own code |
+| `position` | the broker reports a fill | `POSITION_OPENED` |
+| `modification` | protective management changes a position | `BREAK_EVEN`, `TRAILING_STOP`, `PARTIAL_PROFIT` |
+| `closure` | a position is closed | the broker's own code |
+| `reconciliation` | a *new* mismatch is found | `BROKER_POSITION_MISSING`, `UNTRACKED_BROKER_POSITION`, `UNPROTECTED_POSITION` |
+
+Three rules make the log trustworthy rather than decorative:
+
+1. **Chronological, not tidied.** The reservation is committed *before* the risk
+   gate runs (that ordering is what makes duplicate protection survive a crash
+   mid-decision), so the events read `signal → submission → risk`. The console's
+   stage tracker normalises to lifecycle order, and the event list keeps the
+   real sequence.
+2. **Never blocks trading.** `ExecutionEngine._event` swallows a storage
+   failure, logs it, increments `execution_event_failures` and exposes
+   `engine.event_error`. An audit outage must not stop a protective close.
+3. **No invented history.** A ledger row written before this feature existed has
+   no events; the API marks it `derived_from_ledger: true` and the console says
+   so instead of drawing an inferred path. A signal refused before an order
+   existed (`signal:<id>`) is shown with `has_ledger: false` rather than given a
+   fabricated order id.
+
+`GET /api/autotrader/executions?limit=&broker=&status=` is read-only and returns
+each execution with its `stages`, `stages_seen`, `events`, `signal` parameters,
+`latency_ms` (key reserved → last update) and a `summary` of counts. The
+**Execution Centre** page renders that timeline. It has no order controls: those
+stay on the Automated Trading page behind their own confirmation.
+
+A repeated *identical* reconciliation finding is recorded once
+(`ExecutionEngine._reconcile_seen`), so polling the panel does not bury the real
+history in duplicates.
+
+### De-duplication is durable
+
+A *standing* event — a `signal` record, or a refusal whose code describes a
+condition rather than an attempt (`DUPLICATE`, `KILL_SWITCH`,
+`EXECUTION_PAUSED`, `RESEARCH_ONLY`, `LOW_CONFIDENCE`) — is written once per
+order **per database**, not per process. The engine keeps an in-memory set as a
+fast path and asks the store (`ExecutionEventStore.has()`) before appending, so
+restarting the application does not re-append a refusal it already recorded.
+A store that cannot answer is treated as "not recorded": the audit keeps the
+event rather than silently dropping it.
+
+### Realised commission, swap and profit
+
+`execution_records` carries three nullable columns — `commission`, `swap`,
+`profit` — and `NULL` means **the broker did not report it**. This is not
+pedantry: `0.00` claims the broker charged nothing, and a console that shows
+`0.00` for an unknown cost is lying to the operator.
+
+| Source | Realised costs |
+| --- | --- |
+| MT5 (bridge, native or simulated terminal) | `BrokerAdapter.trade_history()` reads closed deals — `profit`, `commission`, `swap`, `fee` — and the engine sums the ones matching the closed position |
+| cTrader execution scope | `ProtoOADealListReq` (2133) on the orders session. A closing deal's money lives in `closePositionDetail` (`grossProfit`, `swap`, round-trip `commission`), verified against the EGM demo account; `trade_history()` maps it to `TradeRecord` |
+| A ledger row written before this feature | `NULL`, rendered as `—` |
+
+Entry and exit legs are both reported by the broker, and the closing leg already
+carries the round-trip commission, so `_realised_costs()` sums **closing legs
+only** (`TradeRecord.closed`) and falls back to every matching deal only when the
+broker marks none. Summing both would double count the commission — the live
+data showed exactly that trap (`-0.27` entry + `-0.54` round trip).
+
+`ExecutionEngine.close_position()` asks for the history *after* the close
+succeeds, matching deals by position id. A history failure is logged and
+degraded to "unknown"; it never fails a close that already happened at the
+broker. A real `commission` on the entry side does arrive from the execution
+event when cTrader supplies both the raw value and `moneyDigits` to scale it.
+
+The console shows Commission, Swap and Realised P/L on every execution card,
+signed, with `—` for anything unreported.
+
+### Additive schema changes no longer quarantine data
+
+`prepare_database()` (the local-SQLite path) now adds **missing nullable
+columns in place** instead of renaming the table to `<table>_legacy_v0`. Only a
+missing *required* column — which cannot be added to a table with rows without
+a default — still falls back to quarantine. Production keeps using Alembic
+(`0008_execution_costs` adds exactly these three columns).
+
 ## Tests
 
 ```bash

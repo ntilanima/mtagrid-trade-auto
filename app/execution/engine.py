@@ -24,6 +24,7 @@ import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
+from typing import Any
 
 from app.broker.base import BrokerAdapter
 from app.broker.errors import (
@@ -57,6 +58,12 @@ from app.execution.control import (
     ExecutionControlStore,
     InMemoryExecutionControl,
 )
+from app.execution.events import (
+    DatabaseExecutionEventStore,
+    ExecutionEvent,
+    ExecutionEventStore,
+    InMemoryExecutionEventStore,
+)
 from app.execution.state import (
     DatabaseExecutionStore,
     ExecutionStore,
@@ -80,6 +87,19 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
+
+#: Codes that describe a standing condition rather than one attempt. Recording
+#: them once per order keeps the lifecycle log readable when the same signal is
+#: evaluated on every cycle of a halted or paused engine.
+_IDEMPOTENT_CODES = frozenset(
+    {
+        "DUPLICATE",
+        "KILL_SWITCH",
+        "EXECUTION_PAUSED",
+        "RESEARCH_ONLY",
+        "LOW_CONFIDENCE",
+    }
+)
 
 
 def build_adapters(config: Settings | None = None) -> dict[str, BrokerAdapter]:
@@ -238,6 +258,7 @@ class ExecutionEngine:
         realised_pnl_provider: Callable[[str], float] | None = None,
         tracker: PositionTracker | None = None,
         control: ExecutionControlStore | None = None,
+        events: ExecutionEventStore | None = None,
         scope: str = GLOBAL_SCOPE,
     ) -> None:
         self.config = config or settings
@@ -286,6 +307,22 @@ class ExecutionEngine:
             else InMemoryExecutionControl()
         )
         self._control_error = ""
+        # The lifecycle log follows the ledger: a durable ledger implies a
+        # durable audit trail. An in-memory ledger (tests, the simulated
+        # terminal) gets a matching in-memory log.
+        self.events: ExecutionEventStore = events or (
+            DatabaseExecutionEventStore()
+            if isinstance(store, DatabaseExecutionStore)
+            else InMemoryExecutionEventStore()
+        )
+        self._event_error = ""
+        #: Last reconciliation fingerprint per broker, so a repeated identical
+        #: mismatch is not appended to the audit trail on every poll.
+        self._reconcile_seen: dict[str, tuple[str, ...]] = {}
+        #: A signal refused before an order existed is identified by its signal,
+        #: not by an order id. Polling a halted engine would otherwise append the
+        #: same refusal on every cycle and bury the real history.
+        self._event_dedupe: set[tuple[str, str, str]] = set()
         try:
             record = self.control.load(self.scope)
         except Exception as exc:  # fail closed: unknown state is "halted"
@@ -325,6 +362,104 @@ class ExecutionEngine:
         """Name of the last control-store failure, or an empty string."""
 
         return self._control_error
+
+    @property
+    def event_error(self) -> str:
+        """Name of the last lifecycle-log failure, or an empty string.
+
+        A failure here is reported, never raised: the audit trail must not be
+        able to block a protective close.
+        """
+
+        return self._event_error
+
+    # --- lifecycle log --------------------------------------------------
+    def _event(
+        self,
+        client_order_id: str,
+        stage: str,
+        outcome: str,
+        *,
+        broker: str = "",
+        symbol: str = "",
+        side: str = "",
+        code: str = "",
+        message: str = "",
+        detail: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Append one lifecycle event. Never raises."""
+
+        if not (client_order_id or "").strip():
+            return
+        # Codes that describe a *state of the signal*, not a new attempt: the
+        # same signal polled repeatedly must not append the same finding.
+        atomic = stage == "signal" or (code or "") in _IDEMPOTENT_CODES
+        if atomic:
+            key = (client_order_id, stage, code or "")
+            if key in self._event_dedupe:
+                return
+            if self._event_already_recorded(client_order_id, stage, code or ""):
+                # A previous process already wrote this standing event.
+                self._event_dedupe.add(key)
+                return
+            self._event_dedupe.add(key)
+            if len(self._event_dedupe) > 5_000:  # pragma: no cover - long session
+                self._event_dedupe.clear()
+                self._event_dedupe.add(key)
+        try:
+            self.events.append(
+                ExecutionEvent(
+                    client_order_id=client_order_id,
+                    broker=(broker or "").strip().lower(),
+                    stage=stage,
+                    outcome=outcome,
+                    symbol=symbol or "",
+                    side=(side or "").lower(),
+                    code=code or "",
+                    message=message or "",
+                    detail=dict(detail or {}),
+                )
+            )
+        except Exception as exc:  # an audit outage must not stop trading
+            self._event_error = type(exc).__name__
+            metrics.increment("execution_event_failures")
+            logger.error(
+                "Execution event could not be recorded",
+                extra={
+                    "event": "execution_event_failed",
+                    "stage": stage,
+                    "client_order_id": client_order_id,
+                    "reason": type(exc).__name__,
+                },
+            )
+
+    def _event_already_recorded(
+        self, client_order_id: str, stage: str, code: str
+    ) -> bool:
+        """The durable half of the guard: survives a restart.
+
+        A store that cannot answer is treated as "not recorded", so the audit
+        keeps the event instead of silently dropping it.
+        """
+
+        checker = getattr(self.events, "has", None)
+        if not callable(checker):
+            return False
+        try:
+            return bool(checker(client_order_id, stage, code))
+        except Exception:  # pragma: no cover - audit store unavailable
+            return False
+
+    def _client_id_for_position(self, broker: str, position_id: str) -> str:
+        """The ledger order behind a broker position, or a synthetic key."""
+
+        try:
+            for entry in self.store.open_entries(broker):
+                if position_id in (entry.broker_order_id, entry_position_id(entry)):
+                    return entry.client_order_id
+        except Exception:  # pragma: no cover - ledger unavailable
+            pass
+        return f"position:{broker}:{position_id}"
 
     def daily_state(self) -> dict[str, dict]:
         """Per-broker day baseline and order count, without side effects."""
@@ -556,6 +691,20 @@ class ExecutionEngine:
         if signal is None:
             raise ValueError("submit requires a signal; use evaluate_signal for HOLD")
         if confidence is not None and confidence < min_confidence:
+            self._event(
+                f"signal:{_signal_id(signal)}",
+                "risk",
+                "rejected",
+                symbol=signal.symbol,
+                side=signal.direction,
+                code="LOW_CONFIDENCE",
+                message=f"confidence {confidence:.2f} is below {min_confidence:.2f}",
+                detail={
+                    "confidence": float(confidence),
+                    "minimum": float(min_confidence),
+                    "strategy": signal.strategy,
+                },
+            )
             return ExecutionReport(
                 accepted=False,
                 mode=self.mode.value,
@@ -569,6 +718,16 @@ class ExecutionEngine:
                 halted=self._halted,
             )
         if self._halted:
+            self._event(
+                f"signal:{_signal_id(signal)}",
+                "risk",
+                "rejected",
+                symbol=signal.symbol,
+                side=signal.direction,
+                code="KILL_SWITCH",
+                message=f"trading is halted ({self._halt_reason or 'manual'})",
+                detail={"halt_reason": self._halt_reason},
+            )
             return ExecutionReport(
                 accepted=False,
                 mode=self.mode.value,
@@ -587,6 +746,15 @@ class ExecutionEngine:
             from app.runtime_config.service import runtime
 
             if runtime.execution_paused():
+                self._event(
+                    f"signal:{_signal_id(signal)}",
+                    "risk",
+                    "rejected",
+                    symbol=signal.symbol,
+                    side=signal.direction,
+                    code="EXECUTION_PAUSED",
+                    message="order submission is paused by the runtime settings",
+                )
                 return ExecutionReport(
                     accepted=False,
                     mode=self.mode.value,
@@ -600,6 +768,15 @@ class ExecutionEngine:
                     halted=True,
                 )
             if runtime.routing().mode == "research_only":
+                self._event(
+                    f"signal:{_signal_id(signal)}",
+                    "risk",
+                    "rejected",
+                    symbol=signal.symbol,
+                    side=signal.direction,
+                    code="RESEARCH_ONLY",
+                    message="routing is set to research_only: no broker order will be sent",
+                )
                 return ExecutionReport(
                     accepted=False,
                     mode=self.mode.value,
@@ -618,7 +795,20 @@ class ExecutionEngine:
                 extra={"event": "settings_unavailable_at_submit"},
             )
 
-        self.authorisation.require(self.mode)
+        try:
+            self.authorisation.require(self.mode)
+        except BrokerError as exc:
+            self._event(
+                f"signal:{_signal_id(signal)}",
+                "authorisation",
+                "rejected",
+                symbol=signal.symbol,
+                side=signal.direction,
+                code=exc.code,
+                message=str(exc),
+                detail={"mode": self.mode.value},
+            )
+            raise
 
         results: list[OrderResult] = []
         rejections: list[BrokerRejection] = []
@@ -697,6 +887,28 @@ class ExecutionEngine:
 
         signal_id = _signal_id(signal)
         client_order_id = _client_order_id(signal_id, adapter.name)
+        self._event(
+            client_order_id,
+            "signal",
+            "info",
+            broker=adapter.name,
+            symbol=signal.symbol,
+            side=signal.direction,
+            code="SIGNAL",
+            message=(
+                f"{signal.strategy} {signal.direction} {signal.symbol} "
+                f"{signal.timeframe}"
+            ),
+            detail={
+                "strategy": signal.strategy,
+                "timeframe": signal.timeframe,
+                "entry": signal.entry_price,
+                "stop": signal.stop_price,
+                "target": signal.target_price,
+                "bar_time": signal.bar_time.isoformat(),
+                "reasons": list(signal.reasons or ()),
+            },
+        )
         now = datetime.now(timezone.utc)
         reservation = LedgerEntry(
             client_order_id=client_order_id,
@@ -717,7 +929,35 @@ class ExecutionEngine:
         # the outcome is ambiguous the reservation stays open, so a retry
         # reconciles instead of resending the same signal.
         if not self.store.reserve(reservation):
+            self._event(
+                client_order_id,
+                "submission",
+                "info",
+                broker=adapter.name,
+                symbol=signal.symbol,
+                side=signal.direction,
+                code="DUPLICATE",
+                message=(
+                    "this signal already has a ledger row for this broker; no "
+                    "second order was sent"
+                ),
+            )
             return adapter.order_result(client_order_id), None, True
+
+        self._event(
+            client_order_id,
+            "submission",
+            "pending",
+            broker=adapter.name,
+            symbol=signal.symbol,
+            side=signal.direction,
+            code="RESERVED",
+            message=(
+                "idempotency key committed before the risk gate runs and before "
+                "the broker is contacted"
+            ),
+            detail={"mode": self.mode.value, "before_risk_gate": True},
+        )
 
         spec = adapter.instrument(signal.symbol)
         side = _side(signal.direction)
@@ -749,7 +989,12 @@ class ExecutionEngine:
                     "the daily P&L baseline could not be reconciled, so the "
                     "daily loss limit cannot be enforced"
                 )
-                self._reject(reservation, "DAILY_STATE_UNAVAILABLE", message)
+                self._reject(
+                    reservation,
+                    "DAILY_STATE_UNAVAILABLE",
+                    message,
+                    stage="risk",
+                )
                 raise RiskLimitBreached(
                     message, codes=("DAILY_STATE_UNAVAILABLE",)
                 ) from exc
@@ -775,11 +1020,33 @@ class ExecutionEngine:
                 reservation,
                 "RISK_LIMIT",
                 "risk gate blocked the trade: " + "; ".join(decision.reasons),
+                stage="risk",
             )
             raise RiskLimitBreached(
                 "risk gate blocked the trade: " + "; ".join(decision.reasons),
                 codes=decision.codes,
             )
+
+        self._event(
+            client_order_id,
+            "risk",
+            "ok",
+            broker=adapter.name,
+            symbol=spec.symbol,
+            side=side.value,
+            code="RISK_APPROVED",
+            message=(
+                f"risk approved {decision.sizing.lots:.2f} lots, worst case "
+                f"{decision.planned_loss:.2f} inside a "
+                f"{decision.risk_amount:.2f} budget"
+            ),
+            detail={
+                "lots": decision.sizing.lots,
+                "risk_amount": decision.risk_amount,
+                "planned_loss": decision.planned_loss,
+                "checks": dict(decision.checks or {}),
+            },
+        )
 
         volume = spec.normalise_volume(decision.sizing.lots)
         if volume <= 0:
@@ -788,6 +1055,7 @@ class ExecutionEngine:
                 "POSITION_SIZE",
                 f"sized volume {decision.sizing.lots:.4f} is below the "
                 f"{adapter.name} minimum of {spec.volume_min}",
+                stage="risk",
             )
             raise RiskLimitBreached(
                 f"sized volume {decision.sizing.lots:.4f} is below the "
@@ -821,6 +1089,44 @@ class ExecutionEngine:
                 request, broker=adapter.name, mode=self.mode.value
             ).with_result(result)
         )
+        self._event(
+            client_order_id,
+            "acknowledgement",
+            "ok" if result.accepted else "rejected",
+            broker=adapter.name,
+            symbol=spec.symbol,
+            side=side.value,
+            code=result.code or result.status.value,
+            message=result.message or result.status.value,
+            detail={
+                "status": result.status.value,
+                "broker_order_id": result.broker_order_id,
+                "filled_volume": result.filled_volume,
+                "average_price": result.average_price,
+            },
+        )
+        if result.is_fill:
+            filled = (
+                "" if result.average_price is None
+                else f" at {result.average_price:g}"
+            )
+            self._event(
+                client_order_id,
+                "position",
+                "ok",
+                broker=adapter.name,
+                symbol=spec.symbol,
+                side=side.value,
+                code="POSITION_OPENED",
+                message=f"the broker filled {result.filled_volume:g} lots{filled}",
+                detail={
+                    "broker_order_id": result.broker_order_id,
+                    "filled_volume": result.filled_volume,
+                    "average_price": result.average_price,
+                    "stop": request.stop_price,
+                    "target": request.target_price,
+                },
+            )
         self._state_for(adapter).trades += 1
         try:
             self.control.record_trade(adapter.name, datetime.now(timezone.utc).date())
@@ -863,7 +1169,14 @@ class ExecutionEngine:
             )
         return result, decision, False
 
-    def _reject(self, reservation: LedgerEntry, code: str, message: str) -> None:
+    def _reject(
+        self,
+        reservation: LedgerEntry,
+        code: str,
+        message: str,
+        *,
+        stage: str = "submission",
+    ) -> None:
         """Close a reservation with a reason instead of leaving it ambiguous."""
 
         self.store.update(
@@ -874,6 +1187,16 @@ class ExecutionEngine:
                 message=message,
                 updated_at=datetime.now(timezone.utc),
             )
+        )
+        self._event(
+            reservation.client_order_id,
+            stage,
+            "rejected",
+            broker=reservation.broker,
+            symbol=reservation.symbol,
+            side=reservation.side,
+            code=code,
+            message=message,
         )
 
     # --- closing ------------------------------------------------------
@@ -1118,6 +1441,24 @@ class ExecutionEngine:
             # before the next signal is measured against the loss limit.
             self.sync(broker)
 
+        for action in actions:
+            if action.result is None:
+                continue
+            self._event(
+                self._client_id_for_position(broker, action.position_id),
+                "modification" if action.action != "UNPROTECTED" else "risk",
+                "ok" if action.result.accepted else "rejected",
+                broker=broker,
+                code=action.action,
+                message=action.detail,
+                detail={
+                    "position_id": action.position_id,
+                    "accepted": action.result.accepted,
+                    "price": action.result.average_price,
+                    "volume": action.result.filled_volume,
+                },
+            )
+
         return actions
 
     # --- risk preview --------------------------------------------------
@@ -1152,6 +1493,48 @@ class ExecutionEngine:
         context = self._risk_context(adapter, spec, quote, signal.symbol)
         return evaluate_signal(rebased, context, self.config)
 
+    def _realised_costs(
+        self, adapter: BrokerAdapter, position_id: str
+    ) -> dict[str, float | None]:
+        """Sum the broker's own realised numbers for a closed position.
+
+        ``None`` for anything the broker did not report. Reading the history must
+        never fail a close that already happened at the broker, so a failure here
+        degrades to "unknown" rather than raising.
+        """
+
+        totals: dict[str, list[float]] = {"profit": [], "commission": [], "swap": []}
+        try:
+            records = adapter.trade_history(days=2)
+        except Exception as exc:  # pragma: no cover - broker history unavailable
+            logger.warning(
+                "Realised costs could not be read after a close",
+                extra={
+                    "event": "realised_costs_unavailable",
+                    "broker": adapter.name,
+                    "reason": type(exc).__name__,
+                },
+            )
+            return {"profit": None, "commission": None, "swap": None}
+        matching = [
+            record for record in records if str(record.position_id) == str(position_id)
+        ]
+        # A broker that reports both the entry and the exit leg already includes
+        # the round-trip commission in the closing leg, so summing both would
+        # double count. Prefer the closing legs; fall back to every matching
+        # deal only when the broker marks none (an older MT5 deal, say).
+        closing = [record for record in matching if record.closed]
+        selected = closing or matching
+        for record in selected:
+            for key in totals:
+                value = getattr(record, key, None)
+                if value is not None:
+                    totals[key].append(float(value))
+        return {
+            key: (round(sum(values), 2) if values else None)
+            for key, values in totals.items()
+        }
+
     def close_position(
         self, broker: str, position_id: str, volume: float | None = None
     ) -> OrderResult:
@@ -1160,7 +1543,15 @@ class ExecutionEngine:
         adapter = self.adapters.get(broker)
         if adapter is None or not adapter.is_connected:
             raise BrokerConnectionError(f"{broker} is not connected")
+        client_order_id = self._client_id_for_position(broker, position_id)
         result = adapter.close_position(position_id, volume)
+        costs: dict[str, float | None] = {
+            "profit": None,
+            "commission": None,
+            "swap": None,
+        }
+        if result.accepted:
+            costs = self._realised_costs(adapter, position_id)
         if volume is None and result.accepted:
             for entry in self.store.open_entries(broker):
                 # cTrader reports a different id for the order and the position,
@@ -1173,6 +1564,12 @@ class ExecutionEngine:
                         replace(
                             entry,
                             status="closed",
+                            # Realised money is written only when the broker
+                            # reported it; NULL means "not reported", which is
+                            # not the same as a zero.
+                            profit=costs["profit"],
+                            commission=costs["commission"],
+                            swap=costs["swap"],
                             updated_at=datetime.now(timezone.utc),
                         )
                     )
@@ -1187,6 +1584,23 @@ class ExecutionEngine:
                         "Could not record the exit for auditing",
                         extra={"event": "tracked_exit_failed", "broker": broker},
                     )
+        self._event(
+            client_order_id,
+            "closure",
+            "ok" if result.accepted else "rejected",
+            broker=broker,
+            code=result.code or result.status.value,
+            message=result.message or result.status.value,
+            detail={
+                "position_id": position_id,
+                "volume": result.filled_volume,
+                "price": result.average_price,
+                "partial": volume is not None,
+                "profit": costs["profit"],
+                "commission": costs["commission"],
+                "swap": costs["swap"],
+            },
+        )
         return result
 
     def sync(self, broker: str) -> SyncResult:
@@ -1273,6 +1687,46 @@ class ExecutionEngine:
             unprotected=unprotected,
             daily=None if sync_result is None else sync_result.to_dict(),
         )
+        # Only a *new* mismatch is worth an audit event: the panel reconciles on
+        # demand, and re-appending the same finding on every poll would bury the
+        # real history in noise.
+        fingerprint = (tuple(broker_only), tuple(local_only), tuple(unprotected))
+        if fingerprint != self._reconcile_seen.get(broker):
+            self._reconcile_seen[broker] = fingerprint
+            for client_order_id in local_only:
+                self._event(
+                    client_order_id,
+                    "reconciliation",
+                    "uncertain",
+                    broker=broker,
+                    code="BROKER_POSITION_MISSING",
+                    message=(
+                        "the ledger holds this order open but the broker has no "
+                        "matching position"
+                    ),
+                )
+            for position_id in broker_only:
+                self._event(
+                    f"position:{broker}:{position_id}",
+                    "reconciliation",
+                    "uncertain",
+                    broker=broker,
+                    code="UNTRACKED_BROKER_POSITION",
+                    message=(
+                        "the broker holds a position the ledger never reserved"
+                    ),
+                    detail={"position_id": position_id},
+                )
+            for position_id in unprotected:
+                self._event(
+                    f"position:{broker}:{position_id}",
+                    "reconciliation",
+                    "rejected",
+                    broker=broker,
+                    code="UNPROTECTED_POSITION",
+                    message="the broker position carries no stop loss",
+                    detail={"position_id": position_id},
+                )
         if not report.clean:
             logger.warning(
                 "Broker and local state disagree",

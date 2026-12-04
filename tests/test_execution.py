@@ -24,6 +24,7 @@ from app.broker.models import (
     ExecutionMode,
     InstrumentSpec,
     OrderRequest,
+    OrderResult,
     OrderSide,
     OrderStatus,
     OrderType,
@@ -537,6 +538,76 @@ def test_the_database_ledger_refuses_a_duplicate_reservation():
     stored = DatabaseExecutionStore(factory).get("mt5", "sg-duplicate")
     assert stored is not None
     assert stored.symbol == "EURUSD"
+
+
+def test_the_database_ledger_persists_the_sized_volume_and_bracket():
+    """A reservation has no size yet; the audited row must gain it after sizing.
+
+    The engine reserves the idempotency row *before* the risk gate runs, so the
+    row is created with zero volume and no bracket.  If the update dropped the
+    sized request the ledger would report every demo order as 0.00 lots while
+    the broker held a real position.
+    """
+
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    store = DatabaseExecutionStore(factory)
+
+    now = datetime.now(timezone.utc)
+    reserved = LedgerEntry(
+        client_order_id="sg-sized",
+        broker="ctrader",
+        symbol="EURUSD",
+        signal_id="sig",
+        side="sell",
+        status="reserved",
+        mode="demo",
+        created_at=now,
+        updated_at=now,
+    )
+    assert store.reserve(reserved) is True
+    assert store.get("ctrader", "sg-sized").volume == 0.0
+
+    request = OrderRequest(
+        client_order_id="sg-sized",
+        signal_id="sig",
+        symbol="EURUSD",
+        side=OrderSide.SELL,
+        volume=0.07,
+        stop_price=1.08416,
+        target_price=1.07914,
+        reference_price=1.08216,
+    )
+    result = OrderResult(
+        broker="ctrader",
+        client_order_id="sg-sized",
+        status=OrderStatus.FILLED,
+        accepted=True,
+        broker_order_id="53796120",
+        filled_volume=0.07,
+        average_price=1.08216,
+        raw={"position": {"positionId": 44763112}},
+    )
+    store.update(
+        LedgerEntry.from_request(request, broker="ctrader", mode="demo").with_result(
+            result
+        )
+    )
+
+    stored = store.get("ctrader", "sg-sized")
+    assert stored is not None
+    assert stored.volume == pytest.approx(0.07)
+    assert stored.stop_price == pytest.approx(1.08416)
+    assert stored.target_price == pytest.approx(1.07914)
+    assert stored.status == OrderStatus.FILLED.value
+    assert stored.filled_volume == pytest.approx(0.07)
+    # The position id is what a later close or reconcile matches on.
+    assert stored.request["position_id"] == "44763112"
 
 
 def test_unknown_instruments_are_refused_not_guessed():

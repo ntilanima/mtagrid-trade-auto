@@ -26,7 +26,7 @@ Nothing above the adapter layer knows which broker it is talking to.
 | Order modification (SL/TP) | ✅ | ✅ |
 | Order cancellation | ✅ | ✅ |
 | Position closure (full/partial) | ✅ | ✅ |
-| Trade history | ✅ (`order_result` by client id) | ✅ |
+| Trade history | ✅ (`order_result` by client id) | ✅ (`ProtoOADealListReq` 2133, verified against the EGM demo) |
 | Account reconciliation | ✅ (`engine.reconcile`) | ✅ |
 | Reconnection | ✅ backend level; no automatic re-login loop | ✅ connect retried; an order is never resent |
 
@@ -35,8 +35,19 @@ Nothing above the adapter layer knows which broker it is talking to.
 ## 2. MT5
 
 * **Backends:** `SimulatedMT5Backend` (default, in-memory, no socket),
-  `MT5BridgeBackend` (MQL5 Expert Advisor over HTTP + bearer token),
+  `MT5BridgeBackend` (bearer-token HTTP to the Windows bridge),
   `MT5PythonBackend` (the Windows `MetaTrader5` package).
+* **Bridge:** the server `MT5BridgeBackend` talks to is implemented in
+  `bridge/mt5_bridge/` and documented in
+  [MT5_BRIDGE.md](MT5_BRIDGE.md) — install, security model, the state
+  vocabulary and the verification checklist. It is not an MQL5 Expert Advisor:
+  it runs the official `MetaTrader5` package on the Windows host.
+* **Health:** `MT5Adapter.health()` reports one `state` — `connected`,
+  `authenticated`, `not_authenticated`, `terminal_unavailable`,
+  `bridge_unreachable`, `live_account_refused`, `account_mismatch`,
+  `simulated` or `disconnected` — exposed at
+  `GET /api/autotrader/brokers/health` and rendered on the Broker Connections
+  page. A running process is never reported as a healthy broker.
 * **Verified:** the simulated backend end to end (connect, account, quotes,
   submit, partial close, modify, cancel, reconcile) and every refusal path
   (unknown symbol, volume below minimum, non-step volume, stop inside the

@@ -8,6 +8,8 @@ htmlcov/
 .env
 .env.*
 !.env.example
+# Templates are safe to commit; the real bridge secrets file is not.
+!**/.env.*.example
 *.db
 *.db-wal
 *.db-shm

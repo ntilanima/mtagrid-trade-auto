@@ -30,12 +30,13 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol
 
 from app.broker.base import BrokerAdapter
 from app.broker.errors import (
     BrokerConnectionError,
+    BrokerError,
     BrokerNotConfigured,
     BrokerRejected,
     BrokerTimeout,
@@ -53,6 +54,7 @@ from app.broker.models import (
     PendingOrder,
     Position,
     Quote,
+    TradeRecord,
 )
 from app.config import Settings, settings
 from app.market_data.instruments import (
@@ -134,6 +136,10 @@ class MT5Backend(Protocol):
 
     def order_result(self, client_order_id: str) -> Mapping[str, Any] | None: ...
 
+    def history(self, days: int) -> list[Mapping[str, Any]]:
+        """Closed deals from the last ``days``, for realised cost reporting."""
+        ...
+
 
 def _as_datetime(value: Any) -> datetime | None:
     if not value:
@@ -142,6 +148,22 @@ def _as_datetime(value: Any) -> datetime | None:
         return datetime.fromtimestamp(float(value), tz=timezone.utc)
     except (TypeError, ValueError, OSError):  # pragma: no cover - defensive
         return None
+
+
+def _optional_money(value: Any) -> float | None:
+    """A broker-reported amount, or ``None`` when the broker did not report it.
+
+    This is the difference between "the broker charged nothing" and "the broker
+    did not say", and only one of them may be shown as ``0.00``.
+    """
+
+    if value is None or value == "":
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return round(number, 2)
 
 
 class SimulatedMT5Backend:
@@ -173,6 +195,10 @@ class SimulatedMT5Backend:
         self._positions: dict[int, dict[str, Any]] = {}
         self._orders: dict[int, dict[str, Any]] = {}
         self._results: dict[str, dict[str, Any]] = {}
+        #: Deals produced by closes.  These are *simulation* values — the point
+        #: is that the cost plumbing (profit/commission/swap/fee) is exercised
+        #: by a backend that answers, not that a broker quoted them.
+        self._deals: list[dict[str, Any]] = []
         self._prices: dict[str, float] = {}
         self._symbols = self._build_symbols()
 
@@ -234,6 +260,20 @@ class SimulatedMT5Backend:
 
     def shutdown(self) -> None:
         self.connected = False
+
+    def health(self) -> Mapping[str, Any]:
+        """The simulated terminal is healthy when it is 'connected' in memory."""
+
+        return {
+            "state": "simulated",
+            "simulated": True,
+            "terminal_available": True,
+            "authenticated": bool(self.connected),
+            "account_verified": True,
+            "is_demo": self.environment is Environment.DEMO,
+            "trade_allowed": bool(self.connected),
+            "detail": "deterministic in-memory terminal; no Windows host is contacted",
+        }
 
     def account(self) -> Mapping[str, Any]:
         self._require_connected()
@@ -385,6 +425,30 @@ class SimulatedMT5Backend:
                     "comment": "close volume exceeds the position",
                 }
             price = self.quote(str(record["symbol"]))["bid"]
+            sign = 1 if int(record["type"]) == 0 else -1
+            contract = float(
+                self._symbols[str(record["symbol"])]["trade_contract_size"]
+            )
+            profit = round((price - float(record["price_open"])) * sign * closing * contract, 2)
+            commission = round(-abs(closing * float(self.config.backtest_commission_per_lot)), 2)
+            self._deals.append(
+                {
+                    "ticket": self._take_ticket(),
+                    "position_id": int(ticket),
+                    "symbol": str(record["symbol"]),
+                    "type": int(record["type"]),
+                    "volume": closing,
+                    "price": price,
+                    "profit": profit,
+                    "commission": commission,
+                    "swap": 0.0,
+                    "fee": 0.0,
+                    # MT5 deal entry: 1 = out, i.e. this deal closed the position.
+                    "entry": 1,
+                    "time": datetime.now(timezone.utc).timestamp(),
+                    "comment": "simulated close",
+                }
+            )
             record["volume"] = round(float(record["volume"]) - closing, 4)
             if record["volume"] <= 0:
                 self._positions.pop(int(ticket), None)
@@ -410,6 +474,11 @@ class SimulatedMT5Backend:
     def order_result(self, client_order_id: str) -> Mapping[str, Any] | None:
         return self._results.get(client_order_id)
 
+    def history(self, days: int) -> list[Mapping[str, Any]]:
+        cutoff = datetime.now(timezone.utc).timestamp() - max(1, int(days)) * 86_400
+        with self._lock:
+            return [dict(deal) for deal in self._deals if float(deal["time"]) >= cutoff]
+
 
 class MT5BridgeBackend:
     """JSON over HTTP to an MQL5 Expert Advisor bridge.
@@ -432,7 +501,12 @@ class MT5BridgeBackend:
         return {"Authorization": f"Bearer {token}"} if token else {}
 
     def _request(
-        self, method: str, path: str, payload: Mapping[str, Any] | None = None
+        self,
+        method: str,
+        path: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        attempts: int | None = None,
     ) -> Any:
         import time
 
@@ -440,10 +514,16 @@ class MT5BridgeBackend:
 
         url = self.config.mt5_bridge_url.rstrip("/") + path
         timeout = float(self.config.mt5_timeout_seconds)
-        attempts = int(self.config.mt5_max_retries) + 1
+        # A health probe must answer now, not after three backoff sleeps; every
+        # other call keeps the configured retry budget.
+        tries = (
+            int(self.config.mt5_max_retries) + 1
+            if attempts is None
+            else max(1, int(attempts))
+        )
         last_error = "unknown error"
 
-        for attempt in range(attempts):
+        for attempt in range(tries):
             try:
                 response = httpx.request(
                     method,
@@ -454,11 +534,11 @@ class MT5BridgeBackend:
                 )
             except httpx.TimeoutException as exc:
                 last_error = f"timeout after {timeout:.0f}s"
-                if attempt == attempts - 1:
+                if attempt == tries - 1:
                     raise BrokerTimeout(f"MT5 bridge {last_error}") from exc
             except httpx.HTTPError as exc:
                 last_error = f"connection error ({type(exc).__name__})"
-                if attempt == attempts - 1:
+                if attempt == tries - 1:
                     raise BrokerConnectionError(
                         f"MT5 bridge unreachable: {last_error}"
                     ) from exc
@@ -469,7 +549,7 @@ class MT5BridgeBackend:
                     )
                 if response.status_code >= 500:
                     last_error = f"server error {response.status_code}"
-                    if attempt == attempts - 1:
+                    if attempt == tries - 1:
                         raise BrokerUnavailable(
                             f"MT5 bridge failed: {last_error}"
                         )
@@ -538,6 +618,38 @@ class MT5BridgeBackend:
             return self._request("GET", f"/order/{client_order_id}")
         except BrokerRejected:
             return None
+
+    def history(self, days: int) -> list[Mapping[str, Any]]:
+        payload = self._request("GET", f"/history?days={max(1, int(days))}")
+        return list(payload or [])
+
+    def health(self) -> Mapping[str, Any]:
+        """Ask the bridge what it can see. One attempt: a probe must be prompt.
+
+        The bridge answers with the state vocabulary the console renders, so an
+        unreachable bridge, a dead terminal, a logged-out terminal and a live
+        account are four different answers instead of one "disconnected".
+        """
+
+        try:
+            payload = self._request("GET", "/health", attempts=1)
+        except BrokerError as exc:
+            return {
+                "state": "bridge_unreachable",
+                "bridge_reachable": False,
+                "terminal_available": False,
+                "authenticated": False,
+                "account_verified": False,
+                "is_demo": None,
+                "trade_allowed": False,
+                "detail": str(exc),
+                "code": exc.code,
+            }
+        data: dict[str, Any] = dict(payload) if isinstance(payload, Mapping) else {}
+        data.setdefault("state", "unknown")
+        data["bridge_reachable"] = True
+        return data
+
 
 
 class MT5PythonBackend:
@@ -750,6 +862,66 @@ class MT5PythonBackend:
         record.setdefault("retcode", RETCODE_DONE)
         return record
 
+    def history(self, days: int) -> list[Mapping[str, Any]]:
+        mt5 = self._module()
+        end = datetime.now(timezone.utc)
+        start = end - timedelta(days=max(1, int(days)))
+        deals = mt5.history_deals_get(start, end) or []
+        return [record._asdict() for record in deals]
+
+    def health(self) -> Mapping[str, Any]:
+        """Same state vocabulary as the bridge, computed in-process."""
+
+        payload: dict[str, Any] = {
+            "state": "terminal_unavailable",
+            "terminal_available": False,
+            "authenticated": False,
+            "account_verified": False,
+            "is_demo": None,
+            "trade_allowed": False,
+            "detail": None,
+        }
+        try:
+            mt5 = self._module()
+        except BrokerError as exc:
+            payload["detail"] = str(exc)
+            return payload
+        payload["terminal_available"] = True
+        try:
+            info = mt5.account_info()
+        except Exception as exc:  # pragma: no cover - terminal crashed
+            payload["detail"] = f"account_info failed: {type(exc).__name__}"
+            return payload
+        if info is None:
+            payload["state"] = "not_authenticated"
+            payload["detail"] = (
+                f"the terminal is running but no account is logged in "
+                f"(last_error={mt5.last_error()})"
+            )
+            return payload
+        raw = info._asdict() if hasattr(info, "_asdict") else dict(info)
+        is_demo = raw.get("trade_mode") == 0 if raw.get("trade_mode") is not None else None
+        payload.update(
+            {
+                "authenticated": True,
+                "is_demo": is_demo,
+                "account_verified": bool(is_demo),
+                "trade_allowed": bool(is_demo) and bool(self.initialised),
+                "state": (
+                    "live_account_refused"
+                    if is_demo is False
+                    else "connected"
+                    if self.initialised
+                    else "authenticated"
+                ),
+                "currency": raw.get("currency"),
+            }
+        )
+        if is_demo is False:
+            payload["detail"] = "the terminal is logged into a live account"
+        return payload
+
+
 
 class MT5Adapter(BrokerAdapter):
     """MetaTrader 5 adapter over any :class:`MT5Backend`."""
@@ -830,6 +1002,72 @@ class MT5Adapter(BrokerAdapter):
     def disconnect(self) -> None:
         self._backend.shutdown()
         self._account = None
+
+    def health(self) -> dict[str, Any]:
+        """Merge the backend's diagnostics with this process's own state.
+
+        ``state`` is one of ``simulated``, ``bridge_unreachable``,
+        ``terminal_unavailable``, ``not_authenticated``, ``live_account_refused``,
+        ``account_mismatch``, ``authenticated``, ``connected`` or ``disconnected``.
+        ``healthy`` is true only when *this* process holds a connected adapter
+        whose account the terminal has verified as a demo account — a running
+        process is not a healthy broker.
+        """
+
+        if self.config.mt5_simulated:
+            return {
+                "broker": self.name,
+                "state": "simulated",
+                "simulated": True,
+                "bridge_configured": False,
+                "connected": bool(self.is_connected),
+                "healthy": bool(self.is_connected),
+                "environment": self.environment.value,
+                "terminal_available": True,
+                "authenticated": bool(self.is_connected),
+                "account_verified": True,
+                "is_demo": self.environment is Environment.DEMO,
+                "trade_allowed": bool(self.is_connected),
+                "detail": "the simulated terminal is in use; no Windows host is contacted",
+            }
+
+        detail: dict[str, Any] = {}
+        getter = getattr(self._backend, "health", None)
+        if callable(getter):
+            try:
+                detail = dict(getter())
+            except Exception as exc:  # pragma: no cover - defensive
+                detail = {
+                    "state": "unknown",
+                    "detail": f"health probe failed: {type(exc).__name__}",
+                }
+        connected = bool(self.is_connected)
+        state = str(detail.get("state") or ("disconnected" if not connected else "connected"))
+        verified = detail.get("is_demo") is not False and bool(
+            detail.get("account_verified", True)
+        )
+        unhealthy_states = {
+            "bridge_unreachable",
+            "terminal_unavailable",
+            "not_authenticated",
+            "live_account_refused",
+            "account_mismatch",
+            "unknown",
+        }
+        healthy = connected and verified and state not in unhealthy_states
+        payload = dict(detail)
+        payload.update(
+            {
+                "broker": self.name,
+                "state": "disconnected" if not connected and state == "connected" else state,
+                "simulated": False,
+                "bridge_configured": bool(self.config.mt5_bridge_url),
+                "connected": connected,
+                "healthy": healthy,
+                "environment": self.environment.value,
+            }
+        )
+        return payload
 
     # --- discovery ----------------------------------------------------
     def account_info(self) -> AccountInfo:
@@ -923,6 +1161,8 @@ class MT5Adapter(BrokerAdapter):
                     target_price=float(target) if target else None,
                     opened_at=_as_datetime(record.get("time")),
                     unrealised_pnl=float(record.get("profit", 0.0)),
+                    commission=_optional_money(record.get("commission")),
+                    swap=_optional_money(record.get("swap")),
                     comment=str(record.get("comment", "")),
                 )
             )
@@ -1129,3 +1369,68 @@ class MT5Adapter(BrokerAdapter):
             message=str(raw.get("comment", "")),
             raw=raw,
         )
+
+    # --- realised costs -------------------------------------------------
+    def trade_history(self, days: int = 7) -> list[TradeRecord]:
+        """Closed deals the terminal reported, newest last.
+
+        This is the only honest source of realised commission/swap/profit: an
+        ``order_send`` result carries none of them. A backend that cannot
+        answer returns nothing, and the caller keeps ``None`` rather than a
+        fabricated zero.
+        """
+
+        getter = getattr(self._backend, "history", None)
+        if not callable(getter):
+            return []
+        try:
+            raw_records = getter(days) or []
+        except BrokerError:
+            raise
+        records: list[TradeRecord] = []
+        for raw in raw_records:
+            record = self._trade_record(raw)
+            if record is not None:
+                records.append(record)
+        return records
+
+    def _trade_record(self, raw: Mapping[str, Any]) -> TradeRecord | None:
+        broker_symbol = str(raw.get("symbol", "")).upper()
+        symbol = self._by_broker.get(broker_symbol, broker_symbol)
+        if not symbol:
+            return None
+        try:
+            volume = float(raw.get("volume") or 0.0)
+            price = float(raw.get("price") or 0.0)
+        except (TypeError, ValueError):
+            return None
+        if volume <= 0 or price <= 0:
+            return None
+        return TradeRecord(
+            broker=self.name,
+            position_id=str(
+                raw.get("position_id")
+                or raw.get("position")
+                or raw.get("ticket")
+                or ""
+            ),
+            symbol=symbol,
+            side=(
+                OrderSide.BUY
+                if int(raw.get("type", 0) or 0) in (0, 2, 4, 6)
+                else OrderSide.SELL
+            ),
+            volume=volume,
+            price=price,
+            profit=_optional_money(raw.get("profit")),
+            commission=_optional_money(raw.get("commission")),
+            swap=_optional_money(raw.get("swap")),
+            fee=_optional_money(raw.get("fee")),
+            # MT5 marks the deal's entry: 0 = in, 1 = out, 2 = in/out, 3 = out
+            # by. Only the closing legs count towards a position's realised
+            # costs, otherwise the round trip is counted twice.
+            closed=int(raw.get("entry", 0) or 0) in (1, 3),
+            closed_at=_as_datetime(raw.get("time")),
+            comment=str(raw.get("comment", "")),
+        )
+

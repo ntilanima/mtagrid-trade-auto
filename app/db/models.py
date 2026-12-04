@@ -237,6 +237,11 @@ class ExecutionRecord(Base):
     broker_order_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     filled_volume: Mapped[float] = mapped_column(Float, default=0.0)
     average_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    #: Realised money as the broker reported it. NULL means "not reported",
+    #: which the console renders as an em dash rather than a zero.
+    commission: Mapped[float | None] = mapped_column(Float, nullable=True)
+    swap: Mapped[float | None] = mapped_column(Float, nullable=True)
+    profit: Mapped[float | None] = mapped_column(Float, nullable=True)
     code: Mapped[str] = mapped_column(String(32), default="")
     message: Mapped[str] = mapped_column(Text, default="")
     mode: Mapped[str] = mapped_column(String(8), default="demo")
@@ -246,6 +251,41 @@ class ExecutionRecord(Base):
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utc_now, onupdate=_utc_now
+    )
+
+
+class ExecutionEvent(Base):
+    """One immutable step in the life of one broker order.
+
+    ``execution_records`` holds the current state of an order; this table holds
+    the path that produced it.  A signal rejected by the risk gate, retried on
+    the next bar and then filled is one ledger row but several events, which is
+    what the Execution Centre renders.
+
+    Append-only: nothing here is updated or deleted, and ``id`` is the ordering
+    key.  ``detail`` carries the broker's own numbers (filled volume, average
+    price, position id) so a later reconciliation can be matched by evidence
+    rather than by inference.
+    """
+
+    __tablename__ = "execution_events"
+    __table_args__ = (
+        Index("ix_execution_events_order", "broker", "client_order_id", "id"),
+        Index("ix_execution_events_created", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    client_order_id: Mapped[str] = mapped_column(String(64), index=True)
+    broker: Mapped[str] = mapped_column(String(16), index=True)
+    stage: Mapped[str] = mapped_column(String(20), index=True)
+    outcome: Mapped[str] = mapped_column(String(12), default="info")
+    symbol: Mapped[str] = mapped_column(String(16), default="")
+    side: Mapped[str] = mapped_column(String(8), default="")
+    code: Mapped[str] = mapped_column(String(32), default="")
+    message: Mapped[str] = mapped_column(Text, default="")
+    detail: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now
     )
 
 

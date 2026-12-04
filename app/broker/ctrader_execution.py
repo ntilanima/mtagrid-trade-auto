@@ -24,6 +24,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
 from typing import Any, Protocol
 
 from app.broker.base import BrokerAdapter
@@ -55,6 +56,7 @@ from app.broker.models import (
     PendingOrder,
     Position,
     Quote,
+    TradeRecord,
 )
 from app.config import Settings, settings
 from app.market_data.instruments import SUPPORTED_SYMBOLS, get_instrument
@@ -94,6 +96,8 @@ class CTraderExecutionBackend(Protocol):
 
     def cancel_order(self, payload: Mapping[str, Any]) -> Mapping[str, Any]: ...
 
+    def deal_list(self, payload: Mapping[str, Any]) -> Mapping[str, Any]: ...
+
 
 class SimulatedCTraderExecutionBackend:
     """Deterministic execution backend for tests and paper rehearsal.
@@ -122,6 +126,9 @@ class SimulatedCTraderExecutionBackend:
         self._positions: dict[int, dict[str, Any]] = {}
         self._orders: dict[int, dict[str, Any]] = {}
         self._reports: dict[str, dict[str, Any]] = {}
+        #: Realised deals in the ``ProtoOADeal`` shape (simulation values, real
+        #: scaling) so ``ProtoOADealListReq`` can be exercised without a socket.
+        self._deals: list[dict[str, Any]] = []
         self._symbol_ids = {
             (symbol + (self.config.ctrader_symbol_suffix or "")): index + 1
             for index, symbol in enumerate(SUPPORTED_SYMBOLS)
@@ -329,6 +336,46 @@ class SimulatedCTraderExecutionBackend:
                     "the close volume exceeds the open position",
                     code="VOLUME_TOO_LARGE",
                 )
+            price = self._price(int(record["symbolId"]))
+            # The simulated session stores the side as "BUY"/"SELL"; a real
+            # ProtoOA position carries 1/2. Accept both rather than guessing.
+            raw_side = record.get("tradeSide", "BUY")
+            long_position = str(raw_side).upper() in ("BUY", "1")
+            contract = float(self.config.contract_size)
+            lots = volume / DEFAULT_LOT_SIZE_CENTS
+            move = (price - float(record["price"])) * (1 if long_position else -1)
+            profit = round(move * lots * contract, 2)
+            now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+            # Mirror the real message: the realised money lives in
+            # ``closePositionDetail``, and its commission is the round trip.
+            round_trip = int(round(-0.7 * (lots / 0.1) * 100))
+            self._deals.append(
+                {
+                    "dealId": self._next(),
+                    "orderId": position_id,
+                    "positionId": position_id,
+                    "symbolId": int(record["symbolId"]),
+                    # A closing deal is the opposite side of the position.
+                    "tradeSide": 2 if long_position else 1,
+                    "volume": volume,
+                    "filledVolume": volume,
+                    "executionPrice": price,
+                    "createTimestamp": now_ms,
+                    "executionTimestamp": now_ms,
+                    "moneyDigits": 2,
+                    "commission": int(round(round_trip / 2)),
+                    "closePositionDetail": {
+                        "entryPrice": float(record["price"]),
+                        "grossProfit": int(round(profit * 100)),
+                        "swap": 0,
+                        "commission": round_trip,
+                        "closedVolume": volume,
+                        "balance": 0,
+                        "moneyDigits": 2,
+                    },
+                    "comment": "simulated close",
+                }
+            )
             record["volume"] = int(record["volume"]) - volume
             if record["volume"] <= 0:
                 self._positions.pop(position_id, None)
@@ -337,7 +384,7 @@ class SimulatedCTraderExecutionBackend:
                 "executionType": "ORDER_FILLED",
                 "position": {"positionId": position_id},
                 "order": {"orderId": position_id, "executedVolume": volume},
-                "deal": {"executionPrice": self._price(int(record["symbolId"]))},
+                "deal": {"executionPrice": price},
             }
         return event
 
@@ -355,6 +402,32 @@ class SimulatedCTraderExecutionBackend:
             "executionType": "ORDER_CANCELLED",
             "order": {"orderId": order_id},
         }
+
+    def deal_list(self, payload: Mapping[str, Any]) -> Mapping[str, Any]:
+        """``ProtoOADealListRes`` shape, from the deals this session recorded.
+
+        The values are simulation values, but the *shape* and the scaling
+        (``moneyDigits``, volume in lot-size cents) match the real message, so
+        the production decoder is what the tests exercise.
+        """
+
+        self._maybe_fail("deal_list")
+        self._require_connected()
+        body = payload.get("payload", payload)
+        start = float(body.get("fromTimestamp", 0)) / 1000.0
+        end = float(body.get("toTimestamp", 0)) / 1000.0
+        position_id = body.get("positionId")
+        with self._lock:
+            rows = [
+                dict(deal)
+                for deal in self._deals
+                if start <= float(deal["executionTimestamp"]) / 1000.0 <= end
+                and (
+                    position_id is None
+                    or int(deal["positionId"]) == int(position_id)
+                )
+            ]
+        return {"deal": rows, "hasMore": False}
 
 
 class CTraderExecutionAdapter(BrokerAdapter):
@@ -656,6 +729,14 @@ class CTraderExecutionAdapter(BrokerAdapter):
                     entry_price=float(record.get("price", 0.0)),
                     stop_price=float(stop) if stop else None,
                     target_price=float(target) if target else None,
+                    commission=(
+                        None
+                        if record.get("commission") is None
+                        else float(record["commission"])
+                    ),
+                    swap=(
+                        None if record.get("swap") is None else float(record["swap"])
+                    ),
                     comment=str(record.get("clientOrderId", "")),
                 )
             )
@@ -734,6 +815,7 @@ class CTraderExecutionAdapter(BrokerAdapter):
             broker_order_id=decoded["broker_order_id"],
             filled_volume=decoded["filled_volume"],
             average_price=decoded["average_price"],
+            commission=decoded.get("commission"),
             code=decoded["code"],
             message=decoded["message"],
             raw=raw,
@@ -817,6 +899,7 @@ class CTraderExecutionAdapter(BrokerAdapter):
             broker_order_id=decoded["broker_order_id"] or reference,
             filled_volume=decoded["filled_volume"],
             average_price=decoded["average_price"],
+            commission=decoded.get("commission"),
             code=decoded["code"],
             message=decoded["message"],
             raw=raw,
@@ -850,7 +933,87 @@ class CTraderExecutionAdapter(BrokerAdapter):
             broker_order_id=decoded["broker_order_id"],
             filled_volume=decoded["filled_volume"],
             average_price=decoded["average_price"],
+            commission=decoded.get("commission"),
             code=decoded["code"],
             message=decoded["message"],
             raw=raw,
         )
+
+    def trade_history(self, days: int = 7) -> list[TradeRecord]:
+        """Realised deals from ``ProtoOADealListReq`` on the orders session.
+
+        cTrader bounds one request to ``DEAL_LIST_MAX_PERIOD_DAYS`` days, so the
+        window is clamped here rather than sent to be rejected. Money arrives as
+        an int64 scaled by ``moneyDigits``; a row without that scale is reported
+        with ``None`` amounts, never a guessed number.
+        """
+
+        sender = getattr(self._backend, "deal_list", None)
+        if not callable(sender):
+            return []
+        if not self.is_connected:
+            raise BrokerConnectionError(
+                "cTrader is not connected; the deal history is unavailable"
+            )
+        from app.broker.ctrader_orders import (
+            DEAL_LIST_MAX_PERIOD_DAYS,
+            decode_deal_list_response,
+            encode_deal_list_request,
+        )
+
+        window = max(1, min(int(days or 1), DEAL_LIST_MAX_PERIOD_DAYS))
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        payload = encode_deal_list_request(
+            account_id=self._account_id,
+            from_timestamp_ms=now_ms - window * 86_400_000,
+            to_timestamp_ms=now_ms,
+        )
+        raw = sender(payload)
+        records: list[TradeRecord] = []
+        for decoded in decode_deal_list_response(
+            raw, lot_size_for=self._lot_size_for_symbol_id
+        ):
+            symbol = self._by_id.get(int(decoded["symbol_id"]))
+            if symbol is None:
+                # A symbol outside this deployment's map is not guessed at.
+                continue
+            records.append(
+                TradeRecord(
+                    broker=self.name,
+                    position_id=str(decoded["position_id"] or ""),
+                    symbol=symbol,
+                    side=(
+                        OrderSide.BUY
+                        if decoded["side"] == "buy"
+                        else OrderSide.SELL
+                    ),
+                    volume=float(decoded["volume"]),
+                    price=float(decoded["price"]),
+                    profit=decoded["profit"],
+                    commission=decoded["commission"],
+                    swap=decoded["swap"],
+                    fee=decoded["fee"],
+                    closed=bool(decoded.get("closed")),
+                    closed_at=(
+                        None
+                        if decoded["time"] is None
+                        else datetime.fromtimestamp(float(decoded["time"]), tz=timezone.utc)
+                    ),
+                    comment=str(decoded["comment"]),
+                    raw=dict(decoded.get("raw") or {}),
+                )
+            )
+        return records
+
+    def _lot_size_for_symbol_id(self, symbol_id: int) -> float | None:
+        """The broker's own ``lotSize`` for a symbol id, when it was read."""
+
+        symbol = self._by_id.get(int(symbol_id))
+        if symbol is None:
+            return None
+        record = self._broker_specs.get(symbol) or {}
+        value = record.get("lotSize")
+        try:
+            return None if value is None else float(value)
+        except (TypeError, ValueError):  # pragma: no cover - defensive
+            return None

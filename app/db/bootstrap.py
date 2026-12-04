@@ -31,6 +31,25 @@ def _index_names(inspector, table_name: str) -> list[str]:  # noqa: ANN001
     ]
 
 
+def _in_place_additions(table, current_columns: set[str]):  # noqa: ANN001
+    """Missing columns that can be added without dropping or renaming anything.
+
+    An additive migration (a new nullable column) must not quarantine a table
+    that holds real audit rows. A *required* column cannot be added to a table
+    with rows unless it carries a server default, so that case still falls back
+    to quarantine.
+    """
+
+    missing = [column for column in table.columns if column.name not in current_columns]
+    if not missing:
+        return []
+    if all(
+        column.nullable or column.server_default is not None for column in missing
+    ):
+        return missing
+    return []
+
+
 def prepare_database(engine: Engine) -> list[str]:
     """Create missing tables and quarantine incompatible legacy tables."""
 
@@ -44,6 +63,25 @@ def prepare_database(engine: Engine) -> list[str]:
         current_columns = {column["name"] for column in inspector.get_columns(table.name)}
         expected_columns = {column.name for column in table.columns}
         if expected_columns.issubset(current_columns):
+            continue
+
+        additions = _in_place_additions(table, current_columns)
+        if additions:
+            # Additive change: keep every row where it is.
+            with engine.begin() as connection:
+                for column in additions:
+                    ddl = column.type.compile(dialect=engine.dialect)
+                    connection.execute(
+                        text(
+                            f'ALTER TABLE "{table.name}" ADD COLUMN '
+                            f'"{column.name}" {ddl}'
+                        )
+                    )
+            logger.info(
+                "Added %s to %s in place (data preserved)",
+                ", ".join(column.name for column in additions),
+                table.name,
+            )
             continue
 
         legacy_name = f"{table.name}{LEGACY_SUFFIX}"

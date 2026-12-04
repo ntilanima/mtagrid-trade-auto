@@ -1,0 +1,12 @@
+# Windows MT5 bridge: the only packages the bridge host needs.
+# The bridge is a separate service; it does not import the trading application.
+fastapi>=0.115,<1
+uvicorn[standard]>=0.30,<1
+pydantic>=2.9,<3
+pydantic-settings>=2.5,<3
+# The official MetaTrader 5 package. Windows only; it drives the installed
+# desktop terminal (it does not ship the terminal itself).
+MetaTrader5>=5.0.45
+# Tests only.
+pytest>=8,<9
+httpx>=0.27,<1

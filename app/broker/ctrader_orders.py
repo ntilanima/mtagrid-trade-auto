@@ -45,12 +45,18 @@ from app.broker.models import (
 
 __all__ = [
     "CTRADER_EXECUTION_REQUEST_TYPES",
+    "CTRADER_READ_REQUEST_TYPES",
     "DEFAULT_LOT_SIZE_CENTS",
+    "DEAL_LIST_MAX_PERIOD_DAYS",
+    "DEAL_LIST_REQ",
+    "DEAL_LIST_RES",
     "EXECUTION_EVENT",
     "MARKET_ORDER_TYPES",
     "ORDER_ERROR_EVENT",
     "RELATIVE_PRICE_SCALE",
+    "decode_deal_list_response",
     "decode_execution_event",
+    "encode_deal_list_request",
     "execution_type_name",
     "order_type_name",
     "trade_side_name",
@@ -71,6 +77,18 @@ AMEND_POSITION_SLTP_REQ = 2110
 CLOSE_POSITION_REQ = 2111
 EXECUTION_EVENT = 2126
 ORDER_ERROR_EVENT = 2132
+#: Realised deal history. Read-only: it changes nothing, which is why it is
+#: allowed on the orders session but never treated as an order message.
+DEAL_LIST_REQ = 2133
+DEAL_LIST_RES = 2134
+
+#: cTrader answers at most this many days of deals in one ``ProtoOADealListReq``.
+DEAL_LIST_MAX_PERIOD_DAYS = 7
+
+#: Request types that only *read* realised deals. They are permitted on the
+#: orders session (the approval covers the trading connection) but they must not
+#: invalidate the position snapshot the way an order does.
+CTRADER_READ_REQUEST_TYPES = frozenset({DEAL_LIST_REQ})
 
 #: Request types that build a *market* order with a protective bracket.
 MARKET_ORDER_TYPES = frozenset({"MARKET", "MARKET_RANGE"})
@@ -351,6 +369,7 @@ def decode_execution_event(
     payload: Mapping[str, Any],
     *,
     lot_size_cents: float | None = None,
+    money_digits: int | None = None,
 ) -> dict[str, Any]:
     """Flatten a ``ProtoOAExecutionEvent`` into the adapter's vocabulary.
 
@@ -394,6 +413,17 @@ def decode_execution_event(
         average_price = None
 
     error = payload.get("errorCode") or order.get("errorCode") or ""
+    # cTrader sends money as an int64 scaled by ``moneyDigits``. Without that
+    # scale the raw value would be wrong by orders of magnitude, so an
+    # unscaleable commission is reported as unknown rather than guessed.
+    commission = None
+    raw_commission = deal.get("commission", payload.get("commission"))
+    scale = money_digits if money_digits is not None else payload.get("moneyDigits")
+    if raw_commission not in (None, "") and scale is not None:
+        try:
+            commission = round(float(raw_commission) / (10 ** int(scale)), 2)
+        except (TypeError, ValueError):
+            commission = None
     return {
         "status": status,
         "broker_order_id": None if order_id is None else str(order_id),
@@ -403,6 +433,7 @@ def decode_execution_event(
         "client_order_id": str(order.get("clientOrderId") or ""),
         "filled_volume": filled,
         "average_price": average_price,
+        "commission": commission,
         "code": execution_type if not error else str(error),
         "message": str(error or execution_type),
         "error": "" if not error else str(error),
@@ -445,3 +476,165 @@ def position_from_event(
         stop_price=None if stop in (None, "", 0, 0.0, "0") else float(stop),
         target_price=None if target in (None, "", 0, 0.0, "0") else float(target),
     )
+
+
+# --- realised deal history (ProtoOADealListReq / ProtoOADealListRes) -----
+def encode_deal_list_request(
+    *,
+    account_id: int,
+    from_timestamp_ms: int,
+    to_timestamp_ms: int,
+    position_id: int | None = None,
+    max_rows: int | None = None,
+) -> dict[str, Any]:
+    """``ProtoOADealListReq``: the realised deals inside a closed time window.
+
+    cTrader bounds the window (``DEAL_LIST_MAX_PERIOD_DAYS``), so the caller
+    clamps *before* asking rather than sending a request that must fail.
+    ``positionId`` narrows the answer to one position, which is what the engine
+    wants immediately after a close.
+    """
+
+    start = int(from_timestamp_ms)
+    end = int(to_timestamp_ms)
+    if end <= start:
+        raise CTraderProtocolError("the deal window must end after it starts")
+    if end - start > DEAL_LIST_MAX_PERIOD_DAYS * 86_400_000:
+        raise CTraderProtocolError(
+            "cTrader answers at most "
+            f"{DEAL_LIST_MAX_PERIOD_DAYS} days of deals per request"
+        )
+    payload: dict[str, Any] = {
+        "ctidTraderAccountId": int(account_id),
+        "fromTimestamp": start,
+        "toTimestamp": end,
+    }
+    if position_id is not None:
+        payload["positionId"] = int(position_id)
+    if max_rows is not None:
+        payload["maxRows"] = max(1, int(max_rows))
+    return payload
+
+
+def _scaled_money(value: Any, digits: Any) -> float | None:
+    """cTrader money is an int64 scaled by ``moneyDigits``; unscaled = unknown."""
+
+    if value in (None, ""):
+        return None
+    if digits is None:
+        # Without the scale the raw integer would be wrong by orders of
+        # magnitude, so it is reported as unknown rather than guessed.
+        return None
+    try:
+        return round(float(value) / (10 ** int(digits)), 2)
+    except (TypeError, ValueError):
+        return None
+
+
+def _millis_to_seconds(value: Any) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number <= 0:
+        return None
+    # ProtoOADeal timestamps are milliseconds since the epoch; a value small
+    # enough to be seconds already is left alone.
+    return number / 1000.0 if number > 1e11 else number
+
+
+def decode_deal_list_response(
+    payload: Mapping[str, Any],
+    *,
+    lot_size_for: Any | None = None,
+    money_digits: int | None = None,
+) -> list[dict[str, Any]]:
+    """Flatten ``ProtoOADealListRes.deal`` into plain records.
+
+    ``lot_size_for`` is a callable taking the deal's ``symbolId`` and returning
+    that symbol's ``ProtoOASymbol.lotSize`` in volume cents; volume is
+    meaningless without it, and the protocol's units are not lots.
+    """
+
+    if not isinstance(payload, Mapping):
+        raise CTraderProtocolError("the deal list response is not an object")
+    rows = payload.get("deal") or []
+    if isinstance(rows, Mapping):
+        rows = [rows]
+    if not isinstance(rows, list):
+        raise CTraderProtocolError("the deal list field is not a list")
+
+    records: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        symbol_id = int(row.get("symbolId") or 0)
+        lot_size = None
+        if callable(lot_size_for) and symbol_id:
+            lot_size = lot_size_for(symbol_id)
+        volume = row.get("filledVolume")
+        if volume in (None, "", 0, "0"):
+            volume = row.get("volume")
+        try:
+            lots = volume_units_to_lots(volume, lot_size)
+        except CTraderProtocolError:
+            continue
+        price = row.get("executionPrice")
+        try:
+            price_value = 0.0 if price in (None, "", 0, 0.0, "0") else float(price)
+        except (TypeError, ValueError):
+            price_value = 0.0
+        if lots <= 0 or price_value <= 0:
+            continue
+        digits = row.get("moneyDigits", payload.get("moneyDigits", money_digits))
+        # A *closing* deal carries ``ProtoOAClosePositionDetail``: the realised
+        # gross profit, the swap and the round-trip commission for the closed
+        # volume. The deal-level ``commission`` on that same message is only the
+        # closing leg, so summing both would double count — the detail wins.
+        detail = row.get("closePositionDetail")
+        detail = detail if isinstance(detail, Mapping) else None
+        if detail is not None:
+            detail_digits = detail.get("moneyDigits", digits)
+            profit = _scaled_money(detail.get("grossProfit"), detail_digits)
+            swap = _scaled_money(detail.get("swap"), detail_digits)
+            commission = _scaled_money(detail.get("commission"), detail_digits)
+            if commission is None:
+                commission = _scaled_money(row.get("commission"), digits)
+        else:
+            profit = _scaled_money(row.get("profit"), digits)
+            swap = _scaled_money(row.get("swap"), digits)
+            commission = _scaled_money(row.get("commission"), digits)
+        records.append(
+            {
+                "deal_id": row.get("dealId"),
+                "order_id": row.get("orderId"),
+                "position_id": (
+                    None if row.get("positionId") is None else str(row["positionId"])
+                ),
+                "symbol_id": symbol_id,
+                "side": trade_side_name(row.get("tradeSide")).lower(),
+                "volume": lots,
+                "price": price_value,
+                "profit": profit,
+                "commission": commission,
+                "swap": swap,
+                # cTrader folds fees into commission; there is no separate field.
+                "fee": None,
+                "closed": detail is not None,
+                "entry_price": (
+                    None
+                    if detail is None
+                    else detail.get("entryPrice")
+                ),
+                "time": _millis_to_seconds(
+                    row.get("executionTimestamp") or row.get("createTimestamp")
+                ),
+                "comment": str(row.get("comment") or ""),
+                # Kept for diagnosis: an operator reconciling a broker's numbers
+                # needs to see the message, and a decoder must never be the
+                # reason a field looks absent. The API strips it unless asked.
+                "raw": dict(row),
+            }
+        )
+    return records
+

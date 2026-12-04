@@ -19,6 +19,7 @@ import {
   FlaskConical,
   LayoutDashboard,
   LineChart,
+  ListChecks,
   Lock,
   Menu,
   PieChart,
@@ -41,6 +42,7 @@ import LiveMarket from './pages/LiveMarket.jsx';
 import Signals from './pages/Signals.jsx';
 import Strategies from './pages/Strategies.jsx';
 import Automation from './pages/Automation.jsx';
+import ExecutionCentre from './pages/ExecutionCentre.jsx';
 import Terminal from './pages/Terminal.jsx';
 import Brokers from './pages/Brokers.jsx';
 import Accounts from './pages/Accounts.jsx';
@@ -59,6 +61,7 @@ const NAV_ITEMS = [
   { id: 'signals', label: 'Trading Signals', icon: Radio },
   { id: 'strategies', label: 'Strategy Center', icon: Cpu },
   { id: 'automation', label: 'Automated Trading', icon: Bot },
+  { id: 'execution', label: 'Execution Centre', icon: ListChecks },
   { id: 'terminal', label: 'Trade Terminal', icon: CandlestickChart },
   { id: 'brokers', label: 'Broker Connections', icon: Cable },
   { id: 'accounts', label: 'Accounts', icon: Wallet },
@@ -130,6 +133,8 @@ export default function App() {
         return <Strategies {...pageProps} />;
       case 'automation':
         return <Automation {...pageProps} />;
+      case 'execution':
+        return <ExecutionCentre {...pageProps} />;
       case 'terminal':
         return <Terminal {...pageProps} />;
       case 'brokers':

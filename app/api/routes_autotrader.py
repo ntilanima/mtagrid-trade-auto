@@ -745,6 +745,225 @@ def protect_autotrader(payload: AutotraderProtectRequest | None = None) -> dict:
     }
 
 
+@router.get("/brokers/health")
+def brokers_health() -> dict:
+    """Per-broker diagnostics for the console.
+
+    Read-only: it never connects, never submits and never returns a secret.  A
+    broker the engine already holds is asked directly, so the answer describes
+    the live session rather than a fresh configuration probe; a broker that is
+    not connected is still probed so "bridge down" and "not connected yet" are
+    different answers.
+    """
+
+    generated_at = datetime.now(timezone.utc).isoformat()
+    engine = _RUNTIME.engine
+    connected: dict[str, BrokerAdapter] = dict(engine.adapters) if engine is not None else {}
+
+    brokers: dict[str, dict] = {}
+    for name in ("mt5", "ctrader"):
+        adapter = connected.get(name)
+        if adapter is None:
+            try:
+                adapter = _build_adapter(name, settings)
+            except BrokerError as exc:
+                brokers[name] = {
+                    "broker": name,
+                    "state": "not_configured",
+                    "healthy": False,
+                    "connected": False,
+                    "detail": str(exc),
+                    "code": exc.code,
+                }
+                continue
+            except Exception as exc:  # pragma: no cover - defensive
+                brokers[name] = {
+                    "broker": name,
+                    "state": "unavailable",
+                    "healthy": False,
+                    "connected": False,
+                    "detail": type(exc).__name__,
+                }
+                continue
+        try:
+            brokers[name] = dict(adapter.health())
+        except Exception as exc:  # pragma: no cover - defensive
+            brokers[name] = {
+                "broker": name,
+                "state": "unavailable",
+                "healthy": False,
+                "connected": False,
+                "detail": type(exc).__name__,
+            }
+
+    authorisation = _authorisation()
+    return {
+        "generated_at": generated_at,
+        "routing": authorisation.routing.value,
+        "layer_enabled": authorisation.layer_enabled,
+        "live_allowed": authorisation.live_allowed,
+        "brokers": brokers,
+    }
+
+
+@router.get("/executions")
+def executions(
+    limit: int = 25,
+    broker: str | None = None,
+    status: str | None = None,
+) -> dict:
+    """The execution lifecycle: what each order was, and what happened to it.
+
+    Read-only. ``/api/autotrader`` reports the *current* posture; this reports
+    the path — a signal refused by the risk gate, an order the broker
+    acknowledged but never filled, a position closed by protective management.
+
+    A ledger row written before the lifecycle log existed has no events. Rather
+    than draw a fabricated history, the response marks it
+    ``derived_from_ledger: true`` and the console says so.
+    """
+
+    from app.execution.events import (
+        DatabaseExecutionEventStore,
+        build_timeline,
+        summarise,
+    )
+
+    window = max(1, min(int(limit or 25), 100))
+    broker_key = (broker or "").strip().lower() or None
+    status_key = (status or "").strip().lower() or None
+
+    ledger_rows: list[dict] = []
+    ledger_ok = True
+    try:
+        ledger_rows = [
+            entry.to_dict() for entry in _RUNTIME.store.recent(max(window * 4, 120))
+        ]
+    except Exception:  # pragma: no cover - the table may not exist yet
+        ledger_ok = False
+        logger.warning(
+            "Execution ledger unavailable", extra={"event": "ledger_unavailable"}
+        )
+
+    store = getattr(_RUNTIME.engine, "events", None) if _RUNTIME.engine else None
+    events_ok = True
+    recent_events: list = []
+    try:
+        event_store = store or DatabaseExecutionEventStore()
+        recent_events = list(event_store.recent(limit=max(window * 20, 400)))
+    except Exception:  # pragma: no cover - the table may not exist yet
+        events_ok = False
+        logger.warning(
+            "Execution event log unavailable",
+            extra={"event": "execution_events_unavailable"},
+        )
+
+    grouped: dict[str, list] = {}
+    for event in recent_events:
+        grouped.setdefault(event.client_order_id, []).append(event)
+
+    timelines: list[dict] = []
+    seen: set[str] = set()
+    for row in ledger_rows:
+        key = str(row.get("client_order_id") or "")
+        seen.add(key)
+        if broker_key and str(row.get("broker") or "").lower() != broker_key:
+            continue
+        timelines.append(build_timeline(row, grouped.get(key, [])))
+
+    # A signal refused before it ever became an order has events and no ledger
+    # row. It belongs in the timeline: "risk rejected" is exactly what §12 asks
+    # the Execution Centre to show.
+    for key, events in grouped.items():
+        if key in seen:
+            continue
+        latest = events[-1]
+        if broker_key and str(latest.broker or "").lower() != broker_key:
+            continue
+        timelines.append(build_timeline(None, events))
+
+    if status_key:
+        timelines = [
+            item
+            for item in timelines
+            if str(item.get("status") or "").lower() == status_key
+            or str(item.get("code") or "").lower() == status_key
+        ]
+
+    timelines.sort(key=lambda item: str(item.get("last_at") or ""), reverse=True)
+    selected = timelines[:window]
+
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "count": len(selected),
+        "limit": window,
+        "broker": broker_key,
+        "status": status_key,
+        "ledger_available": ledger_ok,
+        "events_available": events_ok,
+        "events_durable": bool(getattr(store, "durable", True)) if store else True,
+        "summary": summarise(selected),
+        "executions": selected,
+    }
+
+
+@router.get("/trade-history")
+def trade_history(days: int = 7, include_raw: bool = False) -> dict:
+    """Realised deals the connected brokers reported. Read-only.
+
+    This is what the broker actually booked — profit, commission, swap and fee
+    per closed deal — which is the only honest source for those numbers. A
+    broker that cannot answer says so per broker instead of contributing zeroes,
+    and the window is clamped to what each API accepts.
+
+    ``include_raw=1`` adds the broker's own message for each deal. It is off by
+    default (the normalised fields are the contract) and exists so an operator
+    can reconcile a discrepancy without packet capture.
+    """
+
+    engine = _require_engine()
+    window = max(1, min(int(days or 7), 30))
+
+    brokers: dict[str, dict] = {}
+    trades: list[dict] = []
+    for name, adapter in sorted(engine.adapters.items()):
+        if not adapter.is_connected:
+            brokers[name] = {"available": False, "reason": "not connected", "count": 0}
+            continue
+        try:
+            rows = adapter.trade_history(days=window)
+        except BrokerError as exc:
+            brokers[name] = {
+                "available": False,
+                "reason": str(exc),
+                "code": exc.code,
+                "count": 0,
+            }
+            continue
+        except Exception as exc:  # pragma: no cover - defensive
+            brokers[name] = {
+                "available": False,
+                "reason": type(exc).__name__,
+                "count": 0,
+            }
+            continue
+        brokers[name] = {"available": True, "count": len(rows)}
+        for row in rows:
+            payload = row.to_dict()
+            if not include_raw:
+                payload.pop("raw", None)
+            trades.append(payload)
+
+    trades.sort(key=lambda row: str(row.get("closed_at") or ""), reverse=True)
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "days": window,
+        "count": len(trades),
+        "brokers": brokers,
+        "trades": trades,
+    }
+
+
 @router.post("/reconcile")
 def reconcile_autotrader(
     payload: AutotraderReconcileRequest | None = None,

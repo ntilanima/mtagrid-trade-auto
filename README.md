@@ -467,6 +467,7 @@ recovery).
 | [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) | trust boundaries, authentication, the seven execution controls, fail-closed behaviour, known gaps |
 | [docs/TRADING_RISK_POLICY.md](docs/TRADING_RISK_POLICY.md) | every money limit the code enforces, sizing maths, kill-switch semantics |
 | [docs/BROKER_ADAPTER_STATUS.md](docs/BROKER_ADAPTER_STATUS.md) | per-broker capability matrix, what is simulated vs verified |
+| [docs/MT5_BRIDGE.md](docs/MT5_BRIDGE.md) | the Windows MT5 bridge: install, security, state vocabulary, verification checklist |
 | [docs/BACKTEST_VALIDATION.md](docs/BACKTEST_VALIDATION.md) | what the backtester guarantees, its limitations, and what would be required before any profitability claim |
 | [docs/FRONTEND_SETTINGS_AUDIT.md](docs/FRONTEND_SETTINGS_AUDIT.md) | what was configurable before this upgrade, the gaps and the design decisions |
 | [docs/FRONTEND_SETTINGS_IMPLEMENTATION.md](docs/FRONTEND_SETTINGS_IMPLEMENTATION.md) | settings service, API, migration, validation rules, tests, restart/reconnect matrix |

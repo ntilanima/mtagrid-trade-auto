@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from typing import Any
 
 from app.broker.errors import (
     BrokerConnectionError,
@@ -31,6 +32,7 @@ from app.broker.models import (
     PendingOrder,
     Position,
     Quote,
+    TradeRecord,
 )
 
 __all__ = ["BrokerAdapter"]
@@ -213,3 +215,37 @@ class BrokerAdapter(ABC):
 
     def unprotected_positions(self) -> list[Position]:
         return [position for position in self.positions() if not position.protected]
+
+    def trade_history(self, days: int = 7) -> list[TradeRecord]:
+        """Closed deals with the realised money the broker reported.
+
+        Optional: an adapter that cannot answer returns nothing rather than
+        guessing, and the caller keeps ``None`` for each unknown amount.
+        """
+
+        return []
+
+    def health(self) -> dict[str, Any]:
+        """A best-effort diagnostic snapshot.
+
+        Never raises and never invents a healthy state: an adapter that cannot
+        answer is reported unhealthy rather than assumed to be fine. Adapters
+        that can reach further (a bridge, a read-only feed) override this and
+        add their own ``state`` value.
+        """
+
+        try:
+            connected = bool(self.is_connected)
+            environment = self.environment.value
+        except Exception:  # pragma: no cover - defensive
+            connected = False
+            environment = "unknown"
+        return {
+            "broker": self.name,
+            "connected": connected,
+            "healthy": connected,
+            "simulated": False,
+            "environment": environment,
+            "state": "connected" if connected else "disconnected",
+        }
+
