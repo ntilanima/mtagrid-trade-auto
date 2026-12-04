@@ -61,6 +61,48 @@ const AUTOMATION_CHIP = {
   halted: { label: 'TRADING HALTED', variant: 'danger' },
 };
 
+const BROKER_LABEL = { mt5: 'MT5', ctrader: 'cTrader' };
+
+/** "cTrader+MT5 DEMO" from the ready scope ids, or NO ORDER PATH. */
+function orderPathLabel(ready = []) {
+  if (!ready.length) return 'NO ORDER PATH';
+  const brokers = [...new Set(ready.map((id) => id.split('_')[0]))].map(
+    (broker) => BROKER_LABEL[broker] || broker.toUpperCase()
+  );
+  const environments = [...new Set(ready.map((id) => id.split('_')[1]))].map((env) =>
+    env.toUpperCase()
+  );
+  return `${brokers.join('+')} ${environments.join('/')} `;
+}
+
+/**
+ * One line per account for the chip tooltip.
+ *
+ * Paper is listed but marked as not part of readiness: the header must speak
+ * for all five accounts, not just the ledger.
+ */
+function accountsSummary(automation) {
+  const accounts = automation?.accounts || {};
+  const ready = new Set(accounts.ready || []);
+  const blocked = accounts.blocked || {};
+  const lines = ['paper: internal ledger (never places a broker order)'];
+  const scopeIds = Object.keys(blocked).concat([...ready]);
+  for (const id of scopeIds) {
+    lines.push(`${id}: ${ready.has(id) ? 'ready' : blocked[id]}`);
+  }
+  const scheduler = automation?.scheduler;
+  if (scheduler) {
+    lines.push(
+      scheduler.running
+        ? `loop: running every ${scheduler.interval_seconds}s (${scheduler.ticks} ticks, last ${scheduler.last_reason || 'pending'})`
+        : scheduler.enabled
+          ? 'loop: enabled but not running'
+          : 'loop: disabled (manual cycles only)'
+    );
+  }
+  return lines.join('\n');
+}
+
 const NAV_ITEMS = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'intelligence', label: 'Market Intelligence', icon: LineChart },
@@ -111,6 +153,8 @@ export default function App() {
   //: broker account scopes. It is never inferred from the paper ledger, and a
   //: released kill switch alone does not make it "ready".
   const automation = status.data?.automation || null;
+  const readyScopes = automation?.accounts?.ready || [];
+  const accountMoney = automation?.accounts?.money || {};
   const automationState = AUTOMATION_CHIP[automation?.state]
     ? automation.state
     : halted
@@ -201,29 +245,64 @@ export default function App() {
           <div className="hidden md:flex items-center gap-1.5 ml-2">
             <Badge
               variant={AUTOMATION_CHIP[automationState].variant}
-              title={automation?.detail || 'Automation state unavailable from /api/status.'}
+              title={`${automation?.detail || 'Automation state unavailable from /api/status.'}
+
+${accountsSummary(automation)}`}
             >
               {AUTOMATION_CHIP[automationState].label}
+              {automation?.scheduler?.running ? ' · LOOP' : ''}
+            </Badge>
+            <Badge
+              variant={readyScopes.length ? 'purple' : 'neutral'}
+              title={
+                readyScopes.length
+                  ? `Accounts that can take an order right now: ${readyScopes.join(', ')}`
+                  : 'No account can take an order: see the automation chip for the missing prerequisite.'
+              }
+            >
+              {orderPathLabel(readyScopes).trim()}
             </Badge>
             <Badge variant="warning">{liveAuthorised ? 'LIVE AUTHORISED' : 'LIVE LOCKED'}</Badge>
-            <Badge variant="purple">{(status.data?.trading_mode || 'paper').toUpperCase()}</Badge>
           </div>
         </div>
 
         <div className="flex items-center gap-2">
-          <div
-            className="hidden sm:flex items-center gap-2 px-2.5 py-1 rounded-lg bg-[#131620] border border-[#252A3C] text-[11px] font-mono"
-            title="Paper account balance (simulated). No broker account balance is included."
-          >
-            <Wallet className="w-3.5 h-3.5 text-violet-300" />
-            {wallet ? (
-              <>
-                <span className="text-[10px] uppercase text-amber-300/80">paper</span>
-                {`${wallet.balance.toLocaleString('en-US', { maximumFractionDigits: 2 })} ${wallet.currency}`}
-              </>
-            ) : (
-              '—'
-            )}
+          <div className="hidden sm:flex items-center gap-1.5">
+            <div
+              className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-[#131620] border border-[#252A3C] text-[11px] font-mono"
+              title="Paper account balance (simulated). No broker account balance is included here."
+            >
+              <Wallet className="w-3.5 h-3.5 text-violet-300" />
+              {wallet ? (
+                <>
+                  <span className="text-[10px] uppercase text-amber-300/80">paper</span>
+                  {`${wallet.balance.toLocaleString('en-US', { maximumFractionDigits: 2 })} ${wallet.currency}`}
+                </>
+              ) : (
+                '—'
+              )}
+            </div>
+            {Object.entries(accountMoney)
+              .sort(([a], [b]) => {
+                // Same order as the account tabs, so the header and the page agree.
+                const order = ['paper', 'ctrader_demo', 'ctrader_live', 'mt5_demo', 'mt5_live'];
+                return order.indexOf(a) - order.indexOf(b);
+              })
+              .map(([scopeId, account]) => {
+              const [broker, environment] = scopeId.split('_');
+              return (
+                <div
+                  key={scopeId}
+                  className="hidden xl:flex items-center gap-2 px-2.5 py-1 rounded-lg bg-[#131620] border border-[#252A3C] text-[11px] font-mono"
+                  title={`${BROKER_LABEL[broker] || broker} ${environment} account ${account.account} — reported by the adapter, not added to any other figure.`}
+                >
+                  <span className="text-[10px] uppercase text-sky-300/80">
+                    {BROKER_LABEL[broker] || broker} {environment}
+                  </span>
+                  {`${Number(account.balance).toLocaleString('en-US', { maximumFractionDigits: 2 })} ${account.currency}`}
+                </div>
+                );
+              })}
           </div>
           <button
             type="button"

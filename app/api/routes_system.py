@@ -212,6 +212,17 @@ def status_summary(db: Session = Depends(get_db)) -> dict:
         session_environments=session.get("environments") or {},
     )
 
+    # The loop that actually runs cycles, and the cached money per account, so
+    # the header can speak for every account instead of the paper ledger alone.
+    from app.execution.scheduler import scheduler as autotrade_scheduler
+
+    automation["scheduler"] = autotrade_scheduler.status()
+    automation["accounts"]["money"] = {
+        f"{broker}_{environment}": snapshot
+        for broker, environment in (session.get("environments") or {}).items()
+        if (snapshot := (session.get("accounts") or {}).get(broker))
+    }
+
     return {
         "app": settings.app_name,
         "version": settings.app_version,

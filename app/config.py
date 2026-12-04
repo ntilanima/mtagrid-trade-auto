@@ -202,6 +202,13 @@ class Settings(BaseSettings):
     hybrid_dual_execution: bool = False
 
     # --- MT5 execution ------------------------------------------------
+    # --- autotrade scheduler ------------------------------------------
+    # Off by default. When on, one cycle runs per interval, and each cycle is
+    # still gated by readiness (session, opt-in, routing, kill switch) -- an
+    # enabled scheduler does not bypass a single check.
+    autotrade_scheduler_enabled: bool = False
+    autotrade_interval_seconds: int = 60
+
     # True runs the simulated terminal: no Windows terminal is required and no
     # broker is contacted.  Set it to false to use the bridge or the native
     # Windows integration.
@@ -462,6 +469,20 @@ class Settings(BaseSettings):
                 "hybrid_dual_execution requires broker_routing=hybrid; one signal "
                 "is never sent to both brokers implicitly"
             )
+        if self.autotrade_scheduler_enabled:
+            if not (10 <= int(self.autotrade_interval_seconds) <= 3600):
+                raise ValueError(
+                    "AUTOTRADE_INTERVAL_SECONDS must be between 10 and 3600: a "
+                    "tighter loop than ten seconds is a load problem on every "
+                    "broker, and looser than an hour is not automation"
+                )
+            if not self.ctrader_demo_autotrade_enabled:
+                raise ValueError(
+                    "AUTOTRADE_SCHEDULER_ENABLED requires "
+                    "CTRADER_DEMO_AUTOTRADE_ENABLED: the scheduler only decides "
+                    "when a cycle runs, the opt-in decides whether it may trade"
+                )
+
         if self.execution_environment == "live" and not self.execution_layer_enabled:
             raise ValueError(
                 "execution_environment=live requires execution_layer_enabled=true"

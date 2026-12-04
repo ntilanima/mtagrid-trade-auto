@@ -88,9 +88,16 @@ def create_app() -> FastAPI:
             live_trading="disabled",
         )
         metrics.increment("startups")
+        # The autotrade loop is off unless explicitly enabled, and it re-checks
+        # readiness every tick: enabling it never bypasses the kill switch, the
+        # opt-in or the risk gate.
+        from app.execution.scheduler import scheduler as autotrade_scheduler
+
+        await autotrade_scheduler.start()
         try:
             yield
         finally:
+            await autotrade_scheduler.stop()
             notify(
                 "bot_stopped",
                 "MtaaGrid Auto is shutting down.",

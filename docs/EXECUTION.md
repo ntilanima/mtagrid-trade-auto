@@ -538,7 +538,42 @@ one — and a scope that cannot be used reports the reason an operator can act o
 "PERMITTED" as a form of refusal.
 
 The chip's tooltip carries `detail`, so "idle" always says *what* is missing
-rather than just asserting a state.
+rather than just asserting a state. It also lists every account scope and the
+loop's state, because the header must speak for all five accounts — the paper
+ledger alone cannot answer "can this trade?".
+
+### The scheduler is opt-in, and bypasses nothing
+
+Nothing used to run a cycle on its own; the Automated Trading page had to be
+clicked. `app/execution/scheduler.py` is that clock and only that clock:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `AUTOTRADE_SCHEDULER_ENABLED` | `false` | run one cycle per interval |
+| `AUTOTRADE_INTERVAL_SECONDS` | `60` | 10–3600; tighter is a load problem on every broker |
+
+Enabling it requires `CTRADER_DEMO_AUTOTRADE_ENABLED=true` — the scheduler
+decides *when*, the opt-in decides *whether* — and the process refuses to start
+otherwise rather than running a loop that can never act.
+
+Each tick re-evaluates readiness and then calls the same `run_cycle()` the
+endpoint uses, naming the broker it drives (the hybrid primary when it is ready,
+so the choice is stable between ticks); routing and dual execution are still the
+engine's decision. Consequences worth knowing:
+
+* **a halt, a dropped bridge or a revoked approval stops the loop on the next
+  beat**, not at the next restart — readiness is never captured at start-up;
+* **a refusal is a normal outcome** (`NO_SIGNAL`, `STALE_DATA`, `NOT_READY:IDLE`)
+  and is reported as such; a raised exception is caught, counted in `failures`
+  and stored in `last_error`, and the loop continues, so a transient broker error
+  cannot silently end automation while the console still says "ready";
+* **the state is visible**: `/api/status.automation.scheduler` reports `enabled`,
+  `running`, `interval_seconds`, `ticks`, `failures`, `last_run_at`,
+  `last_reason`, `last_orders` and `last_error`, and the header chip appends
+  `· LOOP` while the loop is running.
+
+`POST /api/autotrader/cycle` still exists and is unchanged: the loop is a second
+caller of the same function, not a second path to the broker.
 
 ## Lifecycle log and the Execution Centre
 

@@ -47,6 +47,8 @@ from app.execution.engine import ExecutionEngine, ManagementRules
 from app.db.database import SessionLocal
 from app.execution.performance import summarise_realised
 from app.execution.state import DatabaseExecutionStore
+from app.execution.runtime import RUNTIME, engine_state
+from app.execution.runtime import reset_runtime as _reset_runtime
 from app.execution.tracker import PositionTracker, load_equity_series
 from app.execution.validation import compare_paper_and_broker
 from app.market_data.instruments import get_instrument
@@ -60,52 +62,16 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/autotrader", tags=["autotrader"])
 
 
-class _Runtime:
-    """Process-local engine and ledger handle for the panel."""
-
-    def __init__(self) -> None:
-        self.lock = threading.Lock()
-        self.engine: ExecutionEngine | None = None
-        self.store = DatabaseExecutionStore()
-        self.connected_at: datetime | None = None
-
-
-_RUNTIME = _Runtime()
+#: The session lives in ``app.execution.runtime`` so the scheduler can reach it
+#: without importing this router. ``_RUNTIME`` stays as the local name the whole
+#: module already uses.
+_RUNTIME = RUNTIME
 
 
 def reset_runtime() -> None:
     """Disconnect and drop the engine.  Tests call this between cases."""
 
-    with _RUNTIME.lock:
-        engine = _RUNTIME.engine
-        _RUNTIME.engine = None
-        _RUNTIME.connected_at = None
-    if engine is not None:
-        engine.disconnect_all()
-
-
-def engine_state() -> dict:
-    """Process-local session state, for other routers and the status payload.
-
-    Cheap and side-effect free: it reads the objects already in memory and never
-    opens a connection. ``environments`` is what tells a caller whether the
-    *demo* or the *live* scope of a broker is the reachable one.
-    """
-
-    engine = _RUNTIME.engine
-    if engine is None:
-        return {"connected": False, "environments": {}, "connected_at": None}
-    return {
-        "connected": True,
-        "environments": {
-            name: adapter.environment.value
-            for name, adapter in engine.adapters.items()
-            if adapter.is_connected
-        },
-        "connected_at": (
-            None if _RUNTIME.connected_at is None else _RUNTIME.connected_at.isoformat()
-        ),
-    }
+    _reset_runtime()
 
 
 def _authorisation() -> ExecutionAuthorisation:

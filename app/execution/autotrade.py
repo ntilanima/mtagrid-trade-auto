@@ -50,6 +50,7 @@ def run_cycle(
     engine: ExecutionEngine,
     session,
     *,
+    broker: str | None = None,
     symbol: str | None = None,
     timeframe: str | None = None,
     limit: int | None = None,
@@ -70,13 +71,25 @@ def run_cycle(
     except BrokerError as exc:
         return _refusal(exc.code, str(exc))
 
-    names = sorted(engine.adapters)
-    if len(names) != 1:
-        return _refusal(
-            "BROKER_REQUIRED",
-            f"a cycle needs exactly one connected broker; connected: {names}",
-        )
-    broker = names[0]
+    if broker is None:
+        # One broker per cycle keeps a single quote path for the signal. A
+        # caller that already knows its target (the scheduler, which works from
+        # the account scopes) names it instead.
+        names = sorted(engine.adapters)
+        if len(names) != 1:
+            return _refusal(
+                "BROKER_REQUIRED",
+                f"a cycle needs exactly one connected broker; connected: {names}",
+            )
+        broker = names[0]
+    else:
+        broker = str(broker).strip().lower()
+        if broker not in engine.adapters:
+            return _refusal(
+                "BROKER_NOT_CONFIGURED",
+                f"{broker} is not one of the adapters this routing built "
+                f"({sorted(engine.adapters)})",
+            )
     adapter = engine.adapters[broker]
     if not adapter.is_connected:
         return _refusal(
