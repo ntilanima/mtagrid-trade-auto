@@ -1,10 +1,29 @@
 # Mobile application — decision and plan
 
-**Status: NOT IMPLEMENTED.** There is no Android app, no `manifest.json`, no
-service worker and no push channel. What exists is a responsive React console
-(Tailwind breakpoints in 20 page files, `viewport` meta in `frontend/index.html`)
-served at `/app`. This page records the decision, the prerequisites, and what must
-*not* be built.
+**Status: installable PWA implemented; no native shell yet.** The console ships a
+web app manifest, real PNG icons, a service worker and an offline page, so it can
+be installed to an Android home screen and opens without browser chrome.
+
+A Capacitor (or native) shell is *not* built: there is no Android SDK in this
+environment, and a scaffold that cannot be compiled would be a placeholder
+declared complete — which the project's working rules forbid.
+
+---
+
+## 0. What exists today (verified)
+
+| Piece | File | Behaviour |
+|---|---|---|
+| Manifest | `frontend/public/manifest.webmanifest` | `standalone`, scoped to `/app/`, two shortcuts |
+| Icons | `icon-192`, `icon-512`, `icon-maskable-512`, `apple-touch-icon` | real PNGs from `scripts/make_pwa_icons.py`, no image library |
+| Service worker | `frontend/public/sw.js` | network-first navigation, offline fallback, **never touches `/api`** |
+| Offline page | `frontend/public/offline.html` | says the engines run on the server, so losing signal is not losing trades |
+| Registration | `frontend/src/main.jsx` | production build only, scope `/app/` |
+
+`tests/test_pwa_assets.py` (11 tests) asserts the installability fields *and* the
+cache policy: the worker must not know `/api/`, `/metrics`, `/health`, `/livez` or
+`/ready`, must ignore non-GET, and must refuse anything carrying `Authorization`
+or `X-API-Key`.
 
 ---
 
@@ -25,8 +44,8 @@ unchanged by this page.
 
 | Option | Verdict | Why |
 |---|---|---|
-| **Capacitor** (WebView shell around the built `frontend/dist`) | **chosen** | The console already exists and polls the API; Capacitor adds native push, secure storage, deep links and a Play-Store-shippable artefact without a second UI codebase |
-| PWA only | interim fallback | Fastest to ship, but weak background execution and no reliable push on iOS; acceptable for a pilot, not the target |
+| **Capacitor** (WebView shell around the built `frontend/dist`) | **next step** | The console already exists and polls the API; Capacitor adds native push, secure storage, deep links and a Play-Store-shippable artefact without a second UI codebase |
+| PWA (this milestone) | **done** | Installable today, no new dependency, and the safest cache policy available |
 | React Native | rejected | A full second UI implementation for the same 19 screens, with its own state management and its own bugs |
 | Flutter | rejected | Same, plus a third language in the project |
 | Native Kotlin | rejected | Same, plus the console would then have to be maintained twice |

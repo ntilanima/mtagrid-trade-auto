@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="robots" content="noindex, nofollow" />
+    <title>MtaaGrid Auto — offline</title>
+    <style>
+      :root { color-scheme: dark; }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: grid;
+        place-items: center;
+        background: #0b0f1a;
+        color: #e5e7eb;
+        font: 14px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif;
+        padding: 24px;
+      }
+      main { max-width: 34rem; }
+      h1 { font-size: 17px; margin: 0 0 8px; }
+      p { color: #a1a1aa; margin: 0 0 12px; }
+      code { background: #161a24; padding: 1px 5px; border-radius: 4px; }
+      a { color: #a78bfa; }
+      .note { border-left: 2px solid #7c5cff; padding-left: 12px; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>You are offline</h1>
+      <p>
+        The console could not reach the MtaaGrid Auto backend. Nothing was lost:
+        <strong>the trading engines run on the server</strong>, not in this browser,
+        so a phone losing signal does not stop them.
+      </p>
+      <p>
+        This page is the only thing cached offline on purpose. Account data, positions
+        and balances are <strong>never</strong> cached — a stale balance shown as current
+        would be worse than no balance at all.
+      </p>
+      <p class="note">
+        Reconnect and <a href="/app/">reload the console</a> to see current figures.
+        If this device has no network for a while, the engines keep trading only if
+        they were started on the server; check with the engine status on the console,
+        or <code>GET /api/engines</code> from another device.
+      </p>
+    </main>
+  </body>
+</html>

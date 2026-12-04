@@ -1,0 +1,54 @@
+{
+  "name": "MtaaGrid Auto",
+  "short_name": "MtaaGrid",
+  "description": "Operator console for the MtaaGrid Auto trading platform. Read and control engines; live trading is disabled in this build.",
+  "id": "/app/",
+  "start_url": "/app/",
+  "scope": "/app/",
+  "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
+  "orientation": "any",
+  "background_color": "#0B0F1A",
+  "theme_color": "#0B0F1A",
+  "categories": ["finance", "productivity", "business"],
+  "icons": [
+    {
+      "src": "/app/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/app/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/app/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/app/apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Command Centre",
+      "short_name": "Centre",
+      "url": "/app/",
+      "description": "Engines, orders and activity at a glance"
+    },
+    {
+      "name": "Risk",
+      "short_name": "Risk",
+      "url": "/app/#risk",
+      "description": "Account risk state and halts"
+    }
+  ],
+  "prefer_related_applications": false
+}
