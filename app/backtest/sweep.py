@@ -28,25 +28,19 @@ import pandas as pd
 from app.backtest.engine import BacktestError, BacktestResult, run_backtest
 from app.config import Settings, settings
 from app.market_data.instruments import normalise_symbol, normalise_timeframe
+from app.strategies import DEFAULT_STRATEGY
 from app.strategies.base import Strategy
-from app.strategies.ema_trend import EmaTrendConfig, EmaTrendStrategy
+from app.strategies.registry import StrategySpec, registry
 
 logger = logging.getLogger(__name__)
 
-#: Terms of the strategy this module knows how to rebuild and rank.
-SUPPORTED_STRATEGIES = (EmaTrendStrategy.name,)
-
-#: Indicator periods are not sweepable here: the prepared frame carries
-#: period-14 RSI/ATR/ADX series, and changing them would need a different
-#: indicator pipeline (and a separate, deliberate change).
+#: Indicator periods are not sweepable here: the prepared frame carries period-14
+#: RSI/ATR/ADX series, and changing them would need a different indicator pipeline
+#: (and a separate, deliberate change).
 UNSUPPORTED_GRID_PARAMS = frozenset({"rsi_period", "atr_period", "adx_period"})
 
-SWEEPABLE_PARAMS: tuple[str, ...] = tuple(
-    name
-    for name in EmaTrendConfig.__dataclass_fields__
-    if name not in UNSUPPORTED_GRID_PARAMS
-)
-
+#: Kept for the historical default grid (trend strategy) and for callers that
+#: imported it.  Any other strategy gets its grid from its own declaration.
 DEFAULT_GRID: dict[str, list[Any]] = {
     "ema_fast": [20, 50],
     "ema_slow": [100, 200],
@@ -55,7 +49,65 @@ DEFAULT_GRID: dict[str, list[Any]] = {
     "reward_risk_target": [1.5, 2.0, 3.0],
 }
 
-_INT_FIELDS = frozenset({"ema_fast", "ema_slow", "pullback_lookback"})
+#: How many parameters a generated grid varies.  Two values each, so the grid stays
+#: at 2^width combinations.
+DEFAULT_GRID_WIDTH = 3
+
+_INT_FIELDS = frozenset({"ema_fast", "ema_slow", "pullback_lookback", "cross_lookback", "rsi_period", "atr_period", "adx_period"})
+
+
+def supported_strategies() -> tuple[str, ...]:
+    """Every registered strategy can be swept and walked forward.
+
+    This used to be a one-element tuple naming the trend strategy, which meant a
+    newly registered strategy could be traded but never validated — the worst of
+    both worlds. The registry is the single source of truth now.
+    """
+
+    return tuple(registry.keys())
+
+
+def sweepable_params(spec: StrategySpec) -> tuple[str, ...]:
+    """Numeric parameters of ``spec`` a grid may vary."""
+
+    return tuple(
+        parameter.name
+        for parameter in spec.parameters
+        if parameter.kind in ("int", "float") and parameter.name not in UNSUPPORTED_GRID_PARAMS
+    )
+
+
+def default_grid(spec: StrategySpec) -> dict[str, list[Any]]:
+    """A small, bounded grid derived from the strategy's own declaration.
+
+    Two values per parameter — the default and one step in a direction that stays
+    inside the declared bounds — so a grid exists for any strategy without
+    hand-writing one.
+    """
+
+    if spec.key == DEFAULT_STRATEGY:
+        return dict(DEFAULT_GRID)
+    grid: dict[str, list[Any]] = {}
+    # Three parameters, not all of them: a generated 2^N grid is a compute trap —
+    # a walk-forward multiplies it by the number of folds and the bars per fold.
+    # An operator who wants a wider grid passes one explicitly.
+    for parameter in spec.parameters:
+        if len(grid) >= DEFAULT_GRID_WIDTH:
+            break
+        if parameter.kind not in ("int", "float"):
+            continue
+        if parameter.name in UNSUPPORTED_GRID_PARAMS:
+            continue
+        step = parameter.step or (1 if parameter.kind == "int" else 0.5)
+        candidate = parameter.default + step
+        if parameter.maximum is not None and candidate > parameter.maximum:
+            candidate = parameter.default - step
+        if parameter.kind == "int":
+            candidate = int(round(candidate))
+            grid[parameter.name] = [int(parameter.default), candidate]
+        else:
+            grid[parameter.name] = [float(parameter.default), float(candidate)]
+    return grid
 
 #: Usable bars a candidate must have *after* its warm-up before a sweep result
 #: means anything.  A frame that cannot supply them is rejected up front
@@ -108,28 +160,42 @@ def _coerce_value(name: str, value: Any) -> int | float:
 def expand_grid(
     grid: dict[str, Sequence[Any]] | None = None,
     *,
+    strategy: str | None = None,
     max_combinations: int = 60,
-) -> list[EmaTrendConfig]:
-    """Turn ``{param: [values]}`` into validated, de-duplicated configurations."""
+) -> list[dict[str, Any]]:
+    """Turn ``{param: [values]}`` into validated parameter mappings.
+
+    Returns plain mappings rather than a dataclass so the same function serves
+    every registered strategy: the spec validates each combination, which is the
+    only place that knows a strategy's rules (``ema_slow > ema_fast``).
+    """
 
     if max_combinations < 1:
         raise SweepError("max_combinations must be at least 1")
-    chosen = DEFAULT_GRID if grid is None else grid
+    spec = _spec(strategy)
+    chosen = default_grid(spec) if grid is None else grid
     if not isinstance(chosen, dict) or not chosen:
-        raise SweepError("parameters must be a non-empty mapping of parameter -> list of values")
+        raise SweepError(
+            "parameters must be a non-empty mapping of parameter -> list of values"
+        )
 
+    allowed = sweepable_params(spec)
     names = list(chosen)
-    unknown = [name for name in names if name not in SWEEPABLE_PARAMS]
+    unknown = [name for name in names if name not in allowed]
     if unknown:
         raise SweepError(
-            f"Unsupported sweep parameter(s): {', '.join(unknown)}. "
-            f"Supported: {', '.join(SWEEPABLE_PARAMS)}"
+            f"Unsupported sweep parameter(s) for {spec.key}: {', '.join(unknown)}. "
+            f"Supported: {', '.join(allowed)}"
         )
 
     values_per_name: list[list[int | float]] = []
     for name in names:
         values = chosen[name]
-        if isinstance(values, (str, bytes)) or not isinstance(values, (list, tuple)) or not values:
+        if (
+            isinstance(values, (str, bytes))
+            or not isinstance(values, (list, tuple))
+            or not values
+        ):
             raise SweepError(f"Grid values for {name!r} must be a non-empty list")
         values_per_name.append([_coerce_value(name, value) for value in values])
 
@@ -138,70 +204,85 @@ def expand_grid(
         total *= len(values)
     if total > max_combinations:
         raise SweepError(
-            f"Grid expands to {total} combinations; raise max_combinations (limit 200) "
-            "or narrow the grid"
+            f"Grid expands to {total} combinations; raise max_combinations "
+            "(limit 200) or narrow the grid"
         )
 
-    configs: dict[EmaTrendConfig, None] = {}
+    configs: list[dict[str, Any]] = []
+    seen: set[tuple] = set()
     rejected: list[str] = []
     for combination in itertools.product(*values_per_name):
         payload = dict(zip(names, combination))
         try:
-            configs[EmaTrendConfig(**payload)] = None
-        except (TypeError, ValueError) as exc:
+            resolved = spec.validate(payload)
+            # Construct it too: the spec's bounds cannot express a cross-field rule
+            # like ema_slow > ema_fast, and only the strategy knows that one.
+            spec.build(resolved)
+        except Exception as exc:  # noqa: BLE001 - the spec refuses what it refuses
             rejected.append(f"{payload}: {exc}")
+            continue
+        key = tuple(sorted(resolved.items()))
+        if key in seen:
+            continue
+        seen.add(key)
+        configs.append(resolved)
 
     if not configs:
         raise SweepError(
-            "No valid configuration in the grid: " + (rejected[0] if rejected else "empty grid")
+            "No valid configuration in the grid: "
+            + (rejected[0] if rejected else "empty grid")
         )
-    return list(configs)
+    return configs
 
 
-def required_warmup(configs: Iterable[EmaTrendConfig]) -> int:
+def required_warmup(
+    configs: Iterable[dict[str, Any]], spec: StrategySpec | None = None
+) -> int:
     """Bars needed before the first tradeable bar of any candidate."""
 
+    resolved = spec or _spec(None)
     return max(
-        max(220, config.ema_slow + config.pullback_lookback + 2) for config in configs
+        (resolved.build(values).required_history for values in configs),
+        default=resolved.min_history,
     )
 
 
-def required_bars(config: EmaTrendConfig) -> int:
+def required_bars(values: dict[str, Any], spec: StrategySpec | None = None) -> int:
     """Bars a single candidate needs to warm up *and* still evaluate bars.
 
-    The engine can technically replay a frame that only just clears the
-    warm-up, but the resulting metrics would come from a handful of bars.  A
-    candidate is therefore only considered backtestable when it keeps
-    ``MIN_EVALUATION_BARS`` usable bars after its warm-up.
+    The engine can technically replay a frame that only just clears the warm-up,
+    but the resulting metrics would come from a handful of bars. A candidate is
+    therefore only considered backtestable when it keeps ``MIN_EVALUATION_BARS``
+    usable bars after its warm-up.
     """
 
-    history = EmaTrendStrategy(config).required_history
-    return history + 1 + MIN_EVALUATION_BARS
+    resolved = spec or _spec(None)
+    return resolved.build(values).required_history + 1 + MIN_EVALUATION_BARS
 
 
 def _data_sufficiency_error(
-    total_bars: int, configs: Sequence[EmaTrendConfig]
+    total_bars: int, configs: Sequence[dict[str, Any]], spec: StrategySpec
 ) -> str | None:
     """Explain why ``configs`` cannot be backtested on ``total_bars`` bars.
 
-    Returns ``None`` when every combination has usable data.  Combinations are
+    Returns ``None`` when every combination has usable data. Combinations are
     never silently dropped: the caller turns this into a ``SweepError``.
     """
 
     shortfalls = [
-        (config, required_bars(config))
-        for config in configs
-        if total_bars < required_bars(config)
+        (values, required_bars(values, spec))
+        for values in configs
+        if total_bars < required_bars(values, spec)
     ]
     if not shortfalls:
         return None
 
-    config, needed = shortfalls[0]
-    history = EmaTrendStrategy(config).required_history
+    values, needed = shortfalls[0]
+    history = spec.build(values).required_history
+    described = ", ".join(f"{key}={value}" for key, value in sorted(values.items())[:3])
     detail = (
-        f"ema_fast={config.ema_fast}/ema_slow={config.ema_slow} needs at least "
-        f"{needed} bars ({history}-bar warm-up + {MIN_EVALUATION_BARS} usable bars); "
-        f"got {total_bars}"
+        f"{spec.key} [{described}] needs at least {needed} bars "
+        f"({history}-bar warm-up + {MIN_EVALUATION_BARS} usable bars); got {total_bars}"
     )
     if len(shortfalls) == len(configs):
         return f"No configuration could be backtested: {detail}"
@@ -209,6 +290,12 @@ def _data_sufficiency_error(
         f"{len(shortfalls)} of {len(configs)} configurations cannot be backtested: "
         f"{detail}"
     )
+
+
+#: The default strategy's sweepable parameters.  Kept as a module constant because
+#: ``app.backtest`` exports it; use ``sweepable_params(spec)`` for any other
+#: strategy.
+SWEEPABLE_PARAMS: tuple[str, ...] = sweepable_params(registry.get(DEFAULT_STRATEGY))
 
 
 # --- selection helpers --------------------------------------------------
@@ -271,11 +358,13 @@ def _resolve_instrument(frame: pd.DataFrame, symbol: str | None, timeframe: str 
     return resolved_symbol, resolved_timeframe
 
 
-def _ensure_supported(strategy_name: str | None) -> None:
-    if strategy_name and strategy_name.strip().lower() not in SUPPORTED_STRATEGIES:
-        raise SweepError(
-            f"Only {', '.join(SUPPORTED_STRATEGIES)} can be swept; got {strategy_name!r}"
-        )
+def _spec(strategy_name: str | None) -> StrategySpec:
+    """Resolve a strategy for a sweep, refusing anything unregistered."""
+
+    try:
+        return registry.get(strategy_name or DEFAULT_STRATEGY)
+    except Exception as exc:  # noqa: BLE001 - translated to a sweep refusal
+        raise SweepError(str(exc)) from exc
 
 
 def _run(
@@ -319,14 +408,14 @@ def run_parameter_sweep(
     """Backtest every configuration in ``grid`` over the supplied bars."""
 
     cfg = config or settings
-    _ensure_supported(strategy_name)
+    spec = _spec(strategy_name)
     symbol, timeframe = _resolve_instrument(frame, symbol, timeframe)
-    chosen_grid = DEFAULT_GRID if grid is None else grid
-    configs = expand_grid(chosen_grid, max_combinations=max_combinations)
+    chosen_grid = default_grid(spec) if grid is None else grid
+    configs = expand_grid(chosen_grid, strategy=spec.key, max_combinations=max_combinations)
 
     # Every combination must have enough usable data.  Refusing beats silently
     # ranking a candidate that only saw a handful of evaluation bars.
-    sufficiency_error = _data_sufficiency_error(len(frame), configs)
+    sufficiency_error = _data_sufficiency_error(len(frame), configs, spec)
     if sufficiency_error:
         raise SweepError(f"{sufficiency_error}. Supply more bars or a lighter grid.")
 
@@ -336,7 +425,7 @@ def run_parameter_sweep(
         try:
             outcome = _run(
                 frame,
-                EmaTrendStrategy(candidate),
+                spec.build(candidate),
                 cfg,
                 symbol,
                 timeframe,
@@ -345,12 +434,12 @@ def run_parameter_sweep(
                 commission_per_lot=commission_per_lot,
             )
         except BacktestError as exc:
-            skipped.append({"params": candidate.to_dict(), "reason": str(exc)})
+            skipped.append({"params": dict(candidate), "reason": str(exc)})
             continue
 
         results.append(
             {
-                "params": candidate.to_dict(),
+                "params": dict(candidate),
                 "score": _score(outcome.metrics, min_trades),
                 "metrics": _summarise(outcome.metrics),
                 "bars": outcome.bars,
@@ -406,7 +495,7 @@ def run_parameter_sweep(
         "report": "parameter_sweep",
         "symbol": symbol,
         "timeframe": timeframe,
-        "strategy": EmaTrendStrategy.name,
+        "strategy": spec.key,
         "bars": int(len(frame)),
         "data_source": data_source,
         "grid": {name: list(values) for name, values in chosen_grid.items()},
@@ -595,11 +684,11 @@ def run_walk_forward(
     """Select on in-sample windows, evaluate on the following out-of-sample bars."""
 
     cfg = config or settings
-    _ensure_supported(strategy_name)
+    spec = _spec(strategy_name)
     symbol, timeframe = _resolve_instrument(frame, symbol, timeframe)
-    chosen_grid = DEFAULT_GRID if grid is None else grid
-    configs = expand_grid(chosen_grid, max_combinations=max_combinations)
-    warmup = required_warmup(configs)
+    chosen_grid = default_grid(spec) if grid is None else grid
+    configs = expand_grid(chosen_grid, strategy=spec.key, max_combinations=max_combinations)
+    warmup = required_warmup(configs, spec)
 
     # The report walks forward one test window at a time: every fold
     # contributes a fresh, untouched block of out-of-sample bars, while its
@@ -634,13 +723,13 @@ def run_walk_forward(
             "warmup_bars": warmup,
         }
 
-        candidates: list[tuple[list[float], EmaTrendConfig, BacktestResult]] = []
+        candidates: list[tuple[list[float], dict[str, Any], BacktestResult]] = []
         rejected = 0
         for candidate in configs:
             try:
                 outcome = _run(
                     train_slice,
-                    _WindowedStrategy(EmaTrendStrategy(candidate), warmup),
+                    _WindowedStrategy(spec.build(candidate), warmup),
                     cfg,
                     symbol,
                     timeframe,
@@ -680,7 +769,7 @@ def run_walk_forward(
         )
         test_result = _run(
             test_slice,
-            _WindowedStrategy(EmaTrendStrategy(best_config), warmup),
+            _WindowedStrategy(spec.build(best_config), warmup),
             cfg,
             symbol,
             timeframe,
@@ -699,7 +788,7 @@ def run_walk_forward(
             train_profit_factors.append(float(best_train.metrics["profit_factor"]))
         if float(test_result.metrics["net_profit"]) > 0:
             profitable_folds += 1
-        selected_params.append(best_config.to_dict())
+        selected_params.append(dict(best_config))
 
         train_pf = best_train.metrics["profit_factor"]
         test_pf = test_result.metrics["profit_factor"]
@@ -712,7 +801,7 @@ def run_walk_forward(
                 "status": "evaluated",
                 "candidates_rejected": rejected,
                 "candidates_scored": len(candidates),
-                "selected_params": best_config.to_dict(),
+                "selected_params": dict(best_config),
                 "selection_score": best_score,
                 "train": {
                     **record["train"],
@@ -764,7 +853,7 @@ def run_walk_forward(
         "report": "walk_forward",
         "symbol": symbol,
         "timeframe": timeframe,
-        "strategy": EmaTrendStrategy.name,
+        "strategy": spec.key,
         "bars": int(len(frame)),
         "data_source": data_source,
         "grid": {name: list(values) for name, values in chosen_grid.items()},

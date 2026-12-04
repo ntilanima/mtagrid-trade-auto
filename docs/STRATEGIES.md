@@ -127,8 +127,17 @@ failing the insert — a signal that already happened must still be storable.
   it cannot pin an older one.
 * **No strategy comparison UI.** `backtests` can sweep parameters, but there is no
   side-by-side of two strategies over the same window.
-* **No walk-forward harness.** Backtesting exists; out-of-sample and walk-forward
-  (required by the product directive §10) do not.
+* ~~No walk-forward harness~~ — **it already existed, and this page was wrong.**
+  `app/backtest/sweep.py::run_walk_forward` plans non-overlapping folds, selects on
+  an in-sample window and evaluates on the untouched window that follows, with
+  warm-up bars excluded from selection. What was actually missing was
+  *strategy coverage*: `SUPPORTED_STRATEGIES` named one strategy, so a newly
+  registered strategy could be traded but never validated. Both `run_parameter_sweep`
+  and `run_walk_forward` now resolve their strategy through the registry, and
+  `tests/test_walk_forward_strategies.py` runs both reports for every registered
+  strategy and re-asserts the anti-leakage properties (test windows never overlap,
+  never precede their training window, and every fold states the parameters it
+  selected).
 * ~~Strategy parameters are not in the runtime config schema~~ — **closed**: the
   section now carries every registered strategy's parameters (`cross_lookback`
   was added), and `tests/test_strategy_config_sync.py` refuses to let the registry

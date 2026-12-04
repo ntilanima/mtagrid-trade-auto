@@ -5,6 +5,57 @@ where something is unproven it says so.
 
 ---
 
+## [Unreleased] — backtest sweeps and walk-forward are registry-driven
+
+### Fixed
+- **`app/backtest/sweep.py` could only ever evaluate one strategy.** `SUPPORTED_STRATEGIES`
+  was the one-element tuple `("ema_trend_rsi_adx",)`, `SWEEPABLE_PARAMS` and `DEFAULT_GRID`
+  were hard-coded literals, and `expand_grid` returned `EmaTrendConfig` objects. A strategy
+  registered in `app/strategies/registry.py` could therefore be assigned to an engine and
+  traded, but could never be swept or walk-forward validated — tradeable but unauditable,
+  which is the worst of both.
+- `run_parameter_sweep` and `run_walk_forward` both still defaulted an omitted grid to the
+  trend strategy's `DEFAULT_GRID`, so an `ema_cross` sweep with no explicit grid would have
+  been handed parameters it does not declare and refused. Both now derive the default from
+  the resolved spec. Found by reading the call sites, not by a test.
+
+### Changed
+- `supported_strategies()` returns `tuple(registry.keys())`; `sweepable_params(spec)` and
+  `default_grid(spec)` derive from the strategy's own declaration.
+- `expand_grid` returns `list[dict[str, Any]]` instead of `list[EmaTrendConfig]`, takes
+  `strategy=`, and validates **and constructs** each combination. Bounds alone cannot
+  express a cross-field rule such as `ema_slow > ema_fast`; only the strategy knows that
+  one. This is why `expand_grid({"ema_fast": [200], "ema_slow": [100]})` still raises.
+- `required_warmup`/`required_bars`/`_data_sufficiency_error` take the spec and report the
+  shortfall in the strategy's own parameter names rather than `ema_fast=`/`ema_slow=`.
+- `SWEEPABLE_PARAMS` survives as a module constant for `app.backtest`'s export list, now
+  computed from the registry instead of typed by hand.
+
+### Not what the docs said
+`docs/STRATEGIES.md` claimed there was no walk-forward harness. There was: `run_walk_forward`
+already planned non-overlapping folds, selected in-sample, evaluated on the untouched window
+that follows, and excluded warm-up bars from selection. The actual gap was strategy coverage.
+The page now says so instead of understating the code.
+
+### A generated grid is deliberately small
+`default_grid` varies at most three parameters, two values each — eight combinations. A
+generated 2^N grid is a compute trap once walk-forward multiplies it by folds and bars per
+fold. The trend strategy keeps its hand-written `DEFAULT_GRID` (48); any other strategy gets
+a derivable default, and an operator who wants a wider grid passes one.
+
+### Tests
+- `tests/test_walk_forward_strategies.py` (12 tests): every registered strategy must be
+  sweepable; an unregistered one is refused; a grid may not offer a parameter from another
+  strategy; both reports run for both strategies; and the anti-leakage properties walk-forward
+  exists to provide are re-asserted — test windows never overlap, never precede their own
+  training window, and every fold states the parameters it selected.
+- `tests/test_sweep.py`'s grid test now asserts the intent instead of the class: the default
+  grid still expands to the documented combinations, still builds the documented strategy,
+  and a self-inconsistent pair is still rejected.
+- Suite: 1,208 → **1,220 passing**.
+
+---
+
 ## [Unreleased] — the strategy section can configure every strategy
 
 ### Added

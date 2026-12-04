@@ -38,10 +38,21 @@ def make_config(**overrides) -> Settings:
 
 # --- grid ---------------------------------------------------------------
 def test_default_grid_expands_to_the_documented_combinations():
+    """The grid expands to validated parameter mappings.
+
+    It used to return ``EmaTrendConfig`` instances, which tied this module to one
+    strategy. The mappings are the same configurations, expressed in the form the
+    registry can build for *any* strategy — and each one is constructed during
+    expansion, so a self-inconsistent pair is still rejected.
+    """
+
     expected = math.prod(len(values) for values in DEFAULT_GRID.values())
     configs = expand_grid()
     assert len(configs) == expected
-    assert all(isinstance(config, EmaTrendConfig) for config in configs)
+    assert all(isinstance(config, dict) for config in configs)
+    assert all(set(DEFAULT_GRID) <= set(config) for config in configs)
+    # The mappings still build the documented strategy.
+    assert all(EmaTrendStrategy(EmaTrendConfig(**config)) for config in configs)
 
 
 def test_grid_rejects_unknown_parameters():
