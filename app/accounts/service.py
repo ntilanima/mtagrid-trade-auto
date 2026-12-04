@@ -1721,7 +1721,7 @@ class AccountService:
             "last_equity": row.last_equity,
             "last_margin_used": row.last_margin_used,
             "last_snapshot_at": _iso(row.last_snapshot_at),
-            "last_snapshot_note": row.last_snapshot_note,
+            "last_snapshot_note": row.last_snapshot_note or "",
             "created_at": _iso(row.created_at),
             "updated_at": _iso(row.updated_at),
         }

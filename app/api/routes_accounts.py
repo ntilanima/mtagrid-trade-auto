@@ -411,3 +411,56 @@ def account_reconciliation(account_id: str) -> dict:
         return AccountSessionService().reconciliation(account_id)
     except (AccountError, SessionUnavailable) as exc:
         raise _session_http(exc) from exc
+
+
+@router.get("/{account_id}/session")
+def account_session_health(account_id: str) -> dict:
+    """Diagnostics for the account's broker session (no secrets, no orders)."""
+
+    from app.accounts.session_service import AccountSessionService, SessionUnavailable
+
+    try:
+        return AccountSessionService().session_health(account_id)
+    except (AccountError, SessionUnavailable) as exc:
+        raise _session_http(exc) from exc
+
+
+@router.get("/{account_id}/readiness")
+def account_execution_readiness(account_id: str) -> dict:
+    """Whether an order could be placed for this account, gate by gate.
+
+    A diagnosis only: it opens no broker session, sends nothing, and cannot
+    change any execution setting.
+    """
+
+    from app.broker.ctrader_account_execution import execution_readiness
+
+    service = AccountService()
+    try:
+        account = service.get_account(account_id)
+        credentials: dict[str, str] = {}
+        if account["broker"] == "ctrader" and account["credentials"]["present"]:
+            try:
+                credentials = service.get_credentials(account_id)
+            except AccountError:
+                credentials = {}
+    except AccountError as exc:
+        raise _http(exc) from exc
+
+    if account["broker"] != "ctrader":
+        return {
+            "account": account_id,
+            "broker": account["broker"],
+            "environment": account["environment"],
+            "ready": False,
+            "gates": [
+                {
+                    "gate": "session",
+                    "ok": False,
+                    "detail": "a per-account session for this broker arrives in M3",
+                }
+            ],
+            "simulated": True,
+            "note": "No order can be placed for this account in this build.",
+        }
+    return execution_readiness(account, credentials)

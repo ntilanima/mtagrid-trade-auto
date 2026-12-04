@@ -32,7 +32,12 @@ from app.broker.ctrader_oauth import DEMO_HOST
 from app.broker.errors import BrokerNotConfigured, LiveTradingRefused
 from app.config import Settings, settings
 
-__all__ = ["build_account_execution_adapter", "overlay_for_account"]
+__all__ = [
+    "AccountExecutionRefused",
+    "build_account_execution_adapter",
+    "execution_readiness",
+    "overlay_for_account",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +102,90 @@ def overlay_for_account(
             for symbol, symbol_id in sorted(symbols.items())
         )
     return overlay
+
+
+def execution_readiness(
+    account: Mapping[str, Any],
+    credentials: Mapping[str, str] | None,
+    *,
+    config: Settings | None = None,
+    symbols: Mapping[str, int] | None = None,
+) -> dict:
+    """Report whether an order *could* be placed for this account.
+
+    This is a diagnosis, not an authorisation: it sends nothing, and the risk
+    gate, the kill switch and the idempotency ledger still decide at submission
+    time.  Every gate is named so an operator can see which one is missing.
+    """
+
+    cfg = config or settings
+    creds = dict(credentials or {})
+    gates: list[dict[str, Any]] = []
+
+    def gate(name: str, ok: bool, detail: str) -> None:
+        gates.append({"gate": name, "ok": bool(ok), "detail": detail})
+
+    environment = str(account.get("environment") or "").lower()
+    gate(
+        "environment",
+        environment == "demo",
+        "demo account" if environment == "demo" else (
+            "live execution is locked in this build"
+            if environment == "live"
+            else f"unknown environment {environment!r}"
+        ),
+    )
+    gate(
+        "credentials",
+        bool(creds.get("access_token"))
+        and str(creds.get("account_id") or "").isdigit(),
+        "access token and numeric account id present"
+        if bool(creds.get("access_token")) and str(creds.get("account_id") or "").isdigit()
+        else "store an access token and the numeric account id",
+    )
+    gate(
+        "execution_layer",
+        bool(cfg.execution_layer_enabled),
+        "EXECUTION_LAYER_ENABLED is on"
+        if cfg.execution_layer_enabled
+        else "EXECUTION_LAYER_ENABLED is off (deployment decision)",
+    )
+    gate(
+        "ctrader_execution",
+        bool(cfg.ctrader_execution_enabled),
+        "CTRADER_EXECUTION_ENABLED is on"
+        if cfg.ctrader_execution_enabled
+        else "CTRADER_EXECUTION_ENABLED is off (separate orders-scope approval)",
+    )
+    gate(
+        "api_approval",
+        bool(cfg.ctrader_api_approved),
+        "CTRADER_API_APPROVED is on"
+        if cfg.ctrader_api_approved
+        else "CTRADER_API_APPROVED is off",
+    )
+    symbol_map = symbols or {}
+    gate(
+        "symbol_map",
+        bool(symbol_map),
+        f"{len(symbol_map)} symbol id(s) known"
+        if symbol_map
+        else "run symbol discovery so the session knows broker symbol ids",
+    )
+
+    return {
+        "broker": "ctrader",
+        "account": account.get("id"),
+        "environment": environment,
+        "ready": all(item["ok"] for item in gates),
+        "gates": gates,
+        "simulated": bool(cfg.ctrader_execution_simulated),
+        "note": (
+            "Readiness is not an order. The risk gate, the kill switch and the "
+            "idempotency ledger still decide at submission time, and this build "
+            "never activates live trading."
+        ),
+    }
 
 
 def build_account_execution_adapter(

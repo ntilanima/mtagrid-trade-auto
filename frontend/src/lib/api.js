@@ -221,6 +221,8 @@ export const endpoints = {
   accountPositions: (id) => api.get(`/api/accounts/${id}/positions`),
   accountDeals: (id, days = 7) => api.get(`/api/accounts/${id}/deals?days=${days}`),
   accountReconciliation: (id) => api.get(`/api/accounts/${id}/reconciliation`),
+  accountSession: (id) => api.get(`/api/accounts/${id}/session`),
+  accountReadiness: (id) => api.get(`/api/accounts/${id}/readiness`),
 
   // --- cTrader OAuth ----------------------------------------------------
   oauthStatus: () => api.get('/api/ctrader/oauth/status'),

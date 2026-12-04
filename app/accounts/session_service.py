@@ -91,6 +91,23 @@ class AccountSessionService:
             session.close()
         return {"account_id": account_id, "name": account["name"], **payload}
 
+    def session_health(
+        self, account_id: str, *, owner_scope: str | None = None
+    ) -> dict:
+        """Open the session and report its diagnostics, then close it."""
+
+        session, account = self._open(account_id, owner_scope=owner_scope)
+        try:
+            health = session.health()
+        finally:
+            session.close()
+        return {
+            "account_id": account_id,
+            "name": account["name"],
+            "status": account["status"],
+            **health,
+        }
+
     def discover_accounts(
         self, account_id: str, *, owner_scope: str | None = None
     ) -> dict:

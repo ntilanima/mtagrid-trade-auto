@@ -593,7 +593,11 @@ class TradingAccount(Base):
     last_snapshot_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
-    last_snapshot_note: Mapped[str] = mapped_column(String(240), default="")
+    #: Nullable on purpose: an existing database must be able to gain this
+    #: column in place (see app/db/bootstrap.py) rather than be quarantined.
+    last_snapshot_note: Mapped[str | None] = mapped_column(
+        String(240), nullable=True, default=""
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utc_now
     )

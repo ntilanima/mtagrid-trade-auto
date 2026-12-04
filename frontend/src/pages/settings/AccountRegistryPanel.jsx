@@ -393,6 +393,10 @@ function BrokerSessionPanel({ account, notify, onChanged }) {
   const [discovery, setDiscovery] = useState(null);
   const [symbols, setSymbols] = useState(null);
   const [reconciliation, setReconciliation] = useState(null);
+  const [book, setBook] = useState(null);
+  const [deals, setDeals] = useState(null);
+  const [readiness, setReadiness] = useState(null);
+  const [health, setHealth] = useState(null);
 
   const loadStatus = async () => {
     setBusy('status');
@@ -543,10 +547,38 @@ function BrokerSessionPanel({ account, notify, onChanged }) {
             </Button>
             <Button
               variant="ghost"
+              onClick={() => run('book', () => endpoints.accountPositions(account.id), setBook, 'Positions read')}
+              disabled={busy === 'book'}
+            >
+              {busy === 'book' ? 'Reading…' : 'Positions'}
+            </Button>
+            <Button
+              variant="ghost"
+              onClick={() => run('deals', () => endpoints.accountDeals(account.id, 7), setDeals, 'Deal history read')}
+              disabled={busy === 'deals'}
+            >
+              {busy === 'deals' ? 'Reading…' : 'Deals'}
+            </Button>
+            <Button
+              variant="ghost"
               onClick={() => run('reconcile', () => endpoints.accountReconciliation(account.id), setReconciliation, 'Reconciliation complete')}
               disabled={busy === 'reconcile'}
             >
               {busy === 'reconcile' ? 'Comparing…' : 'Reconcile'}
+            </Button>
+            <Button
+              variant="ghost"
+              onClick={() => run('health', () => endpoints.accountSession(account.id), setHealth, 'Session diagnostics read')}
+              disabled={busy === 'health'}
+            >
+              {busy === 'health' ? 'Checking…' : 'Session'}
+            </Button>
+            <Button
+              variant="ghost"
+              onClick={() => run('readiness', () => endpoints.accountReadiness(account.id), setReadiness, 'Readiness evaluated')}
+              disabled={busy === 'readiness'}
+            >
+              {busy === 'readiness' ? 'Evaluating…' : 'Readiness'}
             </Button>
             <Button variant="ghost" onClick={refreshToken} disabled={busy === 'refresh'}>
               {busy === 'refresh' ? 'Refreshing…' : 'Refresh token'}
@@ -644,6 +676,71 @@ function BrokerSessionPanel({ account, notify, onChanged }) {
               {row.symbol}: {row.listed ? `id ${row.symbol_id} · ${row.digits ?? '—'} digits · lot ${row.lot_size_cents ?? '—'}` : row.detail}
             </div>
           ))}
+        </div>
+      ) : null}
+
+
+      {book ? (
+        <div className="p-2.5 rounded border border-[#252A3C] bg-[#0B0D12] text-[11px] font-mono text-zinc-300 space-y-1">
+          <div>
+            {book.count} open position(s), {book.pending_count} pending order(s)
+          </div>
+          {book.positions.map((row) => (
+            <div key={row.position_id} className="flex flex-wrap gap-2 text-zinc-400">
+              <span className="text-zinc-200">{row.symbol || `#${row.symbol_id}`}</span>
+              <span className={row.side === 'buy' ? 'text-emerald-400' : 'text-rose-400'}>{row.side}</span>
+              <span>{row.lots != null ? `${row.lots} lots` : `${row.volume_units} units`}</span>
+              <span>entry {row.entry_price ?? '—'}</span>
+              <span>SL {row.stop_price ?? '—'}</span>
+              <span>TP {row.target_price ?? '—'}</span>
+              <span className={row.protection ? 'text-emerald-400' : 'text-amber-300'}>
+                {row.protection ? 'protected' : 'UNPROTECTED'}
+              </span>
+            </div>
+          ))}
+          {book.pending_orders.map((row) => (
+            <div key={row.order_id} className="text-zinc-500">
+              pending {row.order_type} {row.side} {row.symbol || `#${row.symbol_id}`} at {row.price ?? '—'}
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      {deals ? (
+        <div className="p-2.5 rounded border border-[#252A3C] bg-[#0B0D12] text-[11px] font-mono text-zinc-300 space-y-1">
+          <div>{deals.deals.length} realised deal(s) in the last {deals.days} day(s)</div>
+          {deals.deals.slice(0, 10).map((row) => (
+            <div key={row.deal_id} className="text-zinc-400">
+              #{row.deal_id} {row.side} {row.volume} @ {row.price} · profit {row.profit ?? '—'} · commission{' '}
+              {row.commission ?? '—'} · swap {row.swap ?? '—'}
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      {health ? (
+        <div className="p-2.5 rounded border border-[#252A3C] bg-[#0B0D12] text-[11px] font-mono text-zinc-300 space-y-1">
+          <div>
+            {health.host}:{health.port} · authenticated {String(health.authenticated)} · order capable{' '}
+            {String(health.order_capable)} · requests {health.requests_sent}
+          </div>
+          <div className="text-zinc-500">
+            allowed payload types: {(health.allowed_request_types || []).join(', ')}
+          </div>
+        </div>
+      ) : null}
+
+      {readiness ? (
+        <div className="p-2.5 rounded border border-[#252A3C] bg-[#0B0D12] text-[11px] font-mono text-zinc-300 space-y-1">
+          <div>
+            ready {String(readiness.ready)} · simulated {String(readiness.simulated)}
+          </div>
+          {(readiness.gates || []).map((gate) => (
+            <div key={gate.gate} className={gate.ok ? 'text-emerald-300' : 'text-amber-300'}>
+              {gate.gate}: {gate.ok ? 'ok' : 'blocked'} — {gate.detail}
+            </div>
+          ))}
+          <div className="text-zinc-500">{readiness.note}</div>
         </div>
       ) : null}
 

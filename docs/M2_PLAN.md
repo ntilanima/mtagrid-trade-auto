@@ -30,7 +30,11 @@ account activation (locked in this build), order routing from a browser click.
 | Snapshot persistence | migration `0011`: `last_balance`, `last_equity`, `last_margin_used`, `last_snapshot_at`, `last_snapshot_note` + `account_id` on ledger tables |
 | APIs | `/api/ctrader/oauth/*`, `/api/accounts/{id}/{snapshot,discovery,symbols,candles,positions,deals,reconciliation}` |
 | Console | Account registry → *Broker session*: OAuth link, code exchange, token refresh, snapshot, symbols, discovery, reconciliation |
-| Tests | `test_ctrader_oauth.py` (13), `test_ctrader_session.py` (20), `test_account_verification.py` (10), `test_ctrader_account_execution.py` (6), `test_ctrader_oauth_api.py` (9) |
+| Token revocation recovery | a `ProtoOAAccountsTokenInvalidatedEvent` (2147) refreshes once and retries the read; without a refresh token it reports `REFRESH_TOKEN_MISSING` |
+| Session diagnostics | `GET /api/accounts/{id}/session` — host, auth state, request count, allow-list, `order_capable: false` |
+| Execution readiness | `GET /api/accounts/{id}/readiness` — every gate named (environment, credentials, layer, orders-scope approval, API approval, symbol map); sends nothing |
+| Operator evidence | `scripts/verify_ctrader_account.py` — verifies one registered demo account read-only, prints a masked snapshot, exits 0/1/2 |
+| Tests | `test_ctrader_oauth.py` (13), `test_ctrader_session.py` (22), `test_account_verification.py` (10), `test_ctrader_account_execution.py` (12), `test_ctrader_oauth_api.py` (9), `test_db_bootstrap.py` (+1) |
 
 ---
 
@@ -47,17 +51,31 @@ account activation (locked in this build), order routing from a browser click.
 | 7 | Verification reflects reality | success persists balance/equity/leverage + capture time; failure keeps `verification_pending` and the code |
 | 8 | Per-account execution keeps every gate | disabled layer / unapproved app still refused; live account refused |
 | 9 | Migrations still run everywhere | `tests/test_migrations.py` asserts head `0011` and the new columns on SQLite; PostgreSQL DDL renders |
-| 10 | No regression | full suite: **771 passed** |
+| 10 | No regression | full suite: **780 passed** |
 
 ### Verification commands
 
 ```bash
-.venv/bin/python -m pytest                    # 771 passed
+.venv/bin/python -m pytest                    # 780 passed
 .venv/bin/alembic upgrade head                # 0009 -> 0010 -> 0011
 DATABASE_URL='postgresql+psycopg://u:p@host/db' \
   .venv/bin/alembic upgrade 0009:0011 --sql    # PostgreSQL DDL renders
 cd frontend && npm run build                  # ✓ built
 ```
+
+### Proving it against a real demo account (operator step)
+
+```bash
+python scripts/verify_ctrader_account.py --list
+python scripts/verify_ctrader_account.py --account <uuid> --symbols
+python scripts/verify_ctrader_account.py --account <uuid> --json
+```
+
+The script opens that account's own session, prints a masked snapshot and the
+broker's symbol specifications, and records the snapshot on the account.  It
+never sends an order and never prints a token.  Exit code 0 means the broker
+answered for that account; 1 means it refused; 2 means the broker has no
+per-account session in this build.
 
 ---
 

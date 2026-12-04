@@ -128,3 +128,165 @@ def test_two_accounts_get_independent_adapters():
     finally:
         first.disconnect()
         second.disconnect()
+
+
+# --- readiness ----------------------------------------------------------
+
+
+def test_readiness_names_every_gate_and_is_ready_when_all_pass():
+    from app.broker.ctrader_account_execution import execution_readiness
+
+    result = execution_readiness(
+        account(), CREDS, config=config(), symbols={"EURUSD": 1}
+    )
+
+    assert result["ready"] is True
+    gates = {row["gate"]: row for row in result["gates"]}
+    assert set(gates) == {
+        "environment",
+        "credentials",
+        "execution_layer",
+        "ctrader_execution",
+        "api_approval",
+        "symbol_map",
+    }
+    assert all(row["ok"] for row in result["gates"])
+    assert result["simulated"] is True
+    assert "not an order" in result["note"].lower()
+
+
+def test_readiness_reports_each_missing_gate():
+    from app.broker.ctrader_account_execution import execution_readiness
+
+    live = execution_readiness(account(environment="live"), CREDS, config=config())
+    assert live["ready"] is False
+    assert {row["gate"] for row in live["gates"] if not row["ok"]} >= {"environment"}
+
+    no_creds = execution_readiness(account(), {}, config=config())
+    assert no_creds["ready"] is False
+    assert {row["gate"] for row in no_creds["gates"] if not row["ok"]} >= {"credentials"}
+
+    disabled = config()
+    disabled.execution_layer_enabled = False
+    blocked = execution_readiness(account(), CREDS, config=disabled, symbols={"EURUSD": 1})
+    assert blocked["ready"] is False
+    assert "EXECUTION_LAYER_ENABLED" in next(
+        row["detail"] for row in blocked["gates"] if row["gate"] == "execution_layer"
+    )
+
+    no_symbols = execution_readiness(account(), CREDS, config=config())
+    assert no_symbols["ready"] is False
+    assert {row["gate"] for row in no_symbols["gates"] if not row["ok"]} == {"symbol_map"}
+
+
+def test_readiness_never_contains_a_credential_value():
+    from app.broker.ctrader_account_execution import execution_readiness
+
+    result = execution_readiness(account(), CREDS, config=config(), symbols={"EURUSD": 1})
+    text = str(result)
+    assert "account-access-token" not in text
+    assert "account-client-secret" not in text
+
+
+def test_api_readiness_is_gate_by_gate_and_secret_free(clean_db, client, monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "execution_layer_enabled", True)
+    monkeypatch.setattr(settings, "ctrader_execution_enabled", True)
+    monkeypatch.setattr(settings, "ctrader_api_approved", True)
+
+    created = client.post(
+        "/api/accounts",
+        json={
+            "name": "Readiness",
+            "broker": "ctrader",
+            "environment": "demo",
+            "execution_mode": "paper",
+        },
+    ).json()
+    client.put(
+        f"/api/accounts/{created['id']}/credentials",
+        json={
+            "credentials": {
+                "client_id": "readiness-client-id",
+                "client_secret": "readiness-secret-value",
+                "access_token": "readiness-access-value",
+                "account_id": "998877",
+            }
+        },
+    )
+
+    response = client.get(f"/api/accounts/{created['id']}/readiness")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert "readiness-access-value" not in response.text
+    assert "readiness-secret-value" not in response.text
+    # The symbol map is genuinely unknown until discovery runs, so the honest
+    # answer is "not ready yet" with that gate named.
+    assert body["ready"] is False
+    assert {row["gate"] for row in body["gates"] if not row["ok"]} == {"symbol_map"}
+
+
+def test_api_readiness_for_mt5_reports_m3(clean_db, client):
+    created = client.post(
+        "/api/accounts",
+        json={"name": "MT5 readiness", "broker": "mt5", "environment": "demo"},
+    ).json()
+
+    body = client.get(f"/api/accounts/{created['id']}/readiness").json()
+    assert body["ready"] is False
+    assert body["gates"][0]["gate"] == "session"
+    assert "M3" in body["gates"][0]["detail"]
+
+
+def test_api_session_health_uses_the_account_session(clean_db, client, monkeypatch):
+    from app.accounts import session_service
+
+    class FakeSession:
+        def __init__(self, credentials, **kwargs):
+            self.credentials = credentials
+
+        def health(self):
+            return {
+                "broker": "ctrader",
+                "account": "****8877",
+                "environment": "demo",
+                "connected": False,
+                "authenticated": False,
+                "order_capable": False,
+                "requests_sent": 0,
+                "allowed_request_types": [2100, 2102],
+            }
+
+        def close(self):
+            return None
+
+    monkeypatch.setattr(session_service, "CTraderAccountSession", FakeSession)
+    created = client.post(
+        "/api/accounts",
+        json={
+            "name": "Session health",
+            "broker": "ctrader",
+            "environment": "demo",
+            "execution_mode": "paper",
+        },
+    ).json()
+    client.put(
+        f"/api/accounts/{created['id']}/credentials",
+        json={
+            "credentials": {
+                "client_id": "health-client-id",
+                "client_secret": "health-secret-value",
+                "access_token": "health-access-value",
+                "account_id": "998877",
+            }
+        },
+    )
+
+    response = client.get(f"/api/accounts/{created['id']}/session")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["order_capable"] is False
+    assert body["environment"] == "demo"
+    assert "health-access-value" not in response.text
+    assert "health-secret-value" not in response.text

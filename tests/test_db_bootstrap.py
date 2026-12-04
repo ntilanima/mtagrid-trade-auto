@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from sqlalchemy import create_engine, inspect, text
 
 from app.db.bootstrap import prepare_database
+
+_ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_a_new_nullable_column_is_added_without_quarantining(tmp_path):
@@ -86,4 +90,74 @@ def test_legacy_tables_are_quarantined_without_name_collisions(tmp_path):
     assert count == 1
 
     # A second boot is idempotent.
+    assert prepare_database(engine) == []
+
+
+def test_the_m2_snapshot_columns_are_added_in_place_without_quarantine(tmp_path, monkeypatch):
+    """A database created before M2 must keep its accounts on next boot.
+
+    The development bootstrap adds missing columns itself (Alembic is the path
+    for a controlled deployment).  A non-nullable addition cannot be applied to
+    a populated table, so this asserts the M2 columns are nullable and that the
+    rows survive.
+    """
+
+    from alembic import command
+    from alembic.config import Config
+
+    from app.config import settings
+
+    database = tmp_path / "pre_m2.db"
+    url = f"sqlite:///{database}"
+    monkeypatch.setattr(settings, "database_url", url)
+    config = Config(str(_ROOT / "alembic.ini"))
+    config.set_main_option("script_location", str(_ROOT / "migrations"))
+    config.set_main_option("sqlalchemy.url", url)
+    command.upgrade(config, "0010")
+
+    engine = create_engine(url)
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO broker_connections (id, name, broker, environment, status, "
+                "server, gateway_url, settings, created_at, updated_at) VALUES "
+                "('c1', 'ctrader-demo', 'ctrader', 'demo', 'configured', '', '', '{}', "
+                "'2026-01-01', '2026-01-01')"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO trading_accounts (id, broker_connection_id, owner_scope, name, "
+                "broker, environment, account_number, currency, leverage, status, is_enabled, "
+                "is_deleted, execution_mode, live_authorisation_state, live_trading_authorised, "
+                "live_authorised_by, strategy_key, risk_profile, symbols, timeframes, settings, "
+                "verification_detail, created_at, updated_at) VALUES "
+                "('a1', 'c1', 'default', 'Kept account', 'ctrader', 'demo', '', 'USD', 0, "
+                "'registered', 1, 0, 'paper', 'not_requested', 0, '', 'ema_trend', "
+                "'default', '[]', '[]', '{}', '', '2026-01-01', '2026-01-01')"
+            )
+        )
+
+    quarantined = prepare_database(engine)
+    assert quarantined == []
+    tables = inspect(engine).get_table_names()
+    assert "trading_accounts_legacy_v0" not in tables
+
+    columns = {c["name"] for c in inspect(engine).get_columns("trading_accounts")}
+    assert {
+        "last_balance",
+        "last_equity",
+        "last_margin_used",
+        "last_snapshot_at",
+        "last_snapshot_note",
+    } <= columns
+
+    with engine.connect() as connection:
+        row = connection.execute(
+            text("SELECT name, last_balance, last_snapshot_note FROM trading_accounts")
+        ).one()
+    assert row[0] == "Kept account"
+    assert row[1] is None and row[2] is None
+
+    # A second boot has nothing left to do.
     assert prepare_database(engine) == []

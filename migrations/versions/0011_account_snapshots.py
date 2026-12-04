@@ -42,12 +42,7 @@ def upgrade() -> None:
     )
     op.add_column(
         "trading_accounts",
-        sa.Column(
-            "last_snapshot_note",
-            sa.String(length=240),
-            nullable=False,
-            server_default="",
-        ),
+        sa.Column("last_snapshot_note", sa.String(length=240), nullable=True),
     )
 
     # --- account dimension on the execution ledger ---------------------

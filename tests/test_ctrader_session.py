@@ -635,3 +635,85 @@ def test_a_valid_token_is_not_refreshed():
         oauth_factory=lambda a, b: FakeOAuth(a, b),
     ).snapshot()
     assert calls == []
+
+
+def test_an_invalidated_token_is_refreshed_once_and_the_read_is_retried():
+    """2147 (ProtoOAAccountsTokenInvalidatedEvent) must not surface as a crash."""
+
+    from app.broker.ctrader_session import PROTO_OA_ACCOUNTS_TOKEN_INVALIDATED_EVENT
+
+    stored: list[TokenSet] = []
+
+    class FakeOAuth:
+        def __init__(self, client_id: str, client_secret: str) -> None:
+            pass
+
+        def refresh(self, refresh_token: str) -> TokenSet:
+            assert refresh_token == REFRESH
+            return TokenSet(
+                access_token="recovered-access-token",
+                refresh_token="recovered-refresh-token",
+                expires_in=3600,
+                obtained_at=datetime.now(timezone.utc),
+            )
+
+    class InvalidatingServer(FakeServer):
+        def __init__(self) -> None:
+            super().__init__()
+            self.invalidated = False
+
+        def respond(self, message: dict) -> list[str]:
+            if message["payloadType"] == PROTO_OA_TRADER_REQ and not self.invalidated:
+                self.invalidated = True
+                self.requests.append(message)
+                return [
+                    _frame(
+                        PROTO_OA_ACCOUNTS_TOKEN_INVALIDATED_EVENT,
+                        {"ctidTraderAccountIds": [ACCOUNT_ID], "reason": "refreshed"},
+                        message.get("clientMsgId"),
+                    )
+                ]
+            return super().respond(message)
+
+    server = InvalidatingServer()
+    credentials = {
+        **CREDENTIALS,
+        # A token that looks valid locally: only the broker knows it was revoked.
+        "expires_at": (datetime.now(timezone.utc) + timedelta(days=5)).isoformat(),
+    }
+    account_session = session(
+        server,
+        credentials=credentials,
+        on_token_refresh=stored.append,
+        oauth_factory=lambda a, b: FakeOAuth(a, b),
+    )
+
+    snapshot = account_session.snapshot()
+
+    assert snapshot.balance == pytest.approx(2500.0)
+    assert len(stored) == 1
+    assert stored[0].access_token == "recovered-access-token"
+    assert server.last_payload(PROTO_OA_ACCOUNT_AUTH_REQ)["accessToken"] == (
+        "recovered-access-token"
+    )
+
+
+def test_an_invalidated_token_without_a_refresh_token_is_reported():
+    from app.broker.ctrader_session import CTraderSessionRefused, PROTO_OA_ACCOUNTS_TOKEN_INVALIDATED_EVENT
+
+    class InvalidatingServer(FakeServer):
+        def respond(self, message: dict) -> list[str]:
+            if message["payloadType"] == PROTO_OA_TRADER_REQ:
+                return [
+                    _frame(
+                        PROTO_OA_ACCOUNTS_TOKEN_INVALIDATED_EVENT,
+                        {"ctidTraderAccountIds": [ACCOUNT_ID]},
+                        message.get("clientMsgId"),
+                    )
+                ]
+            return super().respond(message)
+
+    credentials = {k: v for k, v in CREDENTIALS.items() if k != "refresh_token"}
+    with pytest.raises(CTraderSessionRefused) as excinfo:
+        session(InvalidatingServer(), credentials=credentials).snapshot()
+    assert excinfo.value.code == "REFRESH_TOKEN_MISSING"

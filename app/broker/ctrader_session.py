@@ -116,6 +116,9 @@ PROTO_OA_RECONCILE_REQ = 2124
 PROTO_OA_RECONCILE_RES = 2125
 PROTO_OA_GET_POSITION_UNREALIZED_PNL_REQ = 2187
 PROTO_OA_GET_POSITION_UNREALIZED_PNL_RES = 2188
+#: ``ProtoOAAccountsTokenInvalidatedEvent``: the proxy dropped the account
+#: session because the token was refreshed or revoked elsewhere.
+PROTO_OA_ACCOUNTS_TOKEN_INVALIDATED_EVENT = 2147
 
 #: Everything this session may send.  Order and funding messages are absent.
 SESSION_REQUEST_TYPES = frozenset(
@@ -365,6 +368,37 @@ class CTraderAccountSession(CTraderWebSocketTransport):
             PROTO_OA_ACCOUNT_AUTH_RES,
         )
 
+    def request(
+        self, request_type: int, payload: dict, expected_type: int
+    ):  # noqa: ANN201 - mirrors the base signature
+        """Send a read request, recovering once from a token invalidation.
+
+        When the proxy reports ``ProtoOAAccountsTokenInvalidatedEvent`` (2147)
+        the session is already dead: the token was refreshed or revoked
+        elsewhere.  Refreshing and retrying exactly once is safe for these
+        read-only messages; an order path would need the ledger and is not part
+        of this session.
+        """
+
+        try:
+            return super().request(request_type, payload, expected_type)
+        except CTraderProtocolError as exc:
+            marker = f"payload type {PROTO_OA_ACCOUNTS_TOKEN_INVALIDATED_EVENT}"
+            if marker not in str(exc):
+                raise
+            logger.warning(
+                "cTrader account token was invalidated; refreshing once",
+                extra={
+                    "event": "ctrader_token_invalidated",
+                    "account_id": self._account_id,
+                },
+            )
+            try:
+                self.refresh_token_if_needed(force=True)
+            except CTraderSessionRefused:
+                raise
+            return super().request(request_type, payload, expected_type)
+
     # --- token freshness ----------------------------------------------
     def _expires_at(self) -> datetime | None:
         raw = self._credentials.get("expires_at", "").strip()
@@ -378,7 +412,9 @@ class CTraderAccountSession(CTraderWebSocketTransport):
             moment = moment.replace(tzinfo=timezone.utc)
         return moment
 
-    def refresh_token_if_needed(self, *, leeway_seconds: int = 600) -> bool:
+    def refresh_token_if_needed(
+        self, *, leeway_seconds: int = 600, force: bool = False
+    ) -> bool:
         """Refresh an expiring access token before it is used.
 
         Returns ``True`` when a refresh happened.  The new pair is handed to the
@@ -387,11 +423,12 @@ class CTraderAccountSession(CTraderWebSocketTransport):
         """
 
         expires_at = self._expires_at()
-        if expires_at is None:
-            return False
-        now = datetime.now(timezone.utc)
-        if (expires_at - now).total_seconds() > leeway_seconds:
-            return False
+        if not force:
+            if expires_at is None:
+                return False
+            now = datetime.now(timezone.utc)
+            if (expires_at - now).total_seconds() > leeway_seconds:
+                return False
         refresh_token = self._credentials.get("refresh_token", "")
         if not refresh_token:
             raise CTraderSessionRefused(
