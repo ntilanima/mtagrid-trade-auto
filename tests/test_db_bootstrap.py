@@ -161,3 +161,98 @@ def test_the_m2_snapshot_columns_are_added_in_place_without_quarantine(tmp_path,
 
     # A second boot has nothing left to do.
     assert prepare_database(engine) == []
+
+
+def _foreign_key_targets(engine, table: str) -> set[str]:
+    with engine.connect() as connection:
+        rows = connection.exec_driver_sql(f'PRAGMA foreign_key_list("{table}")').all()
+    return {row[2] for row in rows}
+
+
+def test_a_quarantined_parent_does_not_leave_children_pointing_at_the_copy(tmp_path):
+    """Renaming a parent rewrites its children's foreign keys; repair must undo it.
+
+    This is the failure an upgraded database actually hits: SQLite follows the
+    rename, so ``account_credentials`` ends up referencing
+    ``trading_accounts_legacy_v0`` and every credential write fails with
+    ``FOREIGN KEY constraint failed``.
+    """
+
+    from app.db.database import Base
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'dangling.db'}")
+    Base.metadata.create_all(engine)
+
+    # A credential row that must survive the repair, even though its parent is
+    # about to move to the quarantine table.
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO broker_connections (id, name, broker, environment, status, "
+                "server, gateway_url, settings, created_at, updated_at) VALUES "
+                "('c1', 'ctrader-demo', 'ctrader', 'demo', 'configured', '', '', '{}', "
+                "'2026-01-01', '2026-01-01')"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO trading_accounts (id, broker_connection_id, owner_scope, name, "
+                "broker, environment, account_number, currency, leverage, status, is_enabled, "
+                "is_deleted, execution_mode, live_authorisation_state, live_trading_authorised, "
+                "live_authorised_by, strategy_key, risk_profile, symbols, timeframes, settings, "
+                "verification_detail, created_at, updated_at) VALUES "
+                "('a1', 'c1', 'default', 'Kept account', 'ctrader', 'demo', '', 'USD', 0, "
+                "'registered', 1, 0, 'paper', 'not_requested', 0, '', 'ema_trend', "
+                "'default', '[]', '[]', '{}', '', '2026-01-01', '2026-01-01')"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO account_credentials "
+                "(account_id, ciphertext, key_version, fields, hint, updated_at, updated_by) "
+                "VALUES ('a1', 'mgc1:kept', 1, '[\"access_token\"]', '****kept', "
+                "'2026-01-01', 'test')"
+            )
+        )
+        # Mimic what the quarantine path does: SQLite index names are global, so
+        # they are dropped before the rename or the new table cannot create its
+        # own.  Only the *foreign-key* rewrite is left to be repaired.
+        for index in inspect(engine).get_indexes("trading_accounts"):
+            if index.get("name") and not index["name"].startswith("sqlite_"):
+                connection.execute(text(f'DROP INDEX IF EXISTS "{index["name"]}"'))
+        connection.execute(
+            text('ALTER TABLE "trading_accounts" RENAME TO "trading_accounts_legacy_v0"')
+        )
+
+    # Precondition: the rename dragged the children's foreign keys with it.
+    assert "trading_accounts_legacy_v0" in _foreign_key_targets(
+        engine, "account_credentials"
+    )
+
+    prepared = prepare_database(engine)
+
+    assert prepared == []
+    assert _foreign_key_targets(engine, "account_credentials") == {"trading_accounts"}
+    assert _foreign_key_targets(engine, "trading_engine_records") == {"trading_accounts"}
+    assert "account_credentials_repair_tmp" not in inspect(engine).get_table_names()
+
+    with engine.connect() as connection:
+        row = connection.execute(
+            text("SELECT account_id, hint, ciphertext FROM account_credentials")
+        ).one()
+    assert row[0] == "a1"
+    assert row[1] == "****kept"
+    assert row[2] == "mgc1:kept"
+
+    # The table was rebuilt, so its indexes must have been recreated too.
+    expected = {
+        index.name for index in Base.metadata.tables["account_credentials"].indexes
+    }
+    actual = {
+        index["name"] for index in inspect(engine).get_indexes("account_credentials")
+    }
+    assert expected <= actual
+
+    # A second boot has nothing left to repair.
+    assert prepare_database(engine) == []
+

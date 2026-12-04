@@ -4,14 +4,29 @@ Production uses Alembic (``alembic upgrade head``).  For local SQLite use we
 still need the app to boot on a machine that may hold an older starter
 database.  Instead of deleting user data, an incompatible legacy table is
 renamed to ``<table>_legacy_v0`` and the new schema is created alongside it.
+
+Renaming a table is not a private act: SQLite (since 3.25) and PostgreSQL both
+rewrite the foreign keys of *other* tables so they keep pointing at the renamed
+parent.  After a quarantine the children therefore still reference
+``trading_accounts_legacy_v0`` instead of the new ``trading_accounts``, and an
+insert into them fails with ``FOREIGN KEY constraint failed`` — storing an
+account credential or registering an engine becomes impossible on a database
+that was ever upgraded.  :func:`repair_dangling_foreign_keys` rebuilds those
+children against the live schema and is called on every boot, so it is also the
+repair path for a database damaged by an earlier version of this module.
 """
 
 from __future__ import annotations
 
 import logging
 
-from sqlalchemy import inspect, text
+from sqlalchemy import (
+    CreateTable,
+    inspect,
+    text,
+)
 from sqlalchemy.engine import Engine
+from sqlalchemy.schema import CreateIndex
 
 from app.db.database import Base
 from app.db import models  # noqa: F401  (register metadata)
@@ -19,6 +34,7 @@ from app.db import models  # noqa: F401  (register metadata)
 logger = logging.getLogger(__name__)
 
 LEGACY_SUFFIX = "_legacy_v0"
+REPAIR_SUFFIX = "_repair_tmp"
 
 
 def _index_names(inspector, table_name: str) -> list[str]:  # noqa: ANN001
@@ -48,6 +64,132 @@ def _in_place_additions(table, current_columns: set[str]):  # noqa: ANN001
     ):
         return missing
     return []
+
+
+def _dangling_foreign_keys(inspector, table_name: str) -> list[dict]:  # noqa: ANN001
+    """Foreign keys of ``table_name`` that still point at a quarantined table."""
+
+    try:
+        keys = inspector.get_foreign_keys(table_name)
+    except Exception:  # noqa: BLE001 - an unreadable table is left alone
+        return []
+    return [
+        key
+        for key in keys
+        if (key.get("referred_table") or "").endswith(LEGACY_SUFFIX)
+    ]
+
+
+def _orphan_count(connection, table, foreign_keys) -> int:  # noqa: ANN001
+    """Rows whose parent is missing from the live table (reported, never deleted)."""
+
+    total = 0
+    for key in foreign_keys:
+        local = list(key.get("constrained_columns") or [])
+        parent = key.get("referred_table") or ""
+        remote = list(key.get("referred_columns") or [])
+        if len(local) != 1 or len(remote) != 1:
+            continue
+        query = (
+            f'SELECT COUNT(*) FROM "{table.name}" '
+            f'WHERE "{local[0]}" IS NOT NULL AND "{local[0]}" NOT IN '
+            f'(SELECT "{remote[0]}" FROM "{parent}")'
+        )
+        try:
+            total += int(connection.exec_driver_sql(query).scalar() or 0)
+        except Exception:  # noqa: BLE001 - counting is best effort
+            continue
+    return total
+
+
+def _rebuild_table(engine: Engine, table) -> int:  # noqa: ANN001
+    """Recreate ``table`` from the current schema, preserving every row.
+
+    SQLite cannot drop a constraint in place, so the table is copied through a
+    temporary name.  Foreign-key enforcement is switched off on that one raw
+    connection for the copy: a row whose parent lives only in the quarantined
+    table must be carried over (and reported), not silently deleted.
+    """
+
+    temporary = f"{table.name}{REPAIR_SUFFIX}"
+    columns = ", ".join(f'"{column.name}"' for column in table.columns)
+    # Copy the table into the *same* metadata so its foreign keys resolve to the
+    # live parents, compile the DDL, then drop the copy from the registry again.
+    copy = table.to_metadata(Base.metadata, name=temporary)
+    try:
+        create_sql = str(
+            # The default includes every foreign-key constraint of the table,
+            # which is the whole point of the rebuild.
+            CreateTable(copy).compile(dialect=engine.dialect)
+        )
+        index_sql = [
+            str(CreateIndex(index).compile(dialect=engine.dialect))
+            for index in table.indexes
+        ]
+    finally:
+        Base.metadata.remove(copy)
+
+    raw = engine.raw_connection()
+    try:
+        cursor = raw.cursor()
+        sqlite = engine.dialect.name == "sqlite"
+        if sqlite:
+            cursor.execute("PRAGMA foreign_keys=OFF")
+        cursor.execute(f'DROP TABLE IF EXISTS "{temporary}"')
+        cursor.execute(create_sql)
+        cursor.execute(
+            f'INSERT INTO "{temporary}" ({columns}) SELECT {columns} FROM "{table.name}"'
+        )
+        copied = int(cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0)
+        cursor.execute(f'DROP TABLE "{table.name}"')
+        cursor.execute(f'ALTER TABLE "{temporary}" RENAME TO "{table.name}"')
+        for statement in index_sql:
+            cursor.execute(statement)
+        raw.commit()
+        if sqlite:
+            try:
+                cursor.execute("PRAGMA foreign_keys=ON")
+            except Exception:  # noqa: BLE001 - the connection is being returned
+                pass
+    except Exception:
+        raw.rollback()
+        raise
+    finally:
+        raw.close()
+    return copied
+
+
+def repair_dangling_foreign_keys(engine: Engine) -> list[str]:
+    """Point every child table at the live parent instead of a quarantine copy.
+
+    Idempotent: a healthy schema has nothing to repair, so this is safe to call
+    on every boot.  Returns the names of the tables that were rebuilt.
+    """
+
+    inspector = inspect(engine)
+    existing = set(inspector.get_table_names())
+    repaired: list[str] = []
+
+    for table in Base.metadata.sorted_tables:
+        if table.name not in existing:
+            continue
+        dangling = _dangling_foreign_keys(inspector, table.name)
+        if not dangling:
+            continue
+
+        with engine.connect() as connection:
+            orphans = _orphan_count(connection, table, dangling)
+        copied = _rebuild_table(engine, table)
+        repaired.append(table.name)
+        logger.warning(
+            "Rebuilt %s so its foreign keys reference the live schema "
+            "(rows kept: %s, rows whose parent exists only in a quarantine copy: %s)",
+            table.name,
+            copied,
+            orphans,
+        )
+
+    return repaired
 
 
 def prepare_database(engine: Engine) -> list[str]:
@@ -107,4 +249,13 @@ def prepare_database(engine: Engine) -> list[str]:
         )
 
     Base.metadata.create_all(engine)
+    # A quarantine renames a parent, and the rename rewrites the children's
+    # foreign keys to follow it.  Create the live parents first, then rebuild
+    # any child that is still pointing at a ``*_legacy_v0`` table.
+    repaired = repair_dangling_foreign_keys(engine)
+    if repaired:
+        logger.warning(
+            "Repaired foreign keys on %s after schema preparation",
+            ", ".join(repaired),
+        )
     return quarantined

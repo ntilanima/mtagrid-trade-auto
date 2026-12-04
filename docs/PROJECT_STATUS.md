@@ -47,19 +47,24 @@ against a temporary SQLite database and the platform's own rules.
 These are the only items left. Each one is a command or a click, and each one
 produces evidence the repository cannot produce by itself.
 
-### 3.1 A real cTrader demo session
+### 3.1 A real cTrader demo session — **DONE (2026-12-04)**
 
 ```bash
-# 1. Generate a credential key into .env (once)
-python -m app.credentials.cipher --generate
-
-# 2. Store the demo account and its OAuth client in the registry, then:
-python scripts/verify_ctrader_account.py --list --account <uuid> --symbols
-curl -s localhost:8000/api/accounts/<uuid>/snapshot | python -m json.tool
+python -m app.credentials.cipher --generate        # once, into .env
+# register demo account + OAuth client in the console
+python scripts/verify_ctrader.py                   # process-level, read-only
+python scripts/verify_ctrader_account.py --account <uuid> --symbols
 ```
 
-Proves: OAuth exchange, token refresh, discovery, symbols, trendbars, positions,
-deals, reconciliation and the honest equity rule against a real broker.
+Proven against `demo.ctraderapi.com`: OAuth application and account auth, token
+validity, 20 real EURUSD H1 bars (`is_synthetic=False`), discovery of 1,004
+symbols, real instrument specs (EURUSD id=1, 5 digits, 100,000 contract),
+published balance/equity (997.86 / 997.86), an empty book, and the account's own
+encrypted credential path. Transcripts are in `docs/M2_PLAN.md`.
+
+Still open on this account: order submission, deal-history reconciliation, and a
+running engine. `execution_mode=demo`, so a start submits real demo orders — the
+engine record is registered and left `STOPPED` with `desired_state=None`.
 
 ### 3.2 The MT5 gateway on a Windows host
 

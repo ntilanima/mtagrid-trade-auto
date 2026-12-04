@@ -95,7 +95,70 @@ per-account session in this build.
 
 ---
 
-## Security review note
+## Evidence — real demo contact (recorded 2026-12-04)
+
+The gap this plan left open — "a live demo handshake still needs the operator's
+application credentials" — is now closed. Both halves were run against
+`demo.ctraderapi.com` with the account's own encrypted credential blob.
+
+`python scripts/verify_ctrader.py` (process-level, read-only transport):
+
+```
+gates  provider=ctrader transport=websocket:5036 demo_only=True approved=True
+health name=ctrader simulated=False token_valid=True
+data   EURUSD H1: rows=20 source=ctrader is_synthetic=False coverage=100.0%
+       range 2026-12-03T22:00:00Z -> 2026-12-04T17:00:00Z
+ALL CHECKS PASSED (read-only: no order was sent or could be sent)
+```
+
+`python scripts/verify_ctrader_account.py --account <uuid> --symbols`
+(account-scoped session, from the encrypted store):
+
+```
+status    verified  code=VERIFIED
+masked    ****6696
+money     balance=997.86 equity=997.86 (balance (no open position))
+book      positions=0 pending=0 symbols=1004 captured=2026-12-04T18:13:22Z
+symbol    EURUSD: id=1 digits=5 lot=10000000
+symbol    GBPUSD: id=2 digits=5 lot=10000000
+No order was sent. This script only authenticates and reads.
+```
+
+What this **retires**: the JSON-over-WebSocket-on-5036 assumption (it was a
+MEDIUM risk in the audit and it is correct), application auth (2100), account
+auth (2102), token validity, discovery (1,004 symbols), real instrument specs
+(digits and contract size), the money contract (`balance`/`equity` published,
+`used`/`free` absent and therefore reported as *not published*, not zero), and
+the account's own credential decryption path.
+
+What it does **not** prove: order submission, deal history reconciliation, or a
+running engine. `execution_mode` for this account is `demo`, so starting the
+engine submits real demo orders — that stays an operator decision, and the
+engine record is left `STOPPED` with `desired_state=None`, which is also the
+proof that a restart cannot re-arm it.
+
+### Defect found and fixed while obtaining this evidence
+
+Storing the credentials failed with `FOREIGN KEY constraint failed`.
+`app/db/bootstrap.py` quarantines an incompatible legacy table by renaming it to
+`<table>_legacy_v0`, and both SQLite (≥ 3.25) and PostgreSQL **rewrite other
+tables' foreign keys to follow a rename**. After the first boot on an upgraded
+database, `account_credentials` and `trading_engine_records` therefore pointed
+at `trading_accounts_legacy_v0`, so credentials could not be stored and an
+engine could not be registered — on any database that had ever been upgraded,
+while a fresh test database stayed green and hid it.
+
+`repair_dangling_foreign_keys()` now runs on every boot: it rebuilds a child
+table whose foreign key still targets a `*_legacy_v0` table, preserves every
+row, recreates the table's indexes, reports how many rows have no parent in the
+live table (it never deletes them), and returns nothing when the schema is
+healthy. `tests/test_db_bootstrap.py::
+test_a_quarantined_parent_does_not_leave_children_pointing_at_the_copy`
+reproduces the failure and pins the repair. The local database was backed up
+(`scripts/backup_db.sh`) and repaired in place: `integrity_check ok`,
+`foreign_key_check` clean.
+
+---
 
 * Tokens and client secrets live only in the encrypted credential blob; OAuth
   responses are reduced to `{present, token_type, expires_at}` before leaving
