@@ -25,6 +25,7 @@ from app.api import (
     routes_engines,
     routes_risk,
     routes_market,
+    routes_mt5,
     routes_paper,
     routes_research,
     routes_settings,
@@ -200,6 +201,7 @@ def create_app() -> FastAPI:
     application.include_router(routes_engines.router)
     application.include_router(routes_risk.router)
     application.include_router(routes_command_centre.router)
+    application.include_router(routes_mt5.router)
     application.include_router(routes_deployment.router)
 
     @application.get("/livez", tags=["system"])

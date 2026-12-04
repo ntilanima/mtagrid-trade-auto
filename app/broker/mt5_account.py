@@ -40,6 +40,7 @@ from app.broker.models import (
     Quote,
     TradeRecord,
 )
+from app.broker.mt5_connection import verify_demo_environment
 from app.broker.mt5_gateway import MT5GatewayClient, gateway_configured
 from app.config import Settings, settings
 
@@ -160,10 +161,13 @@ class MT5AccountAdapter(BrokerAdapter):
             )
 
     def _account_from(self, raw: Mapping[str, Any]) -> AccountInfo:
-        is_demo = raw.get("is_demo")
-        if is_demo is False:
+        # Fail closed: a gateway that does not *say* the account is demo is not
+        # treated as demo.  Previously only an explicit ``False`` was refused,
+        # so an older gateway that omitted the field was silently accepted.
+        verified, reason = verify_demo_environment(raw)
+        if not verified:
             raise LiveTradingRefused(
-                "the gateway reported a live account; this build refuses it",
+                f"the gateway could not verify a demo account: {reason}",
                 code="LIVE_ACCOUNT_REFUSED",
             )
         login = str(raw.get("login") or self._credentials.get("login") or "")

@@ -63,6 +63,13 @@ EVENTS = (
     "order_submitted",
     "order_rejected",
     "exposure_blocked",
+    # --- MT5 connector: one demo session per account --------------------------
+    "mt5_connected",
+    "mt5_disconnected",
+    "mt5_demo_verified",
+    "mt5_account_refused",
+    "mt5_sync_failure",
+    "mt5_market_data_unavailable",
 )
 
 

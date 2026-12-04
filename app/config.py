@@ -248,6 +248,21 @@ class Settings(BaseSettings):
     # broker is contacted.  Set it to false to use the bridge or the native
     # Windows integration.
     mt5_simulated: bool = True
+    # The connector itself.  Missing means disabled: no MT5 session can be
+    # opened until an operator sets MT5_ENABLED=true deliberately.  A missing
+    # setting must never mean "on".
+    mt5_enabled: bool = False
+    # Which broker environment a session may target.  "unset" is the default so
+    # that an unconfigured deployment cannot accidentally inherit a demo
+    # assumption: nothing is opened until MT5_ENVIRONMENT is explicitly "demo".
+    mt5_environment: Literal["demo", "live", "unset"] = "unset"
+    # Always false in this build.  It exists so that a deployment which tries to
+    # turn it on fails loudly instead of quietly arming real money; there is no
+    # code path that reads it as a permission.
+    mt5_live_trading_enabled: bool = False
+    mt5_connection_timeout: float = 30.0
+    mt5_reconnect_enabled: bool = True
+    mt5_heartbeat_interval: float = 15.0
     mt5_login: str = ""
     mt5_password: SecretStr = SecretStr("")
     mt5_server: str = ""
@@ -556,6 +571,37 @@ class Settings(BaseSettings):
             raise ValueError("mt5_magic must be a positive integer")
         return value
 
+    @field_validator("mt5_connection_timeout")
+    @classmethod
+    def _mt5_connection_timeout_range(cls, value: float) -> float:
+        if not 1.0 <= float(value) <= 300.0:
+            raise ValueError("mt5_connection_timeout must be between 1 and 300 seconds")
+        return value
+
+    @field_validator("mt5_heartbeat_interval")
+    @classmethod
+    def _mt5_heartbeat_range(cls, value: float) -> float:
+        if not 1.0 <= float(value) <= 300.0:
+            raise ValueError("mt5_heartbeat_interval must be between 1 and 300 seconds")
+        return value
+
+    @field_validator("mt5_live_trading_enabled")
+    @classmethod
+    def _mt5_live_trading_is_refused(cls, value: bool) -> bool:
+        """There is no live MT5 execution in this build, so refuse to boot.
+
+        Failing at start-up is deliberate: a deployment that sets this to true
+        is asking for real money, and the honest answer is a refusal with a
+        message, not a service that starts and silently ignores the request.
+        """
+
+        if value:
+            raise ValueError(
+                "MT5_LIVE_TRADING_ENABLED cannot be enabled: this build has no "
+                "live MT5 execution path. The connector is demo-only."
+            )
+        return value
+
     @model_validator(mode="after")
     def _execution_guard(self) -> "Settings":
         """Refuse a configuration that could reach a live account by accident."""
@@ -783,6 +829,28 @@ class Settings(BaseSettings):
         return bool(
             self.mt5_login and self.mt5_password.get_secret_value() and self.mt5_server
         )
+
+    @property
+    def mt5_connector_ready(self) -> bool:
+        """Whether a demo MT5 session may be opened at all.
+
+        Every condition must hold and a missing value is a refusal, never a
+        default.  ``MT5_ENVIRONMENT`` must be the explicit string ``demo``; an
+        unset environment is *not* treated as demo, because "unset" and "demo"
+        are different facts and only one of them is safe to act on.
+        """
+
+        return bool(
+            self.mt5_enabled
+            and str(self.mt5_environment).strip().lower() == "demo"
+            and not self.mt5_live_trading_enabled
+        )
+
+    @property
+    def mt5_uses_real_terminal(self) -> bool:
+        """True when a session must reach a real terminal (simulation off)."""
+
+        return not bool(self.mt5_simulated)
 
     @property
     def credential_key_configured(self) -> bool:

@@ -217,6 +217,25 @@ export const endpoints = {
     api.post('/api/engines/emergency-stop', { reason: reason || 'operator emergency stop' }),
 
   // --- account risk and exposure (M5) ------------------------------------
+  // --- MT5 connector (demo only) ------------------------------------------
+  // Reads and session control only: there is no MT5 order route, by design.
+  mt5Status: () => api.get('/api/mt5/status'),
+  mt5Accounts: () => api.get('/api/mt5/accounts'),
+  mt5OpenSession: (accountId, symbols) =>
+    api.post('/api/mt5/sessions', { account_id: accountId, symbols: symbols || null }),
+  mt5CloseSession: (accountId) => api.del(`/api/mt5/sessions/${accountId}`),
+  mt5AccountSnapshot: (accountId) => api.get(`/api/mt5/accounts/${accountId}/account`),
+  mt5Symbols: (accountId) => api.get(`/api/mt5/accounts/${accountId}/symbols`),
+  mt5MarketData: (accountId, symbol, timeframe = 'H1', count = 200) =>
+    api.get(
+      `/api/mt5/accounts/${accountId}/market-data/${encodeURIComponent(symbol)}?timeframe=${timeframe}&count=${count}`
+    ),
+  mt5Positions: (accountId) => api.get(`/api/mt5/accounts/${accountId}/positions`),
+  mt5Pending: (accountId) => api.get(`/api/mt5/accounts/${accountId}/pending`),
+  mt5History: (accountId, days = 7) =>
+    api.get(`/api/mt5/accounts/${accountId}/history?days=${days}`),
+  mt5Health: (accountId) => api.get(`/api/mt5/accounts/${accountId}/health`),
+
   // --- command centre (M6) ------------------------------------------------
   commandCentre: (activityLimit = 25) =>
     api.get(`/api/command-centre?activity_limit=${activityLimit}`),

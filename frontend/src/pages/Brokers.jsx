@@ -17,6 +17,7 @@ import {
   routingLabel,
 } from '../lib/brokers.js';
 import { money, timestamp } from '../lib/format.js';
+import Mt5Panel from '../components/Mt5Panel';
 
 function valueOrUnavailable(value, formatter) {
   return value === null || value === undefined ? 'Unavailable' : formatter(value);
@@ -145,6 +146,8 @@ export default function Brokers({ notify }) {
         same normalised intent onto MT5 or cTrader, and each adapter reports its own capability. Only demo/simulated
         execution is reachable in this build.
       </Callout>
+
+      <Mt5Panel notify={notify} />
 
       <Card className="p-3 space-y-2">
         <div className="flex flex-wrap items-center gap-2 text-[11px]">
