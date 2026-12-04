@@ -317,69 +317,114 @@ def test_the_status_payload_advertises_the_cycle_only_when_enabled(client, monke
     assert body["controls"]["open_position"] is False
 
 
-def test_performance_reports_each_broker_without_connecting(client):
-    """The ledger outlives the session, so this answers while disconnected."""
+def test_performance_offers_every_account_scope_without_connecting(client):
+    """Five scopes exist before anything is connected: paper, and demo/live per broker."""
 
     body = client.get("/api/autotrader/performance").json()
 
-    assert set(body["brokers"]) == {"mt5", "ctrader"}
-    for name, broker in body["brokers"].items():
-        assert broker["broker"] == name
-        assert broker["connected"] is False
-        assert broker["account"] is None
-        # No session, no positions to price: unknown, not a confident zero.
-        assert broker["open_risk"] is None
-        assert broker["ledger_available"] is True
-        realised = broker["realised"]
-        assert realised["closed_positions"] == 0
-        # Nothing measured means no ratio, which the console renders as an
-        # em dash. 0.0 here would read as a measured 0.00% win rate.
-        assert realised["win_rate_pct"] is None
-        assert realised["profit_factor"] is None
-        assert realised["net_realised"] is None
-        assert realised["note"]
+    assert body["order"] == [
+        "paper",
+        "ctrader_demo",
+        "ctrader_live",
+        "mt5_demo",
+        "mt5_live",
+    ]
+    assert set(body["accounts"]) == set(body["order"])
+
+    paper = body["accounts"]["paper"]
+    assert paper["kind"] == "paper"
+    assert paper["available"] is True
+    assert paper["source"] == "/api/paper/performance"
+    # ``active`` is a broker-session fact; the paper ledger has no session, and
+    # the console uses the flag to dot the account it holds a session on.
+    assert "active" not in paper
+
+    for scope_id in body["order"]:
+        scope = body["accounts"][scope_id]
+        if scope["kind"] == "paper":
+            continue
+        broker, environment = scope_id.rsplit("_", 1)
+        assert scope["broker"] == broker
+        assert scope["environment"] == environment
+        assert scope["active"] is False
+        # No session, no snapshot, no positions: unknown rather than zeros.
+        assert scope["account"] is None
+        assert scope["risk"] is None
+        assert scope["open_risk"] is None
+        assert scope["open_positions"] == []
+        assert scope["realised"]["closed_positions"] == 0
+        assert scope["realised"]["win_rate_pct"] is None
+
+    # Live is a locked scope in this build, not a hidden one.
+    for scope_id in ("ctrader_live", "mt5_live"):
+        assert body["accounts"][scope_id]["available"] is False
+        assert body["accounts"][scope_id]["reason"] == "LIVE_TRADING_LOCKED"
 
 
 def test_performance_never_fabricates_a_portfolio_total(client):
     body = client.get("/api/autotrader/performance").json()
 
     assert "total" not in body
+    assert "brokers" not in body
     assert body["paper_source"] == "/api/paper/performance"
     assert "never combined" in body["note"]
 
 
-def test_performance_sums_a_closed_reservation_from_the_ledger(client):
-    """A closed row's broker-reported money appears in that broker's summary."""
-
+def _close_row(store, *, broker: str, client_id: str, mode: str, profit: float) -> None:
     from dataclasses import replace
 
-    from app.execution.state import DatabaseExecutionStore, LedgerEntry
+    from app.execution.state import LedgerEntry
 
-    store = DatabaseExecutionStore()
     row = LedgerEntry(
-        client_order_id="sg-performance",
-        broker="mt5",
+        client_order_id=client_id,
+        broker=broker,
         symbol="EURUSD",
         status="filled",
         side="BUY",
         volume=0.1,
+        mode=mode,
     )
     store.reserve(row)
     store.update(
         replace(
             row,
             status="closed",
-            profit=25.0,
+            profit=profit,
             commission=-2.0,
             swap=-1.0,
         )
     )
 
-    body = client.get("/api/autotrader/performance").json()
-    realised = body["brokers"]["mt5"]["realised"]
 
-    assert realised["closed_positions"] == 1
-    assert realised["net_realised"] == 22.0
-    assert realised["win_rate_pct"] == 100.0
-    # Only the broker that closed it reports the money.
-    assert body["brokers"]["ctrader"]["realised"]["closed_positions"] == 0
+def test_a_closed_row_lands_in_its_own_environment_scope(client):
+    """The ledger's mode field separates demo money from live money."""
+
+    from app.execution.state import DatabaseExecutionStore
+
+    store = DatabaseExecutionStore()
+    _close_row(store, broker="mt5", client_id="sg-demo", mode="demo", profit=25.0)
+
+    body = client.get("/api/autotrader/performance").json()
+    demo = body["accounts"]["mt5_demo"]["realised"]
+    live = body["accounts"]["mt5_live"]["realised"]
+
+    assert demo["closed_positions"] == 1
+    assert demo["net_realised"] == 22.0
+    assert demo["win_rate_pct"] == 100.0
+    # The live scope never inherits a demo result.
+    assert live["closed_positions"] == 0
+    assert live["net_realised"] is None
+    assert live["win_rate_pct"] is None
+
+
+def test_a_live_row_stays_in_the_live_scope(client):
+    from app.execution.state import DatabaseExecutionStore
+
+    store = DatabaseExecutionStore()
+    _close_row(store, broker="ctrader", client_id="sg-live", mode="live", profit=-10.0)
+
+    body = client.get("/api/autotrader/performance").json()
+
+    assert body["accounts"]["ctrader_live"]["realised"]["closed_positions"] == 1
+    assert body["accounts"]["ctrader_live"]["realised"]["net_realised"] == -13.0
+    assert body["accounts"]["ctrader_demo"]["realised"]["closed_positions"] == 0

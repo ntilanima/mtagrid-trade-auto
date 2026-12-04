@@ -259,3 +259,33 @@ def test_database_store_filters_by_broker(clean_db):
     assert [item.client_order_id for item in store.closed_entries("ctrader")] == [
         "sg-ctrader"
     ]
+
+
+def test_database_store_splits_demo_from_live(clean_db):
+    """A demo result must never be readable as a live one, or the reverse."""
+
+    store = DatabaseExecutionStore()
+    for client_id, mode in (("sg-demo", "demo"), ("sg-live", "live")):
+        row = entry(client_order_id=client_id, status="filled")
+        row = replace(row, mode=mode)
+        store.reserve(row)
+        store.update(replace(row, status="closed"))
+
+    assert [item.client_order_id for item in store.closed_entries(mode="demo")] == [
+        "sg-demo"
+    ]
+    assert [item.client_order_id for item in store.closed_entries(mode="live")] == [
+        "sg-live"
+    ]
+    # No filter means both, which is what "no scope asked" looks like.
+    assert len(store.closed_entries("mt5")) == 2
+
+
+def test_in_memory_store_splits_demo_from_live():
+    store = InMemoryExecutionStore()
+    store.reserve(replace(entry(client_order_id="a"), mode="demo"))
+    store.reserve(replace(entry(client_order_id="b"), mode="live"))
+
+    assert [item.client_order_id for item in store.closed_entries(mode="live")] == [
+        "b"
+    ]

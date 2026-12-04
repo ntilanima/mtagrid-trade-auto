@@ -13,7 +13,6 @@ import { Badge, Button, Card, ErrorNote, SectionHeader } from '../components/ui.
 import { endpoints } from '../lib/api.js';
 import {
   BROKER_DISPLAY_NAMES,
-  ROUTABLE_BROKERS,
   brokerStateLabel,
   brokerStateTone,
   describeBrokerPermission,
@@ -37,9 +36,9 @@ export default function Overview({ status, refreshStatus, navigate, notify }) {
   const paper = status?.paper?.account || null;
 
   /**
-   * One row per account this deployment can reach: MT5 demo, cTrader demo,
-   * paper and live. Nothing is inferred — a broker that is not connected
-   * reports no money, and the live row is a refusal, not a balance.
+   * One row per account, matching the five performance scopes: paper, and demo
+   * and live for each broker. Nothing is inferred — a broker that is not
+   * connected reports no money, and a live row is a refusal, not a balance.
    */
   const accountRows = useMemo(() => {
     const healthBrokers = brokerHealth.data?.brokers || {};
@@ -47,7 +46,24 @@ export default function Overview({ status, refreshStatus, navigate, notify }) {
       (autotrader.data?.brokers || []).map((item) => [item.name, item])
     );
 
-    const rows = ROUTABLE_BROKERS.map((name) => {
+    const liveAuthorised = Boolean(status?.live_trading?.authorised);
+
+    const paperRow = {
+      key: 'paper',
+      label: 'Paper account',
+      scope: `${paper?.currency || 'USD'} · internal ledger, no broker order`,
+      stateLabel: paper ? 'SIMULATED' : 'UNAVAILABLE',
+      tone: paper ? 'warning' : 'danger',
+      verified: false,
+      verifyLabel: 'internal ledger only',
+      orders: 'SIMULATED FILLS',
+      ordersTone: 'neutral',
+      balance: paper ? money(paper.balance, paper.currency) : '—',
+      equity: paper ? money(paper.equity, paper.currency) : '—',
+      detail: '',
+    };
+
+    const demoRow = (name) => {
       const health = healthBrokers[name] || {};
       const snapshot = snapshots[name] || {};
       const brokerAccount = snapshot.account || null;
@@ -56,8 +72,8 @@ export default function Overview({ status, refreshStatus, navigate, notify }) {
         execution.brokers?.[name] || autotrader.data?.broker_permissions?.[name]
       );
       return {
-        key: name,
-        label: BROKER_DISPLAY_NAMES[name],
+        key: `${name}_demo`,
+        label: `${BROKER_DISPLAY_NAMES[name]} demo`,
         scope: health.simulated
           ? 'simulated adapter — no broker contacted'
           : `${health.environment || snapshot.environment || 'demo'} account`,
@@ -78,27 +94,11 @@ export default function Overview({ status, refreshStatus, navigate, notify }) {
         equity: brokerAccount ? money(brokerAccount.equity, brokerAccount.currency) : '—',
         detail: health.detail || '',
       };
-    });
+    };
 
-    rows.push({
-      key: 'paper',
-      label: 'Paper account',
-      scope: `${paper?.currency || 'USD'} · internal ledger, no broker order`,
-      stateLabel: paper ? 'SIMULATED' : 'UNAVAILABLE',
-      tone: paper ? 'warning' : 'danger',
-      verified: false,
-      verifyLabel: 'internal ledger only',
-      orders: 'SIMULATED FILLS',
-      ordersTone: 'neutral',
-      balance: paper ? money(paper.balance, paper.currency) : '—',
-      equity: paper ? money(paper.equity, paper.currency) : '—',
-      detail: '',
-    });
-
-    const liveAuthorised = Boolean(status?.live_trading?.authorised);
-    rows.push({
-      key: 'live',
-      label: 'Live account',
+    const liveRow = (name) => ({
+      key: `${name}_live`,
+      label: `${BROKER_DISPLAY_NAMES[name]} live`,
       scope: `${execution.environment || 'demo'} environment · locked by policy`,
       stateLabel: liveAuthorised ? 'AUTHORISED' : 'LOCKED',
       tone: 'danger',
@@ -109,10 +109,18 @@ export default function Overview({ status, refreshStatus, navigate, notify }) {
       balance: '—',
       equity: '—',
       detail: liveAuthorised
-        ? 'This build cannot place a live order; the adapters refuse a live account regardless of the setting.'
-        : 'No live order can be placed: this build has no live execution path and the adapters refuse a live account.',
+        ? `${BROKER_DISPLAY_NAMES[name]} live is authorised by configuration, but this build still cannot place a live order.`
+        : `No live ${BROKER_DISPLAY_NAMES[name]} order can be placed: this build has no live execution path and the adapter refuses a live account.`,
     });
-    return rows;
+
+    //: Same five accounts, same order, as the performance tabs.
+    return [
+      paperRow,
+      demoRow('ctrader'),
+      liveRow('ctrader'),
+      demoRow('mt5'),
+      liveRow('mt5'),
+    ];
   }, [status, brokerHealth.data, brokerHealth.error, autotrader.data, paper]);
 
   return (

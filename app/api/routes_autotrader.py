@@ -847,18 +847,67 @@ def brokers_health() -> dict:
     }
 
 
+#: Every account the console can show, in display order. The scope id is the
+#: contract: ``<broker>_<environment>``, plus ``paper`` for the internal ledger.
+ACCOUNT_SCOPES: tuple[tuple[str, str | None, str | None], ...] = (
+    ("paper", None, None),
+    ("ctrader_demo", "ctrader", "demo"),
+    ("ctrader_live", "ctrader", "live"),
+    ("mt5_demo", "mt5", "demo"),
+    ("mt5_live", "mt5", "live"),
+)
+
+BROKER_LABELS = {"mt5": "MT5", "ctrader": "cTrader"}
+
+
+def _scope_realised(
+    name: str, environment: str, *, active: bool, account: dict | None, day: dict
+) -> tuple[dict, bool]:
+    """Realised money for one broker+environment, from the ledger.
+
+    The ``mode`` filter is what keeps a demo result out of the live scope: the
+    rows carry the environment they were opened in, so the two can never be
+    conflated even once a live account exists.
+    """
+
+    try:
+        entries = _RUNTIME.store.closed_entries(name, limit=500, mode=environment)
+        ledger_available = True
+    except Exception as exc:  # pragma: no cover - the table may not exist yet
+        logger.warning(
+            "Execution ledger unavailable for performance",
+            extra={
+                "event": "performance_ledger_unavailable",
+                "broker": name,
+                "environment": environment,
+                "reason": type(exc).__name__,
+            },
+        )
+        entries = []
+        ledger_available = False
+    #: An opening balance for a scope this process is not trading would be a
+    #: denominator borrowed from another account, so the percentage stays None.
+    realised = summarise_realised(
+        entries,
+        currency=(account or {}).get("currency") if active else None,
+        opening_balance=day.get("opening_balance") if active else None,
+    )
+    return realised, ledger_available
+
+
 @router.get("/performance")
 def broker_performance() -> dict:
-    """Realised performance per broker account, from the durable ledger.
+    """One scope per account: paper, and demo **and** live for each broker.
 
     Read-only, and deliberately **not** a portfolio total: a paper balance and a
-    broker balance are different money and adding them would be a fiction. The
-    console uses this to show paper, MT5 and cTrader side by side.
+    broker balance are different money, and a demo result is not a live result.
+    The console shows one scope at a time for that reason.
 
     Money comes from ``execution_records`` — positions this application closed
     and the amounts the broker reported — never from a reconstructed equity
     curve. A broker that was never connected still answers, because the ledger
-    outlives the session.
+    outlives the session; a live scope that cannot be reached says so instead of
+    borrowing the demo numbers.
     """
 
     authorisation = _authorisation()
@@ -867,57 +916,80 @@ def broker_performance() -> dict:
     positions = engine.positions() if engine is not None else []
     daily = engine.daily_state() if engine is not None else {}
 
-    brokers: dict[str, dict] = {}
-    for name in ("mt5", "ctrader"):
-        account = accounts.get(name)
-        day = daily.get(name) or {}
-        adapter = engine.adapters.get(name) if engine is not None else None
-        try:
-            entries = _RUNTIME.store.closed_entries(name, limit=500)
-            ledger_available = True
-        except Exception as exc:  # pragma: no cover - the table may not exist yet
-            logger.warning(
-                "Execution ledger unavailable for performance",
-                extra={
-                    "event": "performance_ledger_unavailable",
-                    "broker": name,
-                    "reason": type(exc).__name__,
-                },
-            )
-            entries = []
-            ledger_available = False
+    scopes: dict[str, dict] = {
+        "paper": {
+            "id": "paper",
+            "kind": "paper",
+            "label": "Paper account",
+            "available": True,
+            "reason": "AVAILABLE",
+            "source": "/api/paper/performance",
+            "note": (
+                "Internal ledger and simulated fills. Served by the paper "
+                "endpoints and never added to a broker figure."
+            ),
+        }
+    }
 
-        realised = summarise_realised(
-            entries,
-            currency=(account or {}).get("currency"),
-            opening_balance=day.get("opening_balance"),
-        )
-        open_positions = [
-            position.to_dict() for position in positions if position.broker == name
-        ]
-        broker_positions = [
-            position for position in positions if position.broker == name
-        ]
+    for scope_id, name, environment in ACCOUNT_SCOPES:
+        if name is None or environment is None:
+            continue
+        adapter = engine.adapters.get(name) if engine is not None else None
         connected = bool(adapter is not None and adapter.is_connected)
-        brokers[name] = {
+        session_environment = adapter.environment.value if connected else None
+        active = connected and session_environment == environment
+        account = accounts.get(name) if active else None
+        day = (daily.get(name) or {}) if active else {}
+        broker_positions = (
+            [position for position in positions if position.broker == name]
+            if active
+            else []
+        )
+
+        realised, ledger_available = _scope_realised(
+            name, environment, active=active, account=account, day=day
+        )
+
+        if environment == "live":
+            available = authorisation.live_allowed
+            reason = "AVAILABLE" if available else "LIVE_TRADING_LOCKED"
+        else:
+            available = authorisation.demo_allowed
+            reason = "AVAILABLE" if available else "EXECUTION_LAYER_DISABLED"
+
+        scopes[scope_id] = {
+            "id": scope_id,
+            "kind": "broker",
+            "label": f"{BROKER_LABELS[name]} {environment}",
             "broker": name,
+            "environment": environment,
+            "available": available,
+            "reason": reason,
+            "active": active,
+            "session_environment": session_environment,
             "connected": connected,
-            "environment": adapter.environment.value if connected else None,
-            "account": account,
             "routed": authorisation.routes_broker(name),
             "permitted": authorisation.permits_broker(name),
             "deny_reason": authorisation.deny_reason(name),
             "ledger_available": ledger_available,
-            "risk": broker_risk(
-                name,
-                account=account,
-                daily=day,
-                limit_pct=settings.daily_loss_limit_pct,
+            #: A snapshot belongs to the session's own environment. The other
+            #: scope reports None so a demo balance can never appear as a live
+            #: balance (or the reverse).
+            "account": account,
+            "risk": (
+                broker_risk(
+                    name,
+                    account=account,
+                    daily=day,
+                    limit_pct=settings.daily_loss_limit_pct,
+                )
+                if active
+                else None
             ),
-            "open_positions": open_positions,
-            #: No broker session means no positions to price, which is "unknown"
-            #: rather than a confident zero.
-            "open_risk": _broker_open_risk(broker_positions) if connected else None,
+            "open_positions": (
+                [position.to_dict() for position in broker_positions] if active else []
+            ),
+            "open_risk": _broker_open_risk(broker_positions) if active else None,
             "realised": realised,
         }
 
@@ -926,12 +998,14 @@ def broker_performance() -> dict:
         "environment": authorisation.environment.value,
         "live_allowed": authorisation.live_allowed,
         "kill_switch": _kill_switch_snapshot(),
-        "brokers": brokers,
+        "order": [scope_id for scope_id, _, _ in ACCOUNT_SCOPES],
+        "accounts": scopes,
         "paper_source": "/api/paper/performance",
         "note": (
-            "Broker figures come from the execution ledger and the adapter's own "
-            "account snapshot. Paper performance is served separately and is "
-            "never combined with a broker total."
+            "One scope per account. Broker figures come from the execution ledger "
+            "and the adapter's own snapshot for the scope's environment; paper "
+            "performance is served separately and is never combined with a "
+            "broker total."
         ),
     }
 

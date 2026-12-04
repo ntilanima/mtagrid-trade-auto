@@ -19,10 +19,16 @@ import { BROKER_DISPLAY_NAMES, brokerStateLabel, brokerStateTone } from '../lib/
 import { useApi } from '../lib/hooks.js';
 import { money, pct, ratioMetric, signedMoney } from '../lib/format.js';
 
+//: Every account the console can show, in the same order the API returns.
+//: The id matches ``/api/autotrader/performance`` scope ids: ``paper`` and
+//: ``<broker>_<environment>``. Live scopes are listed rather than hidden: an
+//: account that cannot be reached should say so, not disappear.
 const SCOPES = [
   { id: 'paper', label: 'Paper', kind: 'paper' },
-  { id: 'mt5', label: BROKER_DISPLAY_NAMES.mt5, kind: 'broker', broker: 'mt5' },
-  { id: 'ctrader', label: BROKER_DISPLAY_NAMES.ctrader, kind: 'broker', broker: 'ctrader' },
+  { id: 'ctrader_demo', label: 'cTrader demo', kind: 'broker', broker: 'ctrader', environment: 'demo' },
+  { id: 'ctrader_live', label: 'cTrader live', kind: 'broker', broker: 'ctrader', environment: 'live' },
+  { id: 'mt5_demo', label: 'MT5 demo', kind: 'broker', broker: 'mt5', environment: 'demo' },
+  { id: 'mt5_live', label: 'MT5 live', kind: 'broker', broker: 'mt5', environment: 'live' },
 ];
 
 const LIVE_NOTE =
@@ -251,23 +257,98 @@ function PaperPanel({ status, navigate }) {
 
 
 /**
+ * A scope that exists in the model but cannot be reached.
+ *
+ * Rendered instead of an empty dashboard: a blank panel with zeroed tiles would
+ * claim a live account is flat and unprofitable, when there is no live account
+ * in this build at all. What it can show is the ledger check — the live scope
+ * reads only rows recorded in live mode, which is how we know it is really
+ * separate rather than merely hidden.
+ */
+function LockedScope({ scope, health }) {
+  const realised = scope?.realised || {};
+  const environment = scope?.environment || 'live';
+  return (
+    <div className="space-y-4">
+      <PanelHeader
+        title={`${scope?.label || 'Account'} · locked`}
+        subtitle="This scope is part of the account model, so it is reported — as a refusal. No balance, equity or performance is invented for it."
+        badges={
+          <>
+            <Badge variant="danger">
+              <Lock className="w-3 h-3" /> {String(scope?.reason || 'LOCKED').replace(/_/g, ' ')}
+            </Badge>
+            <Badge variant="neutral">{environment.toUpperCase()}</Badge>
+            <Badge variant={scope?.routed ? 'warning' : 'neutral'}>
+              {scope?.routed ? 'ROUTED' : 'NOT ROUTED'}
+            </Badge>
+          </>
+        }
+      />
+
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+        <StatTile label="Balance" value="—" sub="no live session" />
+        <StatTile label="Equity" value="—" sub="no live session" />
+        <StatTile label="Open risk" value="—" sub="no live session" />
+        <StatTile label="Closed trades" value={realised.closed_positions ?? 0} sub="live-mode rows only" />
+      </div>
+
+      <Card className="p-4 space-y-2">
+        <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-300">
+          What would have to change
+        </h3>
+        <ul className="text-[11px] text-zinc-400 space-y-1 list-decimal list-inside">
+          <li>
+            <span className="font-mono">EXECUTION_ENVIRONMENT=live</span> and{' '}
+            <span className="font-mono">LIVE_TRADING_ACKNOWLEDGEMENT</span> set to the exact documented phrase.
+          </li>
+          <li>
+            A live-capable adapter for this broker: a logged-in live terminal for MT5, or a live cTrader
+            account with the orders scope approved.
+          </li>
+          <li>
+            A code change. This build refuses a live account at the adapter, and the risk limits the gate
+            enforces are demo-tuned.
+          </li>
+        </ul>
+        <p className="text-[11px] text-zinc-500">
+          Ledger check: this scope reads only rows recorded in{' '}
+          <span className="font-mono">{environment}</span> mode, which is why it holds{' '}
+          {realised.closed_positions ?? 0} closed position{realised.closed_positions === 1 ? '' : 's'}.
+          A demo result can never appear here.
+        </p>
+        {health?.detail ? <p className="text-[11px] text-zinc-500">{health.detail}</p> : null}
+        <p className="text-[11px] text-zinc-500">{LIVE_NOTE}</p>
+      </Card>
+    </div>
+  );
+}
+
+/**
  * One broker account.
  *
- * ``payload`` is ``/api/autotrader/performance`` for this broker: the adapter's
- * own account snapshot plus the ledger's realised history. Neither is
- * reconstructed, and when there is no session the money columns say so instead
- * of showing the last number seen.
+ * ``scope`` is one entry from ``/api/autotrader/performance.accounts``: the
+ * adapter's own account snapshot for this environment plus the ledger's
+ * realised history for it. Neither is reconstructed, and when there is no
+ * session in this environment the money columns say so instead of showing the
+ * last number seen.
  */
-function BrokerPanel({ name, payload, health, status }) {
-  const account = payload?.account || null;
-  const realised = payload?.realised || {};
-  const risk = payload?.risk || {};
+function BrokerPanel({ scope, health, status }) {
+  if (scope && scope.available === false) {
+    return <LockedScope scope={scope} health={health} />;
+  }
+
+  const name = scope?.broker || 'mt5';
+  const environment = scope?.environment || 'demo';
+  const account = scope?.account || null;
+  const realised = scope?.realised || {};
+  const risk = scope?.risk || {};
   const daily = risk.daily || {};
   const drawdown = risk.drawdown || {};
-  const connected = Boolean(payload?.connected);
+  const connected = Boolean(scope?.connected);
   const currency = account?.currency;
-  const openPositions = payload?.open_positions || [];
-  const openRisk = payload?.open_risk;
+  const openPositions = scope?.open_positions || [];
+  const openRisk = scope?.open_risk;
   const sample = Number(realised.reported_positions || 0);
 
   const winRate = ratioMetric(realised.win_rate_pct, sample);
@@ -284,12 +365,12 @@ function BrokerPanel({ name, payload, health, status }) {
   }));
 
   const noSession = connected ? undefined : 'adapter not connected';
-  const state = health?.state || (payload ? 'disconnected' : 'unknown');
+  const state = health?.state || (scope ? 'disconnected' : 'unknown');
 
   return (
     <div className="space-y-4">
       <PanelHeader
-        title={`${BROKER_DISPLAY_NAMES[name]} account`}
+        title={`${scope?.label || BROKER_DISPLAY_NAMES[name]} account`}
         subtitle={
           connected
             ? 'Balance, equity and positions come from the adapter. Realised money comes from the execution ledger, using the amounts the broker reported for positions this application closed.'
@@ -298,11 +379,16 @@ function BrokerPanel({ name, payload, health, status }) {
         badges={
           <>
             <Badge variant={brokerStateTone(state)}>{brokerStateLabel(state)}</Badge>
-            <Badge variant={payload?.environment === 'live' ? 'danger' : 'neutral'}>
-              {String(payload?.environment || account?.environment || 'demo').toUpperCase()}
+            {account?.account ? (
+              <Badge variant="neutral" title="The account these figures belong to">
+                {account.account}
+              </Badge>
+            ) : null}
+            <Badge variant={environment === 'live' ? 'danger' : 'neutral'}>
+              {environment.toUpperCase()}
             </Badge>
-            <Badge variant={payload?.routed ? 'warning' : 'neutral'}>
-              {payload?.routed ? 'ROUTED' : 'NOT ROUTED'}
+            <Badge variant={scope?.routed ? 'warning' : 'neutral'}>
+              {scope?.routed ? 'ROUTED' : 'NOT ROUTED'}
             </Badge>
             <Badge variant="danger">
               <Lock className="w-3 h-3" /> LIVE LOCKED
@@ -454,8 +540,9 @@ function BrokerPanel({ name, payload, health, status }) {
         {Number(realised.unreported_positions || 0) > 0 ? (
           <p className="text-[11px] text-amber-200/85">
             {realised.unreported_positions} closed position
-            {realised.unreported_positions === 1 ? '' : 's'} have no broker-reported result. They are
-            excluded from every figure above rather than counted as zero.
+            {realised.unreported_positions === 1 ? ' has' : 's have'} no broker-reported result.{' '}
+            {realised.unreported_positions === 1 ? 'It is' : 'They are'} excluded from every figure
+            above rather than counted as zero.
           </p>
         ) : null}
         {Number(realised.costs_incomplete || 0) > 0 ? (
@@ -503,10 +590,12 @@ export default function AccountPerformance({ status, navigate }) {
   } else if (brokerPerformance.loading && !brokerPerformance.data) {
     panel = <Loading />;
   } else {
+    // The static SCOPES entry supplies the identity; the API supplies the
+    // state. Merging keeps the tab correct even before the first response.
+    const remote = brokerPerformance.data?.accounts?.[active.id] || {};
     panel = (
       <BrokerPanel
-        name={active.broker}
-        payload={brokerPerformance.data?.brokers?.[active.broker]}
+        scope={{ ...active, ...remote }}
         health={health.data?.brokers?.[active.broker]}
         status={status}
       />
@@ -521,18 +610,30 @@ export default function AccountPerformance({ status, navigate }) {
             <span className="text-[11px] uppercase tracking-wider text-zinc-400 mr-1">Account</span>
             {SCOPES.map((item) => {
               const selected = item.id === active.id;
+              // A dot marks the account this process actually holds a *broker*
+              // session on. Paper is always available, so it never gets one —
+              // the dot would then mean nothing.
+              const sessionActive =
+                item.kind === 'broker' &&
+                Boolean(brokerPerformance.data?.accounts?.[item.id]?.active);
               return (
                 <button
                   key={item.id}
                   type="button"
                   onClick={() => setScope(item.id)}
                   aria-pressed={selected}
-                  className={`px-2.5 py-1 rounded-md text-xs border transition-colors ${
+                  className={`px-2.5 py-1 rounded-md text-xs border transition-colors inline-flex items-center gap-1.5 ${
                     selected
                       ? 'bg-violet-500/15 text-violet-200 border-violet-500/40'
                       : 'bg-[#0B0D12] text-zinc-400 border-[#24293B] hover:text-zinc-200'
                   }`}
                 >
+                  {sessionActive ? (
+                    <span
+                      className="w-1.5 h-1.5 rounded-full bg-emerald-400"
+                      title="This process holds a session on this account"
+                    />
+                  ) : null}
                   {item.label}
                 </button>
               );
@@ -546,8 +647,8 @@ export default function AccountPerformance({ status, navigate }) {
           </div>
         </div>
         <p className="text-[11px] text-zinc-500 mt-1.5">
-          Each tab is one account, and no figure is added across them. Live accounts are locked in this
-          build, so they are reported as refusals rather than numbers.
+          Five accounts, one at a time: the paper ledger, and demo and live for each broker. No figure is
+          added across them, and a live scope is reported as a refusal rather than a number.
         </p>
       </Card>
 

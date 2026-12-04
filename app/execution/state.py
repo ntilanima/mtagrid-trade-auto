@@ -221,9 +221,14 @@ class ExecutionStore(ABC):
 
     @abstractmethod
     def closed_entries(
-        self, broker: str | None = None, limit: int = 500
+        self, broker: str | None = None, limit: int = 500, mode: str | None = None
     ) -> list[LedgerEntry]:
-        """Closed reservations, newest first: the realised-trade history."""
+        """Closed reservations, newest first: the realised-trade history.
+
+        ``mode`` filters by the environment the row was opened in (``demo`` or
+        ``live``), so a demo account's realised money can never be presented as
+        a live account's. ``None`` returns both.
+        """
 
 
 class _MemoryState:
@@ -277,7 +282,7 @@ class InMemoryExecutionStore(ExecutionStore):
         return entries[: max(1, limit)]
 
     def closed_entries(
-        self, broker: str | None = None, limit: int = 500
+        self, broker: str | None = None, limit: int = 500, mode: str | None = None
     ) -> list[LedgerEntry]:
         with self._state.lock:
             entries = [
@@ -285,6 +290,7 @@ class InMemoryExecutionStore(ExecutionStore):
                 for entry in self._state.entries.values()
                 if entry.status in CLOSED_STATUSES
                 and (broker is None or entry.broker == broker)
+                and (mode is None or entry.mode == mode)
             ]
         entries.sort(key=lambda entry: entry.updated_at, reverse=True)
         return entries[: max(1, limit)]
@@ -447,7 +453,7 @@ class DatabaseExecutionStore(ExecutionStore):
             session.close()
 
     def closed_entries(
-        self, broker: str | None = None, limit: int = 500
+        self, broker: str | None = None, limit: int = 500, mode: str | None = None
     ) -> list[LedgerEntry]:
         session = self._session()
         try:
@@ -456,6 +462,8 @@ class DatabaseExecutionStore(ExecutionStore):
             )
             if broker is not None:
                 statement = statement.where(ExecutionRecord.broker == broker)
+            if mode is not None:
+                statement = statement.where(ExecutionRecord.mode == mode)
             records = session.execute(
                 statement.order_by(ExecutionRecord.updated_at.desc()).limit(
                     max(1, limit)
