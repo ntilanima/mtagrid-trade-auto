@@ -121,12 +121,44 @@ row. A later change to a strategy's logic must not silently rewrite what a
 historical signal meant. An unregistered name records an empty version rather than
 failing the insert — a signal that already happened must still be storable.
 
-## 6. What is missing
+## 6. Sweeping and walk-forward, for any registered strategy
+
+Both research endpoints take `strategy` and resolve it through the registry; the
+same name you can assign to an engine is the name you can validate.
+
+| Report | Endpoint | What it answers |
+| --- | --- | --- |
+| Parameter sweep | `POST /api/backtests/sweep` | How sensitive is this strategy to its settings on one dataset? |
+| Walk-forward | `POST /api/backtests/walk-forward` | Would selecting on the past and trading the next window have worked? |
+
+Omit `parameters` and the default grid is derived from **the chosen strategy's**
+declaration — never another strategy's. A generated default varies at most three
+parameters, two values each (eight combinations), because a walk-forward multiplies
+the grid by folds and bars per fold; the trend strategy keeps its hand-written
+48-combination grid. Pass `parameters` for anything wider.
+
+`max_combinations` caps the expansion (default 60, hard ceiling 200) and refuses
+rather than truncating. A grid that expands past it, names a parameter the strategy
+does not declare, or contains a self-inconsistent combination (such as
+`ema_fast=200` with `ema_slow=100`) is a `400`, not a silently smaller report.
+
+Indicator periods (`rsi_period`, `atr_period`, `adx_period`) are **not** sweepable:
+the prepared frame carries period-14 series, so varying the period would need a
+different indicator pipeline rather than a different parameter.
+
+What walk-forward guarantees, and what the test suite re-asserts on every run: test
+windows never overlap, a test window never begins before its own training window
+ends, and warm-up bars are excluded from selection — otherwise the "out-of-sample"
+window contains the bars that chose its parameters.
+
+## 7. What is missing
 
 * **No per-engine strategy version pin.** The engine uses the registered version;
   it cannot pin an older one.
 * **No strategy comparison UI.** `backtests` can sweep parameters, but there is no
-  side-by-side of two strategies over the same window.
+  side-by-side of two strategies over the same window — running both sweeps and
+  comparing reports by hand is the current workaround, and the two reports *are*
+  comparable now that both come from the same registry.
 * ~~No walk-forward harness~~ — **it already existed, and this page was wrong.**
   `app/backtest/sweep.py::run_walk_forward` plans non-overlapping folds, selects on
   an in-sample window and evaluates on the untouched window that follows, with
