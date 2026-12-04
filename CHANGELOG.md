@@ -44,15 +44,18 @@ fold. The trend strategy keeps its hand-written `DEFAULT_GRID` (48); any other s
 a derivable default, and an operator who wants a wider grid passes one.
 
 ### Tests
-- `tests/test_walk_forward_strategies.py` (12 tests): every registered strategy must be
+- `tests/test_walk_forward_strategies.py` (14 tests): every registered strategy must be
   sweepable; an unregistered one is refused; a grid may not offer a parameter from another
   strategy; both reports run for both strategies; and the anti-leakage properties walk-forward
   exists to provide are re-asserted — test windows never overlap, never precede their own
-  training window, and every fold states the parameters it selected.
+  training window, and every fold states the parameters it selected. Two of them go through
+  the HTTP routes rather than the library, because that is the path the console uses:
+  `/api/backtests/walk-forward` with `strategy="ema_cross"` returns 200 with folds, and an
+  unregistered name returns 400 (not 500) with the name in the detail.
 - `tests/test_sweep.py`'s grid test now asserts the intent instead of the class: the default
   grid still expands to the documented combinations, still builds the documented strategy,
   and a self-inconsistent pair is still rejected.
-- Suite: 1,208 → **1,220 passing**.
+- Suite: 1,208 → **1,222 passing**.
 
 ---
 

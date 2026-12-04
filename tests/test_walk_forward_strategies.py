@@ -173,3 +173,39 @@ def test_every_fold_reports_the_parameters_it_selected(candles):
             assert set(fold["selected_params"]) <= set(
                 registry.get("ema_cross").parameter_map
             )
+
+
+# --- the routes the console actually calls ---------------------------------
+def test_the_walk_forward_route_accepts_a_second_strategy(client):
+    """The library and the API must agree: a strategy name is a strategy name."""
+
+    response = client.post(
+        "/api/backtests/walk-forward",
+        json={
+            "strategy": "ema_cross",
+            "symbol": "EURUSD",
+            "timeframe": "H1",
+            "limit": 900,
+            "train_bars": 350,
+            "test_bars": 100,
+            "min_trades": 0,
+            "max_combinations": 8,
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["strategy"] == "ema_cross"
+    assert body["folds"]
+
+
+def test_an_unregistered_strategy_is_a_bad_request_not_a_crash(client):
+    """SweepError is a ValueError so the route answers 400, not 500."""
+
+    response = client.post(
+        "/api/backtests/sweep",
+        json={"strategy": "does_not_exist", "limit": 600, "max_combinations": 4},
+    )
+
+    assert response.status_code == 400
+    assert "does_not_exist" in response.json()["detail"]
