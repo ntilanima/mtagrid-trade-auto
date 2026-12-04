@@ -950,3 +950,51 @@ class AuthSession(Base):
     )
     #: ``login`` | ``refresh`` | ``operator`` — how the lineage started.
     origin: Mapped[str] = mapped_column(String(24), default="login")
+
+class NotificationEvent(Base):
+    """One monitoring event, recorded whether or not it was delivered.
+
+    Until this table existed a notification was a log line: no history, no way to
+    answer "what happened at 03:14", and nothing for a phone to fetch. The row is
+    written *before* delivery is attempted, so an event that could not be
+    delivered is still visible — which is the interesting case.
+
+    ``fields`` holds scrubbed strings only: a payload that accidentally carried a
+    token is redacted before it is stored, not after.
+    """
+
+    __tablename__ = "notification_events"
+    __table_args__ = (
+        Index("ix_notification_when", "occurred_at"),
+        Index("ix_notification_event", "event", "occurred_at"),
+        Index("ix_notification_account", "account_id", "occurred_at"),
+        Index("ix_notification_severity", "severity", "occurred_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    occurred_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, index=True
+    )
+    #: The stable event name (see ``app/observability/notifications.EVENTS``).
+    event: Mapped[str] = mapped_column(String(48), index=True)
+    #: info | warning | error | critical
+    severity: Mapped[str] = mapped_column(String(12), default="info", index=True)
+    #: engine | broker | risk | execution | market_data | auth | system
+    category: Mapped[str] = mapped_column(String(16), default="system", index=True)
+    message: Mapped[str] = mapped_column(Text, default="")
+    fields: Mapped[dict] = mapped_column(JSON, default=dict)
+    account_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    engine_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    environment: Mapped[str] = mapped_column(String(8), default="")
+    #: pending | delivered | failed | suppressed | skipped (no channel configured)
+    delivery_status: Mapped[str] = mapped_column(
+        String(12), default="pending", index=True
+    )
+    delivery_channel: Mapped[str] = mapped_column(String(16), default="")
+    delivery_attempts: Mapped[int] = mapped_column(Integer, default=0)
+    delivery_error: Mapped[str] = mapped_column(String(200), default="")
+    delivered_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    #: The engine or account that emitted it, when that is not the account itself.
+    source: Mapped[str] = mapped_column(String(32), default="server")

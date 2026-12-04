@@ -149,11 +149,20 @@ class Notifier:
         return text
 
     def send(self, event: str, message: str, **fields: Any) -> bool:
-        """Send one event.  Returns ``True`` only when it was delivered."""
+        """Send one event.  Returns ``True`` only when it was delivered.
+
+        The event is recorded in durable history *first*, whether or not any
+        channel is configured: an event that could not be delivered is exactly the
+        one an operator needs to see later.
+        """
+
+        event_id = self._record(event, message, fields)
 
         if not self.enabled:
+            self._mark(event_id, "skipped")
             return False
         if not self._allowed_by_policy(event):
+            self._mark(event_id, "suppressed")
             logger.debug(
                 "Notification suppressed by policy",
                 extra={"event": "notification_policy_skipped", "reason": event},
@@ -164,6 +173,7 @@ class Notifier:
                 "Notification suppressed by rate limit",
                 extra={"event": "notification_suppressed", "reason": event},
             )
+            self._mark(event_id, "suppressed", error="rate limited")
             return False
 
         text = self.render(event, message, **fields)
@@ -178,12 +188,40 @@ class Notifier:
                     "reason": type(exc).__name__,
                 },
             )
+            self._mark(event_id, "failed", error=type(exc).__name__)
             return False
         if delivered:
             self.sent += 1
+            self._mark(event_id, "delivered")
         else:
             self.failures += 1
+            self._mark(event_id, "failed", error="channel refused")
         return delivered
+
+    # --- durable history ----------------------------------------------
+    @staticmethod
+    def _record(event: str, message: str, fields: dict[str, Any]) -> int | None:
+        """Store the event.  Never raises: history is a courtesy, not a control."""
+
+        try:
+            from app.observability import store
+
+            return store.record(event, message, fields=fields)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _mark(self, event_id: int | None, status: str, *, error: str = "") -> None:
+        try:
+            from app.observability import store
+
+            store.update_delivery(
+                event_id,
+                status,
+                channel="telegram" if self.enabled else "",
+                error=error,
+            )
+        except Exception:  # noqa: BLE001
+            pass
 
     def status(self) -> dict[str, Any]:
         return {

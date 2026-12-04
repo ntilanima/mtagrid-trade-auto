@@ -101,3 +101,79 @@ def notification_preview(payload: PreviewRequest) -> dict[str, Any]:
         "enabled": notifier.enabled,
         "note": "Preview only: nothing was sent and no chat was contacted.",
     }
+
+
+@router.get("/api/notifications/events")
+def notification_events(
+    limit: int = Query(default=50, ge=1, le=500),
+    event: str | None = Query(default=None, max_length=64),
+    severity: str | None = Query(default=None, max_length=12),
+    category: str | None = Query(default=None, max_length=16),
+    account_id: str | None = Query(default=None, max_length=36),
+    delivery_status: str | None = Query(default=None, max_length=12),
+    days: int | None = Query(default=None, ge=1, le=365),
+) -> dict[str, Any]:
+    """Recorded monitoring events, newest first.
+
+    This is the history the platform did not have before: an event that could not
+    be delivered is still here, with the reason it was not.
+    """
+
+    from app.observability import store
+
+    rows = store.latest(
+        limit,
+        event=event,
+        severity=severity,
+        category=category,
+        account_id=account_id,
+        delivery_status=delivery_status,
+        days=days,
+    )
+    return {
+        "events": rows,
+        "count": len(rows),
+        "filters": {
+            "event": event,
+            "severity": severity,
+            "category": category,
+            "account_id": account_id,
+            "delivery_status": delivery_status,
+            "days": days,
+        },
+        "severities": list(store.SEVERITIES),
+        "categories": list(store.CATEGORIES),
+    }
+
+
+@router.get("/api/notifications/summary")
+def notification_summary(
+    days: int = Query(default=7, ge=1, le=365),
+) -> dict[str, Any]:
+    """Counts by severity plus the newest events, for a dashboard tile."""
+
+    from app.observability import store
+
+    return store.summarise(days=days)
+
+
+@router.post("/api/notifications/retention")
+def notification_retention(
+    keep_days: int = Query(default=30, ge=1, le=365),
+    keep_max: int = Query(default=5000, ge=100, le=200000),
+) -> dict[str, Any]:
+    """Apply the retention ceiling now.
+
+    Exposed as an endpoint as well as a script so a scheduler can call it without
+    shell access. It deletes monitoring rows only — never a trade, a signal or an
+    account record.
+    """
+
+    from app.observability import store
+
+    removed = store.prune(keep_days=keep_days, keep_max=keep_max)
+    logger.info(
+        "notification retention applied",
+        extra={"event": "notification_pruned", **removed},
+    )
+    return {"removed": removed}

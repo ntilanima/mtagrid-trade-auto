@@ -22,6 +22,8 @@ M1_TABLES = (
     "users",
     "device_registrations",
     "auth_sessions",
+    # 0016: monitoring history, so an undelivered event is still visible.
+    "notification_events",
 )
 
 
@@ -46,7 +48,7 @@ def test_alembic_upgrade_head_creates_the_m1_tables(tmp_path, monkeypatch):
             revision = connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
-        assert revision == "0015"
+        assert revision == "0016"
         columns = {col["name"] for col in inspect(engine).get_columns("trading_accounts")}
         assert {
             "owner_scope",

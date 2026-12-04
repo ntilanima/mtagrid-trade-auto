@@ -5,6 +5,43 @@ where something is unproven it says so.
 
 ---
 
+## [Unreleased] — notification history and retention
+
+### Added
+- `notification_events` (migration `0016`, additive) — every emitted event becomes a
+row *before* delivery is attempted, with severity, category, account, engine,
+scrubbed fields and the delivery outcome. An event that could not be delivered is
+now visible afterwards, which was the whole point.
+- `app/observability/store.py` — record, mark delivery, query, summarise, prune.
+Every function is best effort: a monitoring store that can raise would turn a
+Telegram outage into a trading failure, and a test proves a broken store does not
+break the caller.
+- `GET /api/notifications/events` (filterable by event, severity, category,
+account, delivery status, window), `GET /api/notifications/summary` (counts plus the
+newest twenty, for a dashboard tile), `POST /api/notifications/retention`.
+- `scripts/prune_notifications.py` with `--report` and `--dry-run`.
+- `docs/NOTIFICATIONS.md`, `tests/test_notification_store.py` (21 tests).
+
+### Changed
+- `Notifier.send()` records the event first, then stamps `delivered`, `failed`,
+`suppressed` or `skipped`. Return values and all existing behaviour are unchanged,
+which is why the 39 notification/command-centre tests still pass untouched.
+
+### Fixed
+- **A secret in a field was still being stored.** Scrubbing the *value* is not
+enough: once a password is a bare string there is no `key=value` pattern left for a
+redactor to match. A field whose **name** says it is a secret
+(`password`, `token`, `secret`, `api_key`, `authorization`, …) is now replaced with
+`***REDACTED***` regardless of its shape. Found by writing the test first.
+
+### Retention
+- Two ceilings, because either alone is wrong: `keep_days` (a quiet month must not
+pin rows forever) and `keep_max` (a noisy hour must not fill the disk). The HTTP
+route enforces a floor so nobody can ask "keep almost nothing" and wipe history,
+and pruning touches monitoring rows only.
+
+---
+
 ## [Unreleased] — strategy registry and a second strategy
 
 ### Added
