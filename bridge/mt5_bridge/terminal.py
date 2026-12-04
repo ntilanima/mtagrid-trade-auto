@@ -104,6 +104,13 @@ class InvalidOrder(BridgeError):
     status = 422
 
 
+class InvalidArgument(BridgeError):
+    """A request argument is outside what the terminal can answer."""
+
+    code = "INVALID_ARGUMENT"
+    status = 422
+
+
 class OrderOutcomeUnknown(BridgeError):
     """``order_send`` produced no result: the outcome must be reconciled."""
 
@@ -1017,6 +1024,90 @@ class MT5Terminal:
             "time_setup": raw.get("time_setup"),
             "time_done": raw.get("time_done"),
         }
+
+    #: Application timeframe -> MetaTrader 5 constant attribute name.
+    TIMEFRAME_ATTRS = {
+        "M5": "TIMEFRAME_M5",
+        "M15": "TIMEFRAME_M15",
+        "M30": "TIMEFRAME_M30",
+        "H1": "TIMEFRAME_H1",
+        "H4": "TIMEFRAME_H4",
+        "D1": "TIMEFRAME_D1",
+    }
+    TIMEFRAME_MINUTES = {
+        "M5": 5,
+        "M15": 15,
+        "M30": 30,
+        "H1": 60,
+        "H4": 240,
+        "D1": 1440,
+    }
+
+    def candles(
+        self, symbol: str, timeframe: str = "H1", count: int = 300
+    ) -> list[dict[str, Any]]:
+        """Historical bars from the terminal, with the in-progress bar dropped.
+
+        The terminal answers ``copy_rates_from_pos`` newest-last.  A bar whose
+        close time has not passed is still forming, so it is removed rather
+        than presented as a completed candle.
+        """
+
+        mt5 = self._require_connected()
+        key = (timeframe or "").strip().upper()
+        attribute = self.TIMEFRAME_ATTRS.get(key)
+        if attribute is None:
+            raise InvalidArgument(
+                f"unknown timeframe {timeframe!r}; supported: "
+                + ", ".join(self.TIMEFRAME_ATTRS)
+            )
+        limit = max(1, min(int(count or 300), 5000))
+        constant = getattr(mt5, attribute, None)
+        if constant is None:  # pragma: no cover - only with a stub module
+            raise TerminalUnavailable(
+                f"the terminal module has no {attribute}; it is not a usable "
+                "MetaTrader5 build"
+            )
+        broker_symbol = self.resolve(symbol)
+        try:
+            rates = mt5.copy_rates_from_pos(broker_symbol, constant, 0, limit + 1)
+        except Exception as exc:  # pragma: no cover - terminal crash
+            raise TerminalUnavailable(
+                f"copy_rates_from_pos failed: {type(exc).__name__}"
+            ) from exc
+        if rates is None:
+            raise TerminalUnavailable(
+                "the terminal returned no rates "
+                f"(last_error={self._terminal_error(mt5)})"
+            )
+        minutes = self.TIMEFRAME_MINUTES[key]
+        now = _now()
+        rows: list[dict[str, Any]] = []
+        for record in rates:
+            raw = _as_dict(record)
+            stamp = raw.get("time")
+            if stamp is None:
+                continue
+            try:
+                moment = datetime.fromtimestamp(int(stamp), tz=timezone.utc)
+            except (TypeError, ValueError, OSError):
+                continue
+            if moment + timedelta(minutes=minutes) > now:
+                continue
+            rows.append(
+                {
+                    "timestamp": moment.isoformat(),
+                    "open": _money(raw.get("open"), 8),
+                    "high": _money(raw.get("high"), 8),
+                    "low": _money(raw.get("low"), 8),
+                    "close": _money(raw.get("close"), 8),
+                    "volume": _money(raw.get("tick_volume"), 4),
+                    "spread": raw.get("spread"),
+                    "real_volume": raw.get("real_volume"),
+                }
+            )
+        rows.sort(key=lambda row: row["timestamp"])
+        return rows[-limit:]
 
     def history(self, days: int = 7) -> list[dict[str, Any]]:
         """Closed deals for the allowlisted symbols, newest last."""

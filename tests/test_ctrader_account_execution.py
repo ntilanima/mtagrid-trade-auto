@@ -227,16 +227,26 @@ def test_api_readiness_is_gate_by_gate_and_secret_free(clean_db, client, monkeyp
     assert {row["gate"] for row in body["gates"] if not row["ok"]} == {"symbol_map"}
 
 
-def test_api_readiness_for_mt5_reports_m3(clean_db, client):
+def test_api_readiness_for_mt5_names_the_gateway(clean_db, client, monkeypatch):
+    from app.config import settings
+
+    # Pin the gateway configuration so a developer's .env cannot change what the
+    # test asserts.
+    monkeypatch.setattr(settings, "mt5_bridge_url", "")
+    monkeypatch.setattr(settings, "mt5_bridge_token", type(settings.mt5_bridge_token)(""))
     created = client.post(
         "/api/accounts",
         json={"name": "MT5 readiness", "broker": "mt5", "environment": "demo"},
     ).json()
 
     body = client.get(f"/api/accounts/{created['id']}/readiness").json()
+    assert body["broker"] == "mt5"
     assert body["ready"] is False
-    assert body["gates"][0]["gate"] == "session"
-    assert "M3" in body["gates"][0]["detail"]
+    gates = {row["gate"]: row for row in body["gates"]}
+    assert gates["environment"]["ok"] is True
+    assert gates["gateway"]["ok"] is False
+    assert "MT5_BRIDGE_URL" in gates["gateway"]["detail"]
+    assert gates["credentials"]["ok"] is False
 
 
 def test_api_session_health_uses_the_account_session(clean_db, client, monkeypatch):

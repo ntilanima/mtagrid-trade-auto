@@ -434,12 +434,13 @@ def account_execution_readiness(account_id: str) -> dict:
     """
 
     from app.broker.ctrader_account_execution import execution_readiness
+    from app.broker.mt5_account import mt5_execution_readiness
 
     service = AccountService()
     try:
         account = service.get_account(account_id)
         credentials: dict[str, str] = {}
-        if account["broker"] == "ctrader" and account["credentials"]["present"]:
+        if account["credentials"]["present"]:
             try:
                 credentials = service.get_credentials(account_id)
             except AccountError:
@@ -447,20 +448,22 @@ def account_execution_readiness(account_id: str) -> dict:
     except AccountError as exc:
         raise _http(exc) from exc
 
-    if account["broker"] != "ctrader":
-        return {
-            "account": account_id,
-            "broker": account["broker"],
-            "environment": account["environment"],
-            "ready": False,
-            "gates": [
-                {
-                    "gate": "session",
-                    "ok": False,
-                    "detail": "a per-account session for this broker arrives in M3",
-                }
-            ],
-            "simulated": True,
-            "note": "No order can be placed for this account in this build.",
-        }
-    return execution_readiness(account, credentials)
+    if account["broker"] == "mt5":
+        return mt5_execution_readiness(account, credentials)
+    if account["broker"] == "ctrader":
+        return execution_readiness(account, credentials)
+    return {
+        "account": account_id,
+        "broker": account["broker"],
+        "environment": account["environment"],
+        "ready": False,
+        "gates": [
+            {
+                "gate": "session",
+                "ok": False,
+                "detail": f"no adapter exists for {account['broker']!r}",
+            }
+        ],
+        "simulated": True,
+        "note": "No order can be placed for this account in this build.",
+    }

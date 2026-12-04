@@ -1,24 +1,32 @@
 """Read-only per-account broker sessions for the console and the API.
 
-``AccountService`` owns the registry; this service owns short-lived sessions
-that read what the broker published for one account and then close.  It never
-places an order: the session it uses has a read-only payload allow-list.
+``AccountService`` owns the registry; this service owns short-lived, *per
+account* sessions and closes them again:
+
+* cTrader: a WebSocket session with the account's own OAuth token;
+* MT5: a request to the Windows gateway, which owns one terminal process for
+  that account.
+
+It never places an order.  The cTrader session has a read-only payload
+allow-list, and the MT5 gateway routes here only expose reads and reconciliation.
 
 Every method that cannot run says why.  A live account, a missing credential, a
-broker without a per-account session (MT5 until M3) and a transport failure all
-return a machine code instead of an empty-looking success.
+broker without a per-account session and a transport failure all return a
+machine code instead of an empty-looking success.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import select
 
 from app.accounts.service import AccountService, AccountValidationError
 from app.broker.ctrader_session import CTraderAccountSession
+from app.broker.mt5_gateway import MT5GatewayClient, gateway_configured
 from app.config import Settings, settings
 from app.db.database import SessionLocal
 from app.db.models import TrackedPosition
@@ -35,8 +43,19 @@ class SessionUnavailable(AccountValidationError):
     status_code = 409
 
 
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _mask(value: str) -> str:
+    text = (value or "").strip()
+    if not text:
+        return ""
+    return f"****{text[-4:]}" if len(text) > 4 else "****"
+
+
 class AccountSessionService:
-    """Open, use and close one account's read-only cTrader session."""
+    """Open, use and close one account's read-only broker session."""
 
     def __init__(
         self,
@@ -44,32 +63,32 @@ class AccountSessionService:
         accounts: AccountService | None = None,
         config: Settings | None = None,
         session_factory: Callable[..., CTraderAccountSession] | None = None,
+        gateway_factory: Callable[[], MT5GatewayClient] | None = None,
         session_factory_db=None,
     ) -> None:
         self.accounts = accounts or AccountService()
         self.config = config or settings
         self._session_factory = session_factory or CTraderAccountSession
+        self._gateway_factory = gateway_factory
         self._db = session_factory_db or SessionLocal
 
     # --- plumbing -----------------------------------------------------
-    def _open(
-        self, account_id: str, *, owner_scope: str | None = None
-    ) -> tuple[CTraderAccountSession, dict[str, Any]]:
-        account = self.accounts.get_account(account_id, owner_scope=owner_scope)
-        if account["broker"] != "ctrader":
-            raise SessionUnavailable(
-                f"a per-account session for {account['broker']!r} is not implemented "
-                "in this build (MT5 arrives in M3)",
-                code="ACCOUNT_SCOPED_SESSION_NOT_IMPLEMENTED",
-            )
+    def _account(self, account_id: str, owner_scope: str | None) -> dict[str, Any]:
+        return self.accounts.get_account(account_id, owner_scope=owner_scope)
+
+    def _credentials(self, account: Mapping[str, Any]) -> dict[str, str]:
         if not account["credentials"]["present"]:
             raise SessionUnavailable(
                 "no credentials are stored for this account",
                 code="CREDENTIALS_MISSING",
             )
-        credentials = self.accounts.get_credentials(
-            account_id, owner_scope=owner_scope
-        )
+        return self.accounts.get_credentials(str(account["id"]))
+
+    def _open_ctrader(
+        self, account_id: str, *, owner_scope: str | None = None
+    ) -> tuple[CTraderAccountSession, dict[str, Any]]:
+        account = self._account(account_id, owner_scope)
+        credentials = self._credentials(account)
         try:
             session = self._session_factory(
                 credentials,
@@ -82,55 +101,69 @@ class AccountSessionService:
             ) from exc
         return session, account
 
-    # --- reads --------------------------------------------------------
+    def _gateway(self) -> MT5GatewayClient:
+        if self._gateway_factory is not None:
+            return self._gateway_factory()
+        if not gateway_configured(self.config):
+            raise SessionUnavailable(
+                "Set MT5_BRIDGE_URL and MT5_BRIDGE_TOKEN to the Windows gateway; "
+                "no terminal is contacted without it.",
+                code="MT5_GATEWAY_NOT_CONFIGURED",
+            )
+        try:
+            return MT5GatewayClient.from_settings(self.config)
+        except Exception as exc:  # noqa: BLE001
+            raise SessionUnavailable(
+                str(exc), code=str(getattr(exc, "code", "MT5_GATEWAY_NOT_CONFIGURED"))
+            ) from exc
+
+    def _open_mt5(
+        self, account_id: str, *, owner_scope: str | None = None
+    ) -> tuple[MT5GatewayClient, dict[str, Any], dict[str, str]]:
+        account = self._account(account_id, owner_scope)
+        if account["environment"] == "live":
+            raise SessionUnavailable(
+                "Live MT5 accounts are locked in this build.", code="LIVE_ACCOUNT_LOCKED"
+            )
+        credentials = self._credentials(account)
+        missing = [
+            name
+            for name in ("login", "password", "server")
+            if not (credentials.get(name) or "").strip()
+        ]
+        if missing:
+            raise SessionUnavailable(
+                "the stored MT5 credentials are incomplete: " + ", ".join(missing),
+                code="CREDENTIALS_INCOMPLETE",
+            )
+        client = self._gateway()
+        try:
+            client.start_session(
+                account_id,
+                login=credentials["login"],
+                password=credentials["password"],
+                server=credentials["server"],
+                environment="demo",
+                symbols=[str(item).upper() for item in account.get("symbols") or []]
+                or None,
+            )
+        except Exception as exc:  # noqa: BLE001 - gateway refusal
+            raise SessionUnavailable(
+                str(exc), code=str(getattr(exc, "code", "SESSION_UNAVAILABLE"))
+            ) from exc
+        return client, account, credentials
+
+    # --- dispatch ------------------------------------------------------
     def snapshot(self, account_id: str, *, owner_scope: str | None = None) -> dict:
-        session, account = self._open(account_id, owner_scope=owner_scope)
+        account = self._account(account_id, owner_scope)
+        if account["broker"] == "mt5":
+            return self._mt5_snapshot(account_id, owner_scope=owner_scope)
+        session, account = self._open_ctrader(account_id, owner_scope=owner_scope)
         try:
             payload = session.snapshot().to_dict()
         finally:
             session.close()
         return {"account_id": account_id, "name": account["name"], **payload}
-
-    def session_health(
-        self, account_id: str, *, owner_scope: str | None = None
-    ) -> dict:
-        """Open the session and report its diagnostics, then close it."""
-
-        session, account = self._open(account_id, owner_scope=owner_scope)
-        try:
-            health = session.health()
-        finally:
-            session.close()
-        return {
-            "account_id": account_id,
-            "name": account["name"],
-            "status": account["status"],
-            **health,
-        }
-
-    def discover_accounts(
-        self, account_id: str, *, owner_scope: str | None = None
-    ) -> dict:
-        """The accounts this token may trade, from the documented 2149 request."""
-
-        session, account = self._open(account_id, owner_scope=owner_scope)
-        try:
-            discovered = session.discover_accounts()
-            own = session.account_id
-        finally:
-            session.close()
-        return {
-            "account_id": account_id,
-            "environment": account["environment"],
-            "discovered": discovered,
-            "matches_registered": any(
-                item.get("account_id") == own for item in discovered
-            ),
-            "note": (
-                "Account discovery reads the token's account list. A registered "
-                "account whose id is absent is not tradable by this token."
-            ),
-        }
 
     def symbols(
         self,
@@ -139,9 +172,12 @@ class AccountSessionService:
         *,
         owner_scope: str | None = None,
     ) -> dict:
-        session, account = self._open(account_id, owner_scope=owner_scope)
+        account = self._account(account_id, owner_scope)
+        wanted = symbols or list(account.get("symbols") or [])
+        if account["broker"] == "mt5":
+            return self._mt5_symbols(account_id, wanted, owner_scope=owner_scope)
+        session, account = self._open_ctrader(account_id, owner_scope=owner_scope)
         try:
-            wanted = symbols or list(account.get("symbols") or [])
             specs = session.symbol_specs(wanted)
         finally:
             session.close()
@@ -165,7 +201,12 @@ class AccountSessionService:
         *,
         owner_scope: str | None = None,
     ) -> dict:
-        session, _account = self._open(account_id, owner_scope=owner_scope)
+        account = self._account(account_id, owner_scope)
+        if account["broker"] == "mt5":
+            return self._mt5_candles(
+                account_id, symbol, timeframe, count, owner_scope=owner_scope
+            )
+        session, _account = self._open_ctrader(account_id, owner_scope=owner_scope)
         try:
             frame = session.candles(symbol, timeframe, count)
         finally:
@@ -195,7 +236,10 @@ class AccountSessionService:
         }
 
     def positions(self, account_id: str, *, owner_scope: str | None = None) -> dict:
-        session, _account = self._open(account_id, owner_scope=owner_scope)
+        account = self._account(account_id, owner_scope)
+        if account["broker"] == "mt5":
+            return self._mt5_positions(account_id, owner_scope=owner_scope)
+        session, _account = self._open_ctrader(account_id, owner_scope=owner_scope)
         try:
             positions = session.positions()
             orders = session.pending_orders()
@@ -212,12 +256,79 @@ class AccountSessionService:
     def deals(
         self, account_id: str, days: int = 7, *, owner_scope: str | None = None
     ) -> dict:
-        session, _account = self._open(account_id, owner_scope=owner_scope)
+        account = self._account(account_id, owner_scope)
+        if account["broker"] == "mt5":
+            return self._mt5_deals(account_id, days, owner_scope=owner_scope)
+        session, _account = self._open_ctrader(account_id, owner_scope=owner_scope)
         try:
             deals = session.deals(days=days)
         finally:
             session.close()
         return {"account_id": account_id, "days": days, "deals": deals}
+
+    def session_health(
+        self, account_id: str, *, owner_scope: str | None = None
+    ) -> dict:
+        account = self._account(account_id, owner_scope)
+        if account["broker"] == "mt5":
+            return self._mt5_health(account_id, owner_scope=owner_scope)
+        session, account = self._open_ctrader(account_id, owner_scope=owner_scope)
+        try:
+            health = session.health()
+        finally:
+            session.close()
+        return {
+            "account_id": account_id,
+            "name": account["name"],
+            "status": account["status"],
+            **health,
+        }
+
+    def discover_accounts(
+        self, account_id: str, *, owner_scope: str | None = None
+    ) -> dict:
+        account = self._account(account_id, owner_scope)
+        if account["broker"] == "mt5":
+            client = self._gateway()
+            listing = client.sessions()
+            return {
+                "account_id": account_id,
+                "environment": account["environment"],
+                "discovered": [
+                    {
+                        "account_id": row.get("account_id"),
+                        "environment": row.get("environment"),
+                        "state": row.get("state"),
+                    }
+                    for row in listing.get("accounts") or []
+                ],
+                "matches_registered": any(
+                    row.get("account_id") == account_id
+                    for row in listing.get("accounts") or []
+                ),
+                "note": (
+                    "MT5 discovery lists the sessions this gateway is running; an "
+                    "account is added by storing its credentials and verifying it."
+                ),
+            }
+        session, account = self._open_ctrader(account_id, owner_scope=owner_scope)
+        try:
+            discovered = session.discover_accounts()
+            own = session.account_id
+        finally:
+            session.close()
+        return {
+            "account_id": account_id,
+            "environment": account["environment"],
+            "discovered": discovered,
+            "matches_registered": any(
+                item.get("account_id") == own for item in discovered
+            ),
+            "note": (
+                "Account discovery reads the token's account list. A registered "
+                "account whose id is absent is not tradable by this token."
+            ),
+        }
 
     def reconciliation(
         self, account_id: str, *, owner_scope: str | None = None
@@ -229,11 +340,13 @@ class AccountSessionService:
         empty set would look clean when it is merely uninformed.
         """
 
+        account = self._account(account_id, owner_scope)
+        broker = account["broker"]
         db = self._db()
         try:
             rows = db.execute(
                 select(TrackedPosition).where(
-                    TrackedPosition.broker == "ctrader",
+                    TrackedPosition.broker == broker,
                     TrackedPosition.status == "open",
                 )
             ).scalars().all()
@@ -246,7 +359,15 @@ class AccountSessionService:
         finally:
             db.close()
 
-        session, _account = self._open(account_id, owner_scope=owner_scope)
+        if broker == "mt5":
+            client, _account, _creds = self._open_mt5(account_id, owner_scope=owner_scope)
+            positions = self._mt5_position_dicts(client, account_id)
+            report = self._compare(positions, tracked_ids, account_id=account_id)
+            report["ledger_scope"] = scope
+            report["tracked_count"] = len(tracked_ids)
+            return report
+
+        session, _account = self._open_ctrader(account_id, owner_scope=owner_scope)
         try:
             report = session.reconciliation(tracked_ids)
         finally:
@@ -255,3 +376,272 @@ class AccountSessionService:
         report["tracked_count"] = len(tracked_ids)
         report["account_id"] = account_id
         return report
+
+    # --- MT5 helpers ---------------------------------------------------
+    @staticmethod
+    def _mt5_position_dicts(
+        client: MT5GatewayClient, account_id: str
+    ) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for row in client.positions(account_id) or []:
+            ticket = row.get("ticket")
+            if ticket is None:
+                continue
+            rows.append(
+                {
+                    "position_id": str(ticket),
+                    "symbol": str(row.get("symbol") or ""),
+                    "side": "buy" if int(row.get("type") or 0) == 0 else "sell",
+                    "volume": float(row.get("volume") or 0.0),
+                    "entry_price": float(row.get("price_open") or 0.0),
+                    "stop_price": row.get("sl") or None,
+                    "target_price": row.get("tp") or None,
+                    "unrealised_pnl": float(row.get("profit") or 0.0),
+                    "commission": row.get("commission"),
+                    "swap": row.get("swap"),
+                    "protection": bool(row.get("sl")),
+                    "client_order_id": str(row.get("comment") or ""),
+                }
+            )
+        return rows
+
+    @staticmethod
+    def _mt5_order_dicts(
+        client: MT5GatewayClient, account_id: str
+    ) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for row in client.orders(account_id) or []:
+            ticket = row.get("ticket")
+            if ticket is None:
+                continue
+            rows.append(
+                {
+                    "order_id": str(ticket),
+                    "symbol": str(row.get("symbol") or ""),
+                    "side": str(row.get("side") or "").lower(),
+                    "order_type": str(row.get("type") or "").lower(),
+                    "volume": float(row.get("volume") or 0.0),
+                    "price": float(row.get("price") or 0.0),
+                    "stop_price": row.get("sl") or None,
+                    "target_price": row.get("tp") or None,
+                }
+            )
+        return rows
+
+    def _mt5_snapshot(
+        self, account_id: str, *, owner_scope: str | None = None
+    ) -> dict[str, Any]:
+        client, account, credentials = self._open_mt5(
+            account_id, owner_scope=owner_scope
+        )
+        raw = client.account(account_id)
+        positions = self._mt5_position_dicts(client, account_id)
+        orders = self._mt5_order_dicts(client, account_id)
+        try:
+            symbol_rows = client.symbols(account_id)
+        except Exception:  # noqa: BLE001 - the snapshot stands without it
+            symbol_rows = []
+        login = str(raw.get("login") or credentials.get("login") or "")
+        balance = None if raw.get("balance") is None else float(raw["balance"])
+        equity = None if raw.get("equity") is None else float(raw["equity"])
+        return {
+            "account_id": account_id,
+            "name": account["name"],
+            "account": _mask(login),
+            "broker": "mt5",
+            "environment": "demo",
+            "currency": raw.get("currency"),
+            "balance": balance,
+            "equity": equity,
+            "equity_source": "terminal equity" if equity is not None else "unavailable",
+            "margin_used": None if raw.get("margin") is None else float(raw["margin"]),
+            "margin_free": (
+                None if raw.get("margin_free") is None else float(raw["margin_free"])
+            ),
+            "leverage": None if raw.get("leverage") is None else float(raw["leverage"]),
+            "money_digits": None,
+            "positions": positions,
+            "pending_orders": orders,
+            "positions_count": len(positions),
+            "pending_orders_count": len(orders),
+            "symbols_count": len(symbol_rows or []),
+            "captured_at": _now_iso(),
+            "warnings": [],
+        }
+
+    def _mt5_symbols(
+        self, account_id: str, wanted: list[str], *, owner_scope: str | None = None
+    ) -> dict[str, Any]:
+        client, _account, _creds = self._open_mt5(account_id, owner_scope=owner_scope)
+        rows = client.symbols(account_id) or []
+        suffix = (self.config.mt5_symbol_suffix or "").upper()
+        by_app: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            # Keep the terminal's own spelling; only compare in upper case.
+            broker_symbol = str(row.get("name") or "").strip()
+            broker_key = broker_symbol.upper()
+            app_symbol = broker_key
+            if suffix and broker_key.endswith(suffix):
+                app_symbol = broker_key[: -len(suffix)]
+            by_app[app_symbol] = {
+                "symbol": app_symbol,
+                "symbol_id": None,
+                "broker_symbol": broker_symbol,
+                "digits": row.get("digits"),
+                "pip_position": None,
+                "lot_size_cents": None,
+                "min_volume": row.get("volume_min"),
+                "max_volume": row.get("volume_max"),
+                "step_volume": row.get("volume_step"),
+                "stops_level_points": row.get("trade_stops_level"),
+                "trade_allowed": row.get("trade_allowed"),
+                "listed": True,
+            }
+        result = [
+            by_app.get(symbol.upper())
+            or {
+                "symbol": symbol.upper(),
+                "symbol_id": None,
+                "listed": False,
+                "detail": "the terminal does not offer this symbol",
+            }
+            for symbol in wanted
+        ]
+        return {
+            "account_id": account_id,
+            "requested": wanted,
+            "symbols": result,
+            "listed": sum(1 for row in result if row.get("listed")),
+            "note": (
+                "MT5 reports volumes in lots, not protocol cents; the terminal's "
+                "own minimum and step are shown unchanged."
+            ),
+        }
+
+    def _mt5_candles(
+        self,
+        account_id: str,
+        symbol: str,
+        timeframe: str,
+        count: int,
+        *,
+        owner_scope: str | None = None,
+    ) -> dict[str, Any]:
+        client, _account, _creds = self._open_mt5(account_id, owner_scope=owner_scope)
+        rows = client.candles(account_id, symbol, timeframe, count) or []
+        return {
+            "account_id": account_id,
+            "symbol": symbol.upper(),
+            "timeframe": timeframe.upper(),
+            "count": len(rows),
+            "source": "mt5",
+            "is_synthetic": False,
+            "candles": rows,
+        }
+
+    def _mt5_positions(
+        self, account_id: str, *, owner_scope: str | None = None
+    ) -> dict[str, Any]:
+        client, _account, _creds = self._open_mt5(account_id, owner_scope=owner_scope)
+        positions = self._mt5_position_dicts(client, account_id)
+        orders = self._mt5_order_dicts(client, account_id)
+        return {
+            "account_id": account_id,
+            "positions": positions,
+            "pending_orders": orders,
+            "count": len(positions),
+            "pending_count": len(orders),
+        }
+
+    def _mt5_deals(
+        self, account_id: str, days: int, *, owner_scope: str | None = None
+    ) -> dict[str, Any]:
+        client, _account, _creds = self._open_mt5(account_id, owner_scope=owner_scope)
+        rows = client.history(account_id, days) or []
+        return {
+            "account_id": account_id,
+            "days": days,
+            "deals": [
+                {
+                    "deal_id": row.get("ticket"),
+                    "position_id": str(row.get("position_id") or ""),
+                    "symbol": row.get("symbol"),
+                    "type": row.get("type"),
+                    "entry": row.get("entry"),
+                    "volume": row.get("volume"),
+                    "price": row.get("price"),
+                    "profit": row.get("profit"),
+                    "commission": row.get("commission"),
+                    "swap": row.get("swap"),
+                    "fee": row.get("fee"),
+                    "closed": int(row.get("entry") or 0) == 1,
+                    "time": row.get("time"),
+                    "comment": row.get("comment"),
+                }
+                for row in rows
+            ],
+        }
+
+    def _mt5_health(
+        self, account_id: str, *, owner_scope: str | None = None
+    ) -> dict[str, Any]:
+        client, account, _creds = self._open_mt5(account_id, owner_scope=owner_scope)
+        try:
+            status = client.status(account_id)
+        except Exception as exc:  # noqa: BLE001 - report, never raise for a probe
+            return {
+                "account_id": account_id,
+                "name": account["name"],
+                "broker": "mt5",
+                "environment": "demo",
+                "state": "gateway_error",
+                "connected": False,
+                "order_capable": False,
+                "detail": str(exc),
+                "code": getattr(exc, "code", type(exc).__name__),
+            }
+        state = str(status.get("state") or "unknown")
+        return {
+            "account_id": account_id,
+            "name": account["name"],
+            "broker": "mt5",
+            "environment": "demo",
+            "host": client.base_url,
+            "state": state,
+            "terminal_available": bool(status.get("terminal_available")),
+            "authenticated": bool(status.get("authenticated")),
+            "connected": state == "connected",
+            "is_demo": status.get("is_demo"),
+            "trade_allowed": bool(status.get("trade_allowed")),
+            "order_capable": False,
+            "login": status.get("login_masked"),
+        }
+
+    @staticmethod
+    def _compare(
+        positions: list[dict[str, Any]],
+        tracked_ids: set[str],
+        *,
+        account_id: str,
+    ) -> dict[str, Any]:
+        broker_ids = {str(position["position_id"]) for position in positions}
+        matched = sorted(broker_ids & tracked_ids)
+        broker_only = sorted(broker_ids - tracked_ids)
+        local_only = sorted(tracked_ids - broker_ids)
+        unprotected = sorted(
+            position["position_id"]
+            for position in positions
+            if not position.get("protection")
+        )
+        return {
+            "broker": "mt5",
+            "account_id": account_id,
+            "environment": "demo",
+            "clean": not (broker_only or local_only),
+            "matched": matched,
+            "broker_only": broker_only,
+            "local_only": local_only,
+            "unprotected": unprotected,
+            "positions": positions,
+            "checked_at": _now_iso(),
+        }

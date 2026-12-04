@@ -28,6 +28,11 @@ def main() -> int:
         # Never echo the values: a misconfiguration message must not leak them.
         print(f"MT5 bridge configuration error: {exc}", file=sys.stderr)
         return 2
+    if not settings.legacy_account_configured:
+        logger.info(
+            "No default terminal account is configured; the gateway will serve "
+            "accounts added through POST /accounts/{account_id}."
+        )
 
     try:
         import uvicorn

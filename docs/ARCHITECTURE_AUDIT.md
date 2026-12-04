@@ -327,3 +327,29 @@ original findings stay for the record.
 3. *Authorisation state is process-local.* A restart loses pending OAuth flows.
    Mitigated by documenting the manual code exchange, which is the supported
    recovery path; a pending flow never grants anything on its own.
+
+---
+
+## 12. Post-M3 status (2026-12-04)
+
+| Gap | Status | Evidence |
+| --- | --- | --- |
+| MT5 single-terminal bridge | **Closed for multi-account reads and the execution seam** | `bridge/mt5_bridge/{accounts,worker,manager,service}.py`, `app/broker/{mt5_gateway,mt5_account}.py` |
+| MT5 verification refused with a milestone | **Closed** | `MT5Verifier` reads a real snapshot through the gateway; `MT5_GATEWAY_NOT_CONFIGURED` when unset |
+| Per-account engine supervision | Open | M4: the adapter exists; the supervisor that owns it does not |
+| Redis coordination | Open | M4/M7 |
+| Users/roles | Open | M1.5 |
+
+**New risks introduced and mitigated**
+
+1. *One process per account multiplies resource use.* Mitigated by
+   `MT5_BRIDGE_MAX_SESSIONS`, idle TTL reaping, and a per-request Linux client
+   that leaves the session parked for reuse.
+2. *Credentials now travel over the wire to the gateway.* Mitigated by the
+   existing bearer token over TLS, no persistence on the gateway, memory-only
+   worker state, and refusal logs that contain only codes.
+3. *A hung terminal can block a worker.* Mitigated by a call timeout that stops
+   the process and reports `WORKER_TIMEOUT`; recovery is an explicit restart of
+   the same identity.
+4. *The gateway can be pointed at an arbitrary executable.* Mitigated by an
+   absolute-path rule plus `MT5_BRIDGE_TERMINAL_ROOT` containment.

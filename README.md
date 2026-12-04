@@ -85,6 +85,14 @@ candles|positions|deals|reconciliation` open the account's own read-only session
 The allow-list has no order message, `margin_free` stays unknown because
 `ProtoOATrader` does not publish it, and equity is only derived when every open
 position reports a P&L.
+* **MT5 gateway (M3)** — the Windows host runs one terminal process per account
+  (`POST /accounts/{id}` on the gateway), and the Linux app reads it through
+  `GET /api/accounts/{id}/snapshot|symbols|candles|positions|deals|session` and
+  `.../reconciliation`. `MT5Verifier` stores the observed balance/equity with a
+  capture time; without `MT5_BRIDGE_URL`/`_TOKEN` it reports
+  `MT5_GATEWAY_NOT_CONFIGURED` instead of inventing a balance. Execution for one
+  account is available through `app/broker/mt5_account.py` inside the existing
+  gates; M4 wires one adapter per engine.
 * **Console** — Settings → *Account registry* and *Configuration centre*.
 
 Set the credential key before storing secrets:

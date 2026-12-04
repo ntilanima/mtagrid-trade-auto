@@ -125,14 +125,136 @@ def test_ctrader_verifier_refuses_live_accounts_before_connecting():
     assert called == []
 
 
-def test_mt5_verifier_is_explicitly_unimplemented():
-    result = MT5Verifier().verify(_account(broker="mt5"), {"login": "1"})
+class FakeGateway:
+    """Minimal gateway client for the verifier."""
+
+    def __init__(self, fail: Exception | None = None) -> None:
+        self.fail = fail
+        self.started: dict = {}
+
+    def _raise(self) -> None:
+        if self.fail is not None:
+            raise self.fail
+
+    def start_session(self, account_id, **kwargs):
+        self._raise()
+        self.started[account_id] = kwargs
+        return {"state": "RUNNING"}
+
+    def account(self, account_id):
+        self._raise()
+        return {
+            "login": 7654321,
+            "balance": 2500.0,
+            "equity": 2525.0,
+            "margin": 50.0,
+            "margin_free": 2450.0,
+            "leverage": 200.0,
+            "currency": "KES",
+        }
+
+    def positions(self, account_id):
+        return [
+            {
+                "ticket": 11,
+                "symbol": "EURUSD",
+                "volume": 0.1,
+                "price_open": 1.1,
+                "sl": 1.09,
+                "tp": 0.0,
+            }
+        ]
+
+    def orders(self, account_id):
+        return []
+
+    def symbols(self, account_id):
+        return [{"name": "EURUSD"}]
+
+
+def _mt5_settings(**overrides):
+    from app.config import Settings
+
+    values = dict(
+        _env_file=None,
+        mt5_bridge_url="http://gateway.local:8765",
+        mt5_bridge_token="token-value-1234567890",
+    )
+    values.update(overrides)
+    return Settings(**values)
+
+
+def test_mt5_verifier_reports_an_unconfigured_gateway():
+    verifier = MT5Verifier(config=_mt5_settings(mt5_bridge_url=""))
+    result = verifier.verify(
+        _account(broker="mt5"),
+        {"login": "1", "password": "p", "server": "EGM Securities-Demo"},
+    )
 
     assert result.verified is False
     assert result.status == "unsupported"
-    assert result.code == "ACCOUNT_SCOPED_SESSION_NOT_IMPLEMENTED"
+    assert result.code == "MT5_GATEWAY_NOT_CONFIGURED"
     assert result.attempted is False
-    assert "M3" in result.detail
+
+
+def test_mt5_verifier_reads_a_real_snapshot_through_the_gateway():
+    gateway = FakeGateway()
+    verifier = MT5Verifier(
+        config=_mt5_settings(), client_factory=lambda cfg: gateway
+    )
+
+    result = verifier.verify(
+        _account(broker="mt5", id="mt5-account"),
+        {"login": "7654321", "password": "p", "server": "EGM Securities-Demo"},
+    )
+
+    assert result.verified is True
+    assert result.code == "VERIFIED"
+    assert result.snapshot["balance"] == 2500.0
+    assert result.snapshot["equity"] == 2525.0
+    assert result.snapshot["currency"] == "KES"
+    assert result.snapshot["account"] == "****4321"
+    assert result.snapshot["positions_count"] == 1
+    assert gateway.started["mt5-account"]["password"] == "p"
+
+
+def test_mt5_verifier_reports_a_gateway_refusal():
+    from app.broker.errors import BrokerRejected
+
+    gateway = FakeGateway(fail=BrokerRejected("the terminal refused", code="ACCOUNT_MISMATCH"))
+    verifier = MT5Verifier(config=_mt5_settings(), client_factory=lambda cfg: gateway)
+
+    result = verifier.verify(
+        _account(broker="mt5"),
+        {"login": "1", "password": "p", "server": "EGM Securities-Demo"},
+    )
+
+    assert result.verified is False
+    assert result.status == "failed"
+    assert result.code == "ACCOUNT_MISMATCH"
+
+
+def test_mt5_verifier_refuses_live_before_contacting_the_gateway():
+    called: list = []
+    verifier = MT5Verifier(
+        config=_mt5_settings(), client_factory=lambda cfg: called.append(cfg)
+    )
+    result = verifier.verify(_account(broker="mt5", environment="live"), CREDS)
+
+    assert result.status == "locked"
+    assert result.code == "LIVE_ACCOUNT_LOCKED"
+    assert result.attempted is False
+    assert called == []
+
+
+def test_mt5_verifier_reports_incomplete_credentials():
+    verifier = MT5Verifier(config=_mt5_settings(), client_factory=lambda cfg: FakeGateway())
+    result = verifier.verify(_account(broker="mt5"), {"login": "1"})
+
+    assert result.verified is False
+    assert result.code == "CREDENTIALS_INCOMPLETE"
+    assert result.attempted is False
+    assert "password" in result.detail
 
 
 def test_default_factory_maps_each_broker():
@@ -298,3 +420,38 @@ def test_api_verification_returns_the_snapshot(clean_db, client, monkeypatch):
     detail = client.get(f"/api/accounts/{created['id']}").json()
     assert detail["last_equity"] == 1010.0
     assert detail["status"] == "verified"
+
+
+def test_service_persists_an_mt5_snapshot(clean_db):
+    gateway = FakeGateway()
+    service = AccountService()
+    account = service.create_account(
+        {
+            "name": "MT5 verified",
+            "broker": "mt5",
+            "environment": "demo",
+            "symbols": ["EURUSD"],
+        }
+    )
+    service.set_credentials(
+        account["id"],
+        {"login": "7654321", "password": "p", "server": "EGM Securities-Demo"},
+    )
+
+    verifying = AccountService(
+        verifier_factory=lambda broker: MT5Verifier(
+            config=_mt5_settings(), client_factory=lambda cfg: gateway
+        )
+    )
+    result = verifying.verify_connection(account["id"])
+
+    assert result["verified"] is True
+    stored = verifying.get_account(account["id"])
+    assert stored["status"] == "verified"
+    assert stored["account"] == "****4321"
+    assert stored["account"] != "7654321"
+    assert stored["last_balance"] == 2500.0
+    assert stored["last_equity"] == 2525.0
+    assert stored["currency"] == "KES"
+    assert stored["leverage"] == 200.0
+    assert "mt5" in stored["last_snapshot_note"]

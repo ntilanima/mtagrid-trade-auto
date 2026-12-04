@@ -62,6 +62,21 @@ class BridgeSettings(BaseSettings):
     mt5_bridge_tls_certfile: str = ""
     mt5_bridge_tls_keyfile: str = ""
 
+    # --- multi-account gateway (M3) -----------------------------------
+    #: How many terminal sessions this gateway may run at once.  Each session is
+    #: its own OS process because ``MetaTrader5`` is a single global connection
+    #: per process; the cap is a resource guard, not a licence limit.
+    mt5_bridge_max_sessions: int = Field(default=4, ge=1, le=32)
+    #: A session that has been idle for this long is stopped by the reaper.
+    mt5_bridge_idle_ttl_seconds: int = Field(default=900, ge=60, le=86_400)
+    #: Comma-separated broker servers this gateway will authenticate against.
+    #: Empty means "any server the operator configures", which is why the login
+    #: is still re-verified on every trade.
+    mt5_bridge_allowed_servers: str = ""
+    #: When set, a session's terminal path must live under this directory.  It
+    #: stops a request from pointing the gateway at an arbitrary executable.
+    mt5_bridge_terminal_root: str = ""
+
     @field_validator("mt5_symbol_suffix")
     @classmethod
     def _suffix_shape(cls, value: str) -> str:
@@ -99,7 +114,13 @@ class BridgeSettings(BaseSettings):
         return self.mt5_bridge_token.get_secret_value()
 
     def require_usable(self) -> None:
-        """Fail closed at start-up instead of serving requests that cannot work."""
+        """Fail closed at start-up instead of serving requests that cannot work.
+
+        Since M3 the gateway is multi-account, so a default terminal login is
+        *optional*: accounts are added through ``POST /accounts/{id}`` with their
+        own credentials.  What remains mandatory is the shared secret, because an
+        unauthenticated gateway can submit orders.
+        """
 
         token = self.token()
         if not token:
@@ -112,11 +133,6 @@ class BridgeSettings(BaseSettings):
                 f"MT5_BRIDGE_TOKEN must be at least "
                 f"{self.mt5_bridge_min_token_length} characters"
             )
-        if not (self.mt5_login and self.mt5_password.get_secret_value() and self.mt5_server):
-            raise BridgeConfigError(
-                "MT5_LOGIN, MT5_PASSWORD and MT5_SERVER are required so the bridge "
-                "can authenticate the demo terminal itself"
-            )
         if self.tls_enabled and not (self.mt5_bridge_tls_certfile and self.mt5_bridge_tls_keyfile):
             raise BridgeConfigError(
                 "both MT5_BRIDGE_TLS_CERTFILE and MT5_BRIDGE_TLS_KEYFILE are required "
@@ -124,8 +140,26 @@ class BridgeSettings(BaseSettings):
             )
 
     @property
+    def legacy_account_configured(self) -> bool:
+        """Whether the single-account ``.env.bridge`` login is complete."""
+
+        return bool(
+            self.mt5_login
+            and self.mt5_password.get_secret_value()
+            and self.mt5_server
+        )
+
+    @property
     def tls_enabled(self) -> bool:
         return bool(self.mt5_bridge_tls_certfile or self.mt5_bridge_tls_keyfile)
+
+    @property
+    def allowed_servers(self) -> tuple[str, ...]:
+        return tuple(
+            part.strip()
+            for part in (self.mt5_bridge_allowed_servers or "").split(",")
+            if part.strip()
+        )
 
 
 class BridgeConfigError(RuntimeError):

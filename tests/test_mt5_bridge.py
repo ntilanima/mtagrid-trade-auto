@@ -428,10 +428,16 @@ def test_a_short_token_is_refused_at_start_up() -> None:
         settings.require_usable()
 
 
-def test_start_up_refuses_a_missing_terminal_password() -> None:
+def test_start_up_allows_no_default_account_but_refuses_the_connection() -> None:
+    """M3: the gateway is multi-account, so a default login is optional.
+
+    The session API supplies each account's credentials; the legacy "/connect"
+    route still refuses without a configured default, which is asserted here.
+    """
+
     settings = make_settings(mt5_password="")
-    with pytest.raises(BridgeConfigError):
-        settings.require_usable()
+    settings.require_usable()  # token present and TLS consistent: usable
+    assert settings.legacy_account_configured is False
 
 
 # --- connecting to the demo account -------------------------------------

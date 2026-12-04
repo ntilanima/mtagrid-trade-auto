@@ -131,7 +131,7 @@ refuses to boot on it.
 | --- | --- |
 | M1 ✅ | Multi-account foundation, configuration registry, credential encryption, environment separation, engine registration, frontend control surface, migrations, tests. |
 | M2 ✅ | Complete cTrader per account: OAuth 2.0, token refresh, demo sessions, account discovery, market data, positions, reconciliation, honest verification, per-account execution seam. |
-| M3 | MT5 Windows gateway: multiple terminals, per-account sessions, recovery. |
+| M3 ✅ | MT5 Windows gateway: one terminal process per account, authenticated session API, per-account adapter, verification, market data, reconciliation, recovery, Windows service. |
 | M4 | Independent engines: supervisor, per-account workers, strategy assignment, controls. |
 | M5 | Advanced risk and execution management: sizing from broker facts, exposure, emergency stop policies. |
 | M6 | Complete Trading Command Center: real-time dashboard, orders, positions, analytics, Telegram. |

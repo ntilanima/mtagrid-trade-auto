@@ -255,3 +255,89 @@ reachable, the checklist is:
   (`app/market_data`), which owns provenance and quality. A second, unvalidated
   price path through the execution adapter was deliberately avoided.
 
+
+---
+
+## Multi-account gateway (M3)
+
+Since M3 the bridge is a **gateway**: one HTTP service supervising one child
+process per trading account. Each child owns its own terminal session, because
+the official `MetaTrader5` package keeps a single global terminal connection per
+process.
+
+```
+Ubuntu (MtaaGrid Auto)                        Windows host
+accounts + encrypted credentials              gateway (this service)
+        |                                          |-- worker: account A -> terminal A
+        |  HTTPS + bearer token                    |-- worker: account B -> terminal B
+        +----------------------------------------->|-- worker: account C -> terminal C
+```
+
+### API
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/accounts` | sessions, states, cap |
+| POST | `/accounts/{account_id}` | start a session (login, password, server, symbols) |
+| DELETE | `/accounts/{account_id}` | stop it |
+| GET | `/accounts/{id}/status` `/account` `/symbols` `/quote` `/candles` | terminal reads |
+| GET | `/accounts/{id}/positions` `/orders` `/history` | book and history |
+| POST | `/accounts/{id}/order` `/modify` `/close` `/cancel` | execution, re-verified as demo |
+| POST | `/accounts/{id}/reconcile` | account + positions + orders in one answer |
+
+The legacy single-account routes (`/connect`, `/account`, ...) still exist for
+the one terminal configured in `.env.bridge`; a gateway with no default account
+simply refuses them.
+
+### Install as a Windows service
+
+```bat
+py -3.12 -m venv .venv-bridge
+.venv-bridge\Scripts\pip install -r bridge\requirements.txt
+.venv-bridge\Scripts\pip install pywin32
+copy bridge\.env.bridge.example bridge\.env.bridge   &&  notepad bridge\.env.bridge
+
+REM first run in the foreground to see the log
+.venv-bridge\Scripts\python -m mt5_bridge.service --foreground
+
+REM then install it
+.venv-bridge\Scripts\python -m mt5_bridge.service install
+.venv-bridge\Scripts\python -m mt5_bridge.service start
+```
+
+Without `pywin32` the module still imports; `--foreground` remains available and
+the installer prints what is missing instead of pretending to install.
+
+### EGM Securities
+
+EGM Securities is an ordinary MT5 broker here: set the account's `server` to its
+server name (for example `EGM Securities-Demo`) and, when the broker suffixes its
+symbols, `MT5_SYMBOL_SUFFIX` (for example `.r`). The gateway strips the suffix
+when it reports symbols to the application, and keeps the broker's own spelling
+when it talks to the terminal.
+
+`MT5_BRIDGE_ALLOWED_SERVERS=EGM Securities-Demo` pins the gateway to that broker.
+
+### Policy knobs
+
+```env
+MT5_BRIDGE_MAX_SESSIONS=4          # processes this gateway may run
+MT5_BRIDGE_IDLE_TTL_SECONDS=900    # an unused session is stopped
+MT5_BRIDGE_ALLOWED_SERVERS=        # empty = accept any server the operator sets
+MT5_BRIDGE_TERMINAL_ROOT=          # optional: terminal paths must live here
+```
+
+### What the gateway refuses, and why
+
+* **Live accounts** — at request validation, on the Linux side, and again by the
+  terminal before every trade.
+* **A login change on a running session** — `SESSION_CONFLICT`; stop it and start
+  a new one.
+* **A server or symbol outside the allow-list** — before a process exists.
+* **A terminal path outside `MT5_BRIDGE_TERMINAL_ROOT`** — a request cannot point
+  the gateway at an arbitrary executable.
+* **A second session beyond the cap** — `TOO_MANY_SESSIONS`.
+
+A worker that crashes or hangs is marked `ERROR` and stopped. It is never
+replaced by a session for another account; the next request must start it again
+for the same identity.

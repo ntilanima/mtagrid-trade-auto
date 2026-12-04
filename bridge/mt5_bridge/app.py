@@ -31,6 +31,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, model_validator
 
 from . import __version__
+from .manager import SessionManager
 from .settings import BridgeSettings
 from .terminal import BridgeError, MT5Terminal
 
@@ -73,6 +74,23 @@ class ClosePayload(BaseModel):
 
 class CancelPayload(BaseModel):
     ticket: int = Field(gt=0)
+
+
+class SessionStartPayload(BaseModel):
+    """Credentials for one account session; never echoed back."""
+
+    login: str
+    password: str = Field(min_length=1)
+    server: str
+    environment: Literal["demo", "live"] = "demo"
+    terminal_path: str = ""
+    symbol_suffix: str = ""
+    magic: int = 770001
+    symbols: list[str] = Field(default_factory=list)
+
+
+def _manager_of(request: Request) -> SessionManager:
+    return request.app.state.manager
 
 
 def _settings_of(request: Request) -> BridgeSettings:
@@ -137,8 +155,18 @@ def _guard(call, *args: Any, **kwargs: Any) -> Any:
 def create_app(
     settings: BridgeSettings | None = None,
     terminal: MT5Terminal | None = None,
+    manager: SessionManager | None = None,
 ) -> FastAPI:
-    """Build the service. Both collaborators are injectable so it is testable."""
+    """Build the service. Collaborators are injectable so it is testable.
+
+    Two surfaces are served from one port:
+
+    * the legacy single-account routes (``/connect``, ``/account``, ...) for the
+      one terminal configured in ``.env.bridge``;
+    * the multi-account gateway (``/accounts/{account_id}/...``), which runs one
+      process per account.  Both share the same token check and the same
+      refusal codes, and neither can trade a live account.
+    """
 
     cfg = settings or BridgeSettings()
     app = FastAPI(
@@ -151,6 +179,7 @@ def create_app(
     )
     app.state.settings = cfg
     app.state.terminal = terminal or MT5Terminal(cfg)
+    app.state.manager = manager or SessionManager(cfg)
 
     @app.exception_handler(HTTPException)
     async def _http_error(_request: Request, exc: HTTPException) -> JSONResponse:
@@ -266,6 +295,146 @@ def create_app(
     @app.post("/cancel", dependencies=protected)
     def cancel(request: Request, payload: CancelPayload) -> dict[str, Any]:
         return _guard(_terminal_of(request).cancel, payload.ticket)
+
+    # --- multi-account gateway --------------------------------------
+    #
+    # One route family per account.  The account id is part of the path *and*
+    # the session identity, so a request can never reach another account's
+    # terminal.  Credentials appear only in the start body.
+
+    @app.get("/accounts", dependencies=protected)
+    def list_sessions(request: Request) -> dict[str, Any]:
+        return _manager_of(request).status()
+
+    @app.post("/accounts/{account_id}", dependencies=protected)
+    def start_session(
+        request: Request, account_id: str, payload: SessionStartPayload
+    ) -> dict[str, Any]:
+        body = payload.model_dump()
+        body["account_id"] = account_id
+        return _guard(_manager_of(request).start, body)
+
+    @app.delete("/accounts/{account_id}", dependencies=protected)
+    def stop_session(request: Request, account_id: str) -> dict[str, Any]:
+        return _guard(_manager_of(request).stop, account_id)
+
+    @app.get("/accounts/{account_id}/status", dependencies=protected)
+    def session_status(request: Request, account_id: str) -> dict[str, Any]:
+        return _guard(_manager_of(request).call, account_id, "status", {})
+
+    @app.get("/accounts/{account_id}/account", dependencies=protected)
+    def session_account(request: Request, account_id: str) -> dict[str, Any]:
+        return _guard(_manager_of(request).call, account_id, "account", {})
+
+    @app.get("/accounts/{account_id}/symbols", dependencies=protected)
+    def session_symbols(request: Request, account_id: str) -> list[dict[str, Any]]:
+        return _guard(_manager_of(request).call, account_id, "symbols", {})
+
+    @app.get("/accounts/{account_id}/quote", dependencies=protected)
+    def session_quote(request: Request, account_id: str, symbol: str) -> dict[str, Any]:
+        return _guard(
+            _manager_of(request).call, account_id, "quote", {"symbol": symbol}
+        )
+
+    @app.get("/accounts/{account_id}/candles", dependencies=protected)
+    def session_candles(
+        request: Request, account_id: str, symbol: str, timeframe: str = "H1", count: int = 300
+    ) -> list[dict[str, Any]]:
+        return _guard(
+            _manager_of(request).call,
+            account_id,
+            "candles",
+            {"symbol": symbol, "timeframe": timeframe, "count": count},
+        )
+
+    @app.get("/accounts/{account_id}/positions", dependencies=protected)
+    def session_positions(request: Request, account_id: str) -> list[dict[str, Any]]:
+        return _guard(_manager_of(request).call, account_id, "positions", {})
+
+    @app.get("/accounts/{account_id}/orders", dependencies=protected)
+    def session_orders(request: Request, account_id: str) -> list[dict[str, Any]]:
+        return _guard(_manager_of(request).call, account_id, "orders", {})
+
+    @app.get("/accounts/{account_id}/history", dependencies=protected)
+    def session_history(
+        request: Request, account_id: str, days: int = 7
+    ) -> list[dict[str, Any]]:
+        return _guard(
+            _manager_of(request).call, account_id, "history", {"days": days}
+        )
+
+    @app.post("/accounts/{account_id}/order", dependencies=protected)
+    def session_order(
+        request: Request, account_id: str, payload: OrderPayload
+    ) -> dict[str, Any]:
+        return _guard(
+            _manager_of(request).call,
+            account_id,
+            "send",
+            {"payload": payload.model_dump()},
+        )
+
+    @app.get("/accounts/{account_id}/order/{client_order_id}", dependencies=protected)
+    def session_order_result(
+        request: Request, account_id: str, client_order_id: str
+    ) -> dict[str, Any]:
+        recorded = _guard(
+            _manager_of(request).call,
+            account_id,
+            "order_result",
+            {"client_order_id": client_order_id},
+        )
+        if recorded is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "ORDER_NOT_FOUND", "message": "unknown order"},
+            )
+        return recorded
+
+    @app.post("/accounts/{account_id}/modify", dependencies=protected)
+    def session_modify(
+        request: Request, account_id: str, payload: ModifyPayload
+    ) -> dict[str, Any]:
+        return _guard(
+            _manager_of(request).call,
+            account_id,
+            "modify",
+            {"ticket": payload.ticket, "sl": payload.sl, "tp": payload.tp},
+        )
+
+    @app.post("/accounts/{account_id}/close", dependencies=protected)
+    def session_close(
+        request: Request, account_id: str, payload: ClosePayload
+    ) -> dict[str, Any]:
+        return _guard(
+            _manager_of(request).call,
+            account_id,
+            "close",
+            {"ticket": payload.ticket, "volume": payload.volume},
+        )
+
+    @app.post("/accounts/{account_id}/cancel", dependencies=protected)
+    def session_cancel(
+        request: Request, account_id: str, payload: CancelPayload
+    ) -> dict[str, Any]:
+        return _guard(
+            _manager_of(request).call,
+            account_id,
+            "cancel",
+            {"ticket": payload.ticket},
+        )
+
+    @app.post("/accounts/{account_id}/reconcile", dependencies=protected)
+    def session_reconcile(request: Request, account_id: str) -> dict[str, Any]:
+        """Account, positions and pending orders in one answer."""
+
+        manager = _manager_of(request)
+        return {
+            "account_id": account_id,
+            "account": _guard(manager.call, account_id, "account", {}),
+            "positions": _guard(manager.call, account_id, "positions", {}),
+            "orders": _guard(manager.call, account_id, "orders", {}),
+        }
 
     return app
 

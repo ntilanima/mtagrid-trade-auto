@@ -510,20 +510,26 @@ function BrokerSessionPanel({ account, notify, onChanged }) {
         broker did not publish the value; it is never filled in with zero.
       </p>
 
-      {account.broker !== 'ctrader' ? (
-        <Callout tone="info" title="MT5 sessions arrive in M3">
-          An MT5 account needs a terminal session on the Windows gateway. Until that exists the server will not claim a
-          balance it has not read, and credential verification reports the milestone instead of a false success.
+      {account.broker === 'mt5' ? (
+        <Callout tone="info" title="Read through the Windows gateway">
+          This account is read by the MT5 gateway, which runs one terminal process per account. If the server says
+          <span className="font-mono"> MT5_GATEWAY_NOT_CONFIGURED</span>, set <span className="font-mono">MT5_BRIDGE_URL</span> and
+          <span className="font-mono"> MT5_BRIDGE_TOKEN</span> to the gateway first. Live MT5 accounts are refused.
         </Callout>
-      ) : (
-        <>
+      ) : null}
+
+      <>
           <div className="flex flex-wrap items-center gap-2">
-            <Button variant="secondary" onClick={loadStatus} disabled={busy === 'status'}>
-              <ShieldAlert className="w-3.5 h-3.5" /> {busy === 'status' ? 'Checking…' : 'OAuth status'}
-            </Button>
-            <Button variant="secondary" onClick={getLink} disabled={busy === 'link'}>
-              <KeyRound className="w-3.5 h-3.5" /> {busy === 'link' ? 'Creating…' : 'Authorisation link'}
-            </Button>
+            {account.broker === 'ctrader' ? (
+              <>
+                <Button variant="secondary" onClick={loadStatus} disabled={busy === 'status'}>
+                  <ShieldAlert className="w-3.5 h-3.5" /> {busy === 'status' ? 'Checking…' : 'OAuth status'}
+                </Button>
+                <Button variant="secondary" onClick={getLink} disabled={busy === 'link'}>
+                  <KeyRound className="w-3.5 h-3.5" /> {busy === 'link' ? 'Creating…' : 'Authorisation link'}
+                </Button>
+              </>
+            ) : null}
             <Button
               variant="secondary"
               onClick={() => run('snapshot', () => endpoints.accountSnapshot(account.id), setSnapshot, 'Snapshot refreshed')}
@@ -580,9 +586,11 @@ function BrokerSessionPanel({ account, notify, onChanged }) {
             >
               {busy === 'readiness' ? 'Evaluating…' : 'Readiness'}
             </Button>
-            <Button variant="ghost" onClick={refreshToken} disabled={busy === 'refresh'}>
-              {busy === 'refresh' ? 'Refreshing…' : 'Refresh token'}
-            </Button>
+            {account.broker === 'ctrader' ? (
+              <Button variant="ghost" onClick={refreshToken} disabled={busy === 'refresh'}>
+                {busy === 'refresh' ? 'Refreshing…' : 'Refresh token'}
+              </Button>
+            ) : null}
           </div>
 
           {link ? (
@@ -625,7 +633,7 @@ function BrokerSessionPanel({ account, notify, onChanged }) {
             </div>
           ) : null}
 
-          {exchange ? (
+          {account.broker === 'ctrader' && exchange ? (
             <div className="p-2.5 rounded border border-[#252A3C] bg-[#0B0D12] text-[11px] font-mono text-zinc-300 space-y-1">
               <div>token: {exchange.token ? `expires ${String(exchange.token.expires_at).slice(0, 16)}` : 'stored'}</div>
               {exchange.verification ? (
@@ -636,7 +644,7 @@ function BrokerSessionPanel({ account, notify, onChanged }) {
             </div>
           ) : null}
         </>
-      )}
+
 
       <ErrorNote error={error} />
 
