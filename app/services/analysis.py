@@ -24,6 +24,22 @@ def _utc(value: datetime) -> datetime:
     return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
+def _strategy_version(name: str) -> str:
+    """The registered version of the strategy that produced ``signal``.
+
+    An unregistered name records an empty version rather than failing the insert:
+    a signal that already happened must still be storable, and an empty version is
+    honest about the fact that nothing declared one.
+    """
+
+    try:
+        from app.strategies.registry import registry
+
+        return registry.get(name).version
+    except Exception:  # noqa: BLE001 - recording must not depend on the registry
+        return ""
+
+
 def persist_signal(
     session: Session,
     signal: TradeSignal,
@@ -46,6 +62,7 @@ def persist_signal(
 
     record = SignalRecord(
         strategy=signal.strategy,
+        strategy_version=_strategy_version(signal.strategy),
         symbol=signal.symbol,
         timeframe=signal.timeframe,
         direction=signal.direction,

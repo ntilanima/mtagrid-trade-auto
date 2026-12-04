@@ -63,6 +63,11 @@ class SignalRecord(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     strategy: Mapped[str] = mapped_column(String(64), index=True)
+    #: Which version of that strategy produced the row. A later logic change
+    #: must not rewrite the meaning of a historical signal.
+    strategy_version: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="", server_default=""
+    )
     symbol: Mapped[str] = mapped_column(String(16), index=True)
     timeframe: Mapped[str] = mapped_column(String(8))
     direction: Mapped[str] = mapped_column(String(8))

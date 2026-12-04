@@ -29,6 +29,7 @@ from app.api import (
     routes_mt5,
     routes_paper,
     routes_research,
+    routes_strategies,
     routes_settings,
     routes_system,
 )
@@ -195,6 +196,7 @@ def create_app() -> FastAPI:
     application.include_router(routes_config_registry.router)
     application.include_router(routes_market.router)
     application.include_router(routes_research.router)
+    application.include_router(routes_strategies.router)
     application.include_router(routes_paper.router)
     application.include_router(routes_ai.router)
     application.include_router(routes_autotrader.router)

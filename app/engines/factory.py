@@ -64,13 +64,20 @@ def scoped_settings(
     return overlay, resolved
 
 
-def _strategy(resolved: dict[str, dict]):
-    from app.strategies import EmaTrendConfig, EmaTrendStrategy
+def _strategy(resolved: dict[str, dict], strategy_key: str | None = None):
+    """Build the account's strategy through the registry.
+
+    The per-scope ``strategy`` section is one set of values, interpreted by
+    whichever strategy the account names: a field that strategy does not declare
+    is ignored, and a field it does declare but the section omits takes the
+    strategy's registered default. That is deliberate — a setting that silently
+    does not apply is worse than a strategy whose defaults are visible.
+    """
+
+    from app.strategies.factory import build_strategy
 
     values = dict(resolved.get("strategy") or {})
-    allowed = set(EmaTrendConfig.__dataclass_fields__)
-    config = EmaTrendConfig(**{key: value for key, value in values.items() if key in allowed})
-    return EmaTrendStrategy(config)
+    return build_strategy(key=strategy_key, values=values)
 
 
 def _session_check(resolved: dict[str, dict]):
@@ -154,7 +161,7 @@ def build_worker(engine: dict, account: dict, service: EngineService) -> EngineW
     return EngineWorker(
         engine=engine,
         account=account,
-        strategy=_strategy(resolved),
+        strategy=_strategy(resolved, account.get("strategy_key")),
         market_data=market_data,
         service=service,
         adapter=adapter,

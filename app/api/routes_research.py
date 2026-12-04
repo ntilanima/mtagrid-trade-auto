@@ -24,6 +24,7 @@ from app.indicators.technical import SR_LOOKBACK
 from app.market_data.instruments import get_instrument
 from app.services.analysis import AnalysisService, indicator_snapshot
 from app.strategies import STRATEGIES, get_strategy
+from app.strategies.registry import StrategyError
 
 router = APIRouter(prefix="/api", tags=["research"])
 
@@ -271,6 +272,11 @@ def create_backtest(payload: BacktestRequest, db: Session = Depends(get_db)) -> 
     symbol, timeframe = resolve_instrument(payload.symbol, payload.timeframe)
     try:
         strategy = get_strategy(payload.strategy)
+    except StrategyError as exc:
+        # 400 with a stable code: an unknown strategy is a bad request, not a crash.
+        raise HTTPException(
+            status_code=400, detail={"code": exc.code, "message": str(exc)}
+        ) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

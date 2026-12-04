@@ -81,6 +81,7 @@ class EmaTrendConfig:
 
 class EmaTrendStrategy(Strategy):
     name = "ema_trend_rsi_adx"
+    version = "1.0.0"
     required_history = 260
 
     def __init__(self, config: EmaTrendConfig | None = None) -> None:

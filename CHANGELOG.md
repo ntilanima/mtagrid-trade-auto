@@ -5,6 +5,44 @@ where something is unproven it says so.
 
 ---
 
+## [Unreleased] — strategy registry and a second strategy
+
+### Added
+- `app/strategies/registry.py` — `StrategySpec` + `ParameterSpec` with declared
+  bounds, explicit registration, and three refusals: unknown key
+  (`STRATEGY_NOT_FOUND`), undeclared parameter (`PARAMETER_UNKNOWN`), out-of-range
+  value (`PARAMETER_OUT_OF_RANGE`). A strategy whose own rules are inconsistent is
+  refused at build time (`STRATEGY_PARAMETERS_REJECTED`).
+- `app/strategies/ema_cross.py` — a genuinely different second strategy (fast/slow
+  EMA cross with close confirmation), so "engines can use different strategies" is
+  demonstrable rather than declared.
+- `app/strategies/builtins.py` — explicit registration of both strategies with 13
+  and 6 parameters respectively, including the bounds the console will render.
+- `GET /api/strategies` and `GET /api/strategies/{key}` — read-only catalogue, with
+  timeframe support checks and an honest note that symbol support is a broker
+  question, not a strategy whitelist.
+- `signals.strategy_version` (migration `0015`, additive) — a signal records the
+  version that produced it, so a later logic change cannot rewrite history.
+- `tests/test_strategy_registry.py` (26 tests), including the no-look-ahead
+  contract for both strategies and an assertion that their signal sets differ.
+
+### Changed
+- `build_strategy()` resolves through the registry; the historical signatures still
+  work (no arguments, a dataclass from a parameter sweep, or `key=` + `values=`).
+- `engines/factory.py::_strategy` now honours the account's `strategy_key`.
+- The per-scope `strategy` configuration section is interpreted by whichever
+  strategy the account names: declared fields apply, undeclared fields are ignored,
+  missing fields take the strategy's registered default. Documented in
+  `docs/STRATEGIES.md`.
+
+### Fixed
+- The new strategy initially produced **no signals at all**: it looked for an
+  `atr` column while the indicator set emits `atr14`, and for `time` while the
+  frame carries `timestamp`. Both are now resolved by name. A test asserts the
+  crossover produces signals, so this cannot regress silently.
+
+---
+
 ## [Unreleased] — installable PWA (mobile step 1)
 
 ### Added
