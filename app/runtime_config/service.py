@@ -199,11 +199,20 @@ class RuntimeConfig:
         return self.document().strategy
 
     def strategy_config(self):
-        """Build the strategy config object the engine should use."""
+        """The trend strategy's config object (kept for callers that expect one).
+
+        Prefer :meth:`strategy_values` when the strategy is not known ahead of time:
+        the section now carries every registered strategy's parameters.
+        """
 
         from app.strategies import EmaTrendConfig
 
         return EmaTrendConfig(**self.strategy_settings().to_strategy_config())
+
+    def strategy_values(self) -> dict:
+        """Every strategy parameter set at this scope, filtered later by the spec."""
+
+        return self.strategy_settings().values()
 
     def execution_paused(self) -> bool:
         return bool(self.document().restrictions.paused)

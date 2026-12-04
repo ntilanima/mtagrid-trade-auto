@@ -368,7 +368,8 @@ class StrategySettings(BaseModel):
     rsi_sell_max: float = num(50.0, label="RSI sell ceiling", help_text="Highest RSI accepted for a short.", minimum=0.0, maximum=100.0, step=0.5)
     atr_stop_mult: float = num(1.5, label="ATR stop multiple", help_text="Stop distance = this × ATR.", minimum=0.5, maximum=5.0, step=0.1)
     reward_risk_target: float = num(2.0, label="Reward target (R)", help_text="Take-profit distance as a multiple of risk.", minimum=0.5, maximum=5.0, step=0.1)
-    pullback_lookback: int = num(8, label="Pullback lookback", help_text="Bars inspected for the pullback/reclaim condition.", minimum=1, maximum=50)
+    pullback_lookback: int = num(8, label="Pullback lookback", help_text="Bars inspected for the pullback/reclaim condition. Only used by ema_trend_rsi_adx.", minimum=1, maximum=50)
+    cross_lookback: int = num(1, label="Cross lookback", help_text="Bars inspected for the EMA cross. Only used by ema_cross.", minimum=1, maximum=5)
 
     @model_validator(mode="after")
     def _consistency(self) -> "StrategySettings":
@@ -381,7 +382,21 @@ class StrategySettings(BaseModel):
         return self
 
     def to_strategy_config(self) -> dict:
-        """Keyword arguments for :class:`app.strategies.EmaTrendConfig`."""
+        """Keyword arguments for :class:`app.strategies.EmaTrendConfig` only.
+
+        The section now carries the parameters of *every* registered strategy, so a
+        field a strategy does not declare is filtered out here rather than raising
+        ``TypeError`` at construction. ``values()`` is the unfiltered view that
+        ``build_strategy`` uses.
+        """
+
+        from app.strategies import EmaTrendConfig
+
+        allowed = set(EmaTrendConfig.__dataclass_fields__)
+        return {key: value for key, value in self.model_dump().items() if key in allowed}
+
+    def values(self) -> dict:
+        """Every parameter value this scope holds, whatever strategy reads it."""
 
         return self.model_dump()
 
@@ -627,6 +642,26 @@ SECTION_LABELS = {
 }
 
 
+def _strategies_using(field: str) -> list[str]:
+    """Which registered strategies declare ``field``.
+
+    The console groups the strategy section by this, so a field that belongs to one
+    strategy is not presented as if it tuned another. The import is local because
+    the strategy package is a consumer of this module, not a dependency of it.
+    """
+
+    try:
+        from app.strategies.registry import registry
+
+        return [
+            spec.key
+            for spec in registry.specs()
+            if field in spec.parameter_map
+        ]
+    except Exception:  # noqa: BLE001 - metadata must never break a settings read
+        return []
+
+
 def field_metadata(section: str) -> list[dict]:
     """Describe every editable field of ``section`` for the console."""
 
@@ -644,6 +679,7 @@ def field_metadata(section: str) -> list[dict]:
                 "min": extra.get("min"),
                 "max": extra.get("max"),
                 "step": extra.get("step"),
+                "strategies": _strategies_using(name) if section == "strategy" else [],
                 "unit": extra.get("unit"),
                 "options": extra.get("options"),
                 "advanced": bool(extra.get("advanced", False)),

@@ -5,6 +5,38 @@ where something is unproven it says so.
 
 ---
 
+## [Unreleased] — the strategy section can configure every strategy
+
+### Added
+- `StrategySettings.cross_lookback` — the one parameter `ema_cross` declares that the
+runtime config schema did not hold. Until now the console advertised a parameter it
+could not save; saving silently left the strategy on its default.
+- `StrategySettings.values()` — the unfiltered view `build_strategy` reads, next to
+`to_strategy_config()` which is now filtered to what `EmaTrendConfig` accepts (so a
+field belonging to another strategy cannot raise `TypeError`).
+- `runtime.strategy_values()` — the accessor the builder uses; `strategy_config()`
+remains for callers that expect a trend config object.
+- `field_metadata("strategy")` now returns a `strategies` list per field, so the
+console can group the form and hide a control that does not apply to the selected
+strategy.
+- `tests/test_strategy_config_sync.py` (12 tests) — the drift guard.
+
+### The drift guard
+
+Adding a strategy with a new parameter now fails the suite until the console can
+configure it. Four assertions run against the live registry on every test run: every
+declared parameter exists as a schema field; every schema field is read by some
+strategy; no schema bound is wider than the strategy's own bound; types and defaults
+agree. One test registers a fake strategy with an unknown parameter and asserts the
+check fails, so the guard is proven to bite rather than assumed to.
+
+### Verified
+- `build_strategy(key="ema_cross", values={"cross_lookback": 2})` builds the
+crossover with its own parameter, and a value belonging to the trend strategy is
+ignored rather than rejected — the section is shared by design.
+
+---
+
 ## [Unreleased] — notification history and retention
 
 ### Added

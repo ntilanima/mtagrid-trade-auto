@@ -46,12 +46,8 @@ def build_strategy(
         try:
             from app.runtime_config.service import runtime
 
-            document = runtime.strategy_config()
-            document_values = (
-                document.to_dict() if hasattr(document, "to_dict") else dict(document)
-            )
+            document_values = runtime.strategy_values()
             resolved_values = {**document_values, **resolved_values}
-            resolved_key = resolved_key or getattr(document, "strategy_key", None)
         except Exception:  # pragma: no cover - a settings outage must not stop paper trading
             pass
 

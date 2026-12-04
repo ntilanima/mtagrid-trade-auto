@@ -64,6 +64,28 @@ filters, multi-timeframe confirmation, mean reversion. Each would be a new modul
 plus a registration — the registry is the part that makes adding them a small
 change rather than a refactor.
 
+
+### The drift guard
+
+Adding a strategy with a new parameter now **fails the suite** until the console
+can configure it. `tests/test_strategy_config_sync.py` asserts four things on every
+run:
+
+1. every parameter a registered strategy declares exists as a `StrategySettings`
+   field (otherwise the form shows a control that cannot save);
+2. every `StrategySettings` field is read by at least one strategy (otherwise the
+   form shows a control that does nothing);
+3. no schema bound is wider than the strategy's own bound (a form that accepts what
+   the strategy rejects is a false promise);
+4. defaults and types agree, so the same parameter cannot mean two things.
+
+One test in that file proves the guard bites by registering a fake strategy with an
+unknown parameter and asserting the check fails.
+
+The console also learns *who* reads each field: `field_metadata("strategy")` now
+returns a `strategies` list per field, so `pullback_lookback` can be hidden when the
+account runs `ema_cross`.
+
 ## 4. Assigning a strategy
 
 A strategy belongs to an **account** (`strategy_key`), and an engine inherits it:
@@ -107,7 +129,7 @@ failing the insert — a signal that already happened must still be storable.
   side-by-side of two strategies over the same window.
 * **No walk-forward harness.** Backtesting exists; out-of-sample and walk-forward
   (required by the product directive §10) do not.
-* **Strategy parameters are not yet in the runtime config schema** — the schema's
-  13 fields are the trend strategy's. A second strategy's extra fields
-  (`cross_lookback`) are set only through the registered defaults or a direct
-  `build_strategy(values=...)` call.
+* ~~Strategy parameters are not in the runtime config schema~~ — **closed**: the
+  section now carries every registered strategy's parameters (`cross_lookback`
+  was added), and `tests/test_strategy_config_sync.py` refuses to let the registry
+  and the schema drift apart.
