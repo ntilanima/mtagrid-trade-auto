@@ -12,6 +12,13 @@ SQLAlchemy 2, Pandas and a dependency-free HTML/JavaScript dashboard.
 
 ---
 
+**Milestones M1–M7 are complete.** See [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md)
+for what is built, what has been proven by test or drill, and the short list of
+evidence that still needs a real broker account (cTrader demo credentials, a Windows
+MT5 host, and a PostgreSQL server).
+
+---
+
 ## 1. What the platform does
 
 * Retrieves historical OHLCV candles for seven FX pairs and six timeframes.
@@ -111,6 +118,25 @@ position reports a P&L.
   volume grid and pip value, and seven policies (daily/weekly/monthly loss,
   drawdown, consecutive losses, stale data, lost session) pause an engine and halt
   its account without ever closing a position. See `docs/M5_PLAN.md`.
+* **Command centre (M6)** — `GET /api/command-centre` returns engines, accounts,
+  orders, each account's trading day and halt state, 30-day realised performance and
+  the notification counters in one snapshot built only from the platform's own
+  records (it never opens a broker session); `GET /api/command-centre/activity` is
+  the append-only event stream, `GET /api/analytics/performance` reports realised
+  metrics with unknown profits excluded (never counted as zero), and
+  `POST /api/notifications/preview` renders a message without sending it. Engine and
+  order events are announced through the existing monitoring-only notifier. The
+  console's landing page is the Command Centre; see `docs/M6_PLAN.md`.
+* **Production deployment (M7)** — `ENGINE_RUNNER=process` gives every engine its
+  own child process (`python -m app.engines.runner --engine <id>`), which refuses to
+  run without an operator `RUNNING` intent and closes its session on the way out.
+  `GET /api/deployment/readiness` and `scripts/preflight.py` share one preflight
+  report (database, migrations, auth, credentials, kill switch, brokers) that the
+  systemd unit and the container entrypoint run before starting.
+  `scripts/drill_recovery.py` and `scripts/verify_authorisation.py` prove, in
+  seconds and without a broker, that a restart cannot re-arm trading and that live
+  trading is refused in every layer; `scripts/soak_demo.py` exercises the
+  orchestration under load. See `docs/M7_PLAN.md`.
 * **Console** — Settings → *Account registry* and *Configuration centre*.
 
 Set the credential key before storing secrets:

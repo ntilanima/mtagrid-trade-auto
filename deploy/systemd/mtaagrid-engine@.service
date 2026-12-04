@@ -1,0 +1,47 @@
+# One trading engine in its own process (ENGINE_RUNNER=process).
+#
+# Normally the API starts these children itself. Use this template when you want
+# the operating system to own them instead — for example to restart one account's
+# engine independently of the API:
+#
+#   sudo systemctl enable --now mtaagrid-engine@<engine-uuid>
+#
+# The engine id is the instance name. The child claims the durable owner claim
+# itself and refuses to run unless desired_state is RUNNING, so enabling this unit
+# is an *intent*, not an override: the operator still starts the engine.
+
+[Unit]
+Description=MtaaGrid Auto engine %i
+After=network-online.target mtaagrid-api.service
+Wants=network-online.target
+BindsTo=mtaagrid-api.service
+
+[Service]
+Type=simple
+User=mtaagrid
+Group=mtaagrid
+WorkingDirectory=/opt/mtaagrid
+EnvironmentFile=/etc/mtaagrid/mtaagrid.env
+Environment=APP_ENV=production
+Environment=ENGINE_RUNNER=process
+Environment=PYTHONUNBUFFERED=1
+
+ExecStart=/opt/mtaagrid/.venv/bin/python -m app.engines.runner --engine %i
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=60
+KillSignal=SIGTERM
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/log/mtaagrid
+RestrictSUIDSGID=true
+LockPersonality=true
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

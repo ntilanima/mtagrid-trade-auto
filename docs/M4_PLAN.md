@@ -157,8 +157,8 @@ apply it to a table with real rows instead of quarantining it (the M1 bug that
 1. **Threads, not processes.** Each engine has its own thread and error boundary,
    but they share one Python process. A hard crash (segfault, OOM kill) still
    takes every engine down; the durable records then report `STOPPED` on the next
-   boot. Process-per-engine (systemd units or child processes) is M7, and the
-   `EngineSupervisor` control surface is designed not to change when it lands.
+   boot. Process-per-engine landed in M7: set `ENGINE_RUNNER=process` and the same
+   control surface spawns one child per engine (`docs/M7_PLAN.md`).
    The status payload says so (`status["runner"]`).
 2. **No broker has been driven by an engine yet.** All M4 tests use fakes. The
    first real `POST /api/engines/{id}/start` against a demo cTrader or MT5

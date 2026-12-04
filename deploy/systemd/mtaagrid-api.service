@@ -1,0 +1,56 @@
+# MtaaGrid Auto API and operator console.
+#
+# Install:
+#   sudo cp deploy/systemd/mtaagrid-api.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now mtaagrid-api
+#
+# The unit is deliberately unprivileged and fail-closed:
+#   * ExecStartPre runs the preflight checks, so a database that is not migrated,
+#     or a deployment that would serve anonymous control, never starts;
+#   * the environment file holds every secret and is readable only by the service
+#     user (0640 root:mtaagrid);
+#   * LIVE_TRADING_ENABLED/EXECUTION_ENABLED are not set here and the application
+#     refuses to boot if they are set in the environment file.
+
+[Unit]
+Description=MtaaGrid Auto API
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mtaagrid
+Group=mtaagrid
+WorkingDirectory=/opt/mtaagrid
+EnvironmentFile=/etc/mtaagrid/mtaagrid.env
+Environment=APP_ENV=production
+Environment=PYTHONUNBUFFERED=1
+
+# Never start against a schema the code does not understand.
+ExecStartPre=/opt/mtaagrid/.venv/bin/python scripts/preflight.py
+ExecStart=/opt/mtaagrid/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1
+ExecReload=/bin/kill -HUP $MAINPID
+
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=90
+KillSignal=SIGTERM
+
+# One API process: the supervisor's ownership claim is per process, and a second
+# writer would be refused by the engine records anyway. Scale engines, not copies.
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/mtaagrid/frontend/dist /var/log/mtaagrid
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

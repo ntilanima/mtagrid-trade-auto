@@ -18,8 +18,10 @@ from app.api import (
     routes_autotrader,
     routes_config_registry,
     routes_connections,
+    routes_command_centre,
     routes_ctrader,
     routes_ctrader_oauth,
+    routes_deployment,
     routes_engines,
     routes_risk,
     routes_market,
@@ -197,6 +199,8 @@ def create_app() -> FastAPI:
     application.include_router(routes_ctrader_oauth.router)
     application.include_router(routes_engines.router)
     application.include_router(routes_risk.router)
+    application.include_router(routes_command_centre.router)
+    application.include_router(routes_deployment.router)
 
     @application.get("/livez", tags=["system"])
     def liveness() -> dict:

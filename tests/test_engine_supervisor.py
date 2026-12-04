@@ -337,7 +337,7 @@ def test_status_reports_live_threads_and_staleness(clean_db):
     entry = next(e for e in status["engines"] if e["engine_id"] == engine["engine_id"])
     assert entry["thread_alive"] is True
     assert entry["ticks"] == 1
-    assert "process isolation arrives in M7" in status["runner"]
+    assert "ENGINE_RUNNER=process" in status["runner"]
 
 
 def test_reconcile_requires_a_live_worker(clean_db):

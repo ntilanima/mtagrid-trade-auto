@@ -33,6 +33,7 @@ __all__ = [
     "Notifier",
     "get_notifier",
     "notify",
+    "notify_async",
     "reset_notifier",
 ]
 
@@ -53,6 +54,15 @@ EVENTS = (
     "drawdown_warning",
     "kill_switch",
     "system_exception",
+    # --- M6: one engine per account, so the events name the account ----------
+    "engine_started",
+    "engine_stopped",
+    "engine_paused",
+    "engine_error",
+    "engine_policy_pause",
+    "order_submitted",
+    "order_rejected",
+    "exposure_blocked",
 )
 
 
@@ -120,6 +130,17 @@ class Notifier:
         except Exception:  # pragma: no cover - settings store unavailable
             return True
 
+    def render(self, event: str, message: str, **fields: Any) -> str:
+        """The exact text that would be sent (used by the preview endpoint)."""
+
+        details = " ".join(
+            f"{key}={value}" for key, value in fields.items() if value is not None
+        )
+        text = scrub_text(f"[MtaaGrid Auto] {event}\n{message}")
+        if details:
+            text += f"\n{scrub_text(details)}"
+        return text
+
     def send(self, event: str, message: str, **fields: Any) -> bool:
         """Send one event.  Returns ``True`` only when it was delivered."""
 
@@ -138,12 +159,7 @@ class Notifier:
             )
             return False
 
-        details = " ".join(
-            f"{key}={value}" for key, value in fields.items() if value is not None
-        )
-        text = scrub_text(f"[MtaaGrid Auto] {event}\n{message}")
-        if details:
-            text += f"\n{scrub_text(details)}"
+        text = self.render(event, message, **fields)
         try:
             delivered = bool(self._sender(text, self.config.telegram_chat_id))
         except Exception as exc:  # never propagate: notifications are optional
@@ -195,7 +211,7 @@ def reset_notifier(notifier: Notifier | None = None) -> None:
 
 
 def notify(event: str, message: str, **fields: Any) -> bool:
-    """Fire-and-forget notification on the shared notifier."""
+    """Send one notification on the shared notifier.  Never raises."""
 
     if event not in EVENTS:  # a typo must not silently create a new channel
         logger.warning(
@@ -203,3 +219,27 @@ def notify(event: str, message: str, **fields: Any) -> bool:
             extra={"event": "notification_unknown", "reason": event},
         )
     return get_notifier().send(event, message, **fields)
+
+
+def notify_async(event: str, message: str, **fields: Any) -> None:
+    """Send in a daemon thread so a trading tick never waits for Telegram.
+
+    The delivery is optional and the outcome is not read: a slow or unreachable
+    chat must not stall an engine, and a failed message must never change a
+    trading decision.
+    """
+
+    try:
+        thread = threading.Thread(
+            target=notify,
+            args=(event, message),
+            kwargs=fields,
+            name=f"notify-{event}",
+            daemon=True,
+        )
+        thread.start()
+    except Exception:  # pragma: no cover - the platform must not care
+        logger.warning(
+            "Notification could not be queued",
+            extra={"event": "notification_queue_failed", "reason": event},
+        )

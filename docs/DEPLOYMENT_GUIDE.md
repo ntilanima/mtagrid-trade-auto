@@ -154,6 +154,39 @@ at boot:
 sudo systemctl enable --now docker
 ```
 
+### 6a. Process-per-engine (M7)
+
+By default one API process supervises every engine with a thread each. For
+isolation, set `ENGINE_RUNNER=process`: every engine becomes its own child process
+(`python -m app.engines.runner --engine <id>`), so a hard crash takes one account
+rather than the API. `docker-compose.prod.yml` sets this for you.
+
+The child refuses to run unless `desired_state` is `RUNNING`, claims the durable
+owner itself, reconciles the book on start and exits when the operator stops it.
+`POST /api/engines/{id}/reconcile` answers `409 ENGINE_PROCESS_MODE` in this mode,
+because the worker is not in the API process.
+
+### 6b. Preflight before start
+
+`python scripts/preflight.py` prints the readiness report and exits non-zero when a
+check failed — wire it into `ExecStartPre` or the container entrypoint (both shipped
+examples already do). `--strict` also fails on warnings.
+
+```bash
+cd /opt/mtaagrid && .venv/bin/python scripts/preflight.py   # 0 ready · 1 blocked · 2 strict warning
+```
+
+### 6c. Operator drills (no broker required)
+
+```bash
+.venv/bin/python scripts/drill_recovery.py        # restarts cannot re-arm trading
+.venv/bin/python scripts/verify_authorisation.py  # live is refused in every layer
+.venv/bin/python scripts/soak_demo.py --engines 4 --seconds 30
+POSTGRES_VERIFY_URL=... .venv/bin/python scripts/verify_postgres.py
+```
+
+Run the first two after every upgrade and keep the output with the release notes.
+
 If you prefer systemd over Compose restart policies, wrap it:
 
 ```ini

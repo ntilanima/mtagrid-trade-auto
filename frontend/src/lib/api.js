@@ -217,6 +217,27 @@ export const endpoints = {
     api.post('/api/engines/emergency-stop', { reason: reason || 'operator emergency stop' }),
 
   // --- account risk and exposure (M5) ------------------------------------
+  // --- command centre (M6) ------------------------------------------------
+  commandCentre: (activityLimit = 25) =>
+    api.get(`/api/command-centre?activity_limit=${activityLimit}`),
+  commandCentreActivity: (params = {}) => {
+    const query = new URLSearchParams();
+    if (params.limit) query.set('limit', params.limit);
+    if (params.accountId) query.set('account_id', params.accountId);
+    const suffix = query.toString();
+    return api.get(`/api/command-centre/activity${suffix ? `?${suffix}` : ''}`);
+  },
+  performance: (params = {}) => {
+    const query = new URLSearchParams();
+    if (params.accountId) query.set('account_id', params.accountId);
+    if (params.days) query.set('days', params.days);
+    const suffix = query.toString();
+    return api.get(`/api/analytics/performance${suffix ? `?${suffix}` : ''}`);
+  },
+  notificationStatus: () => api.get('/api/notifications/status'),
+  notificationPreview: (event, message, fields) =>
+    api.post('/api/notifications/preview', { event, message, fields: fields || {} }),
+
   riskState: (id) => api.get(`/api/accounts/${id}/risk-state`),
   exposure: (id) => api.get(`/api/accounts/${id}/exposure`),
   riskHalt: (id, reason) =>

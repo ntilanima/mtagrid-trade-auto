@@ -199,6 +199,10 @@ class EngineWorker:
         }
 
     def shutdown(self) -> None:
+        # Idempotent: the supervisor may close a worker from its loop's finally and
+        # again from the operator's stop path.
+        if not self.started:
+            return
         if self.adapter is not None:
             try:
                 self.adapter.disconnect()

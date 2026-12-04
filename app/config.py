@@ -164,6 +164,13 @@ class Settings(BaseSettings):
     #: Notional allowed on one currency leg (base or quote), as a percentage of
     #: equity.  EURUSD + GBPUSD + EURGBP all consume EUR, GBP and USD.
     max_currency_exposure_pct: float = 300.0
+    #: How engines are supervised. ``thread`` keeps every engine in the API
+    #: process; ``process`` runs one child process per engine so a hard crash
+    #: (segfault, OOM kill) takes down exactly one account. Changing this needs a
+    #: restart, which is why it is a deployment setting and not a runtime field.
+    engine_runner: Literal["thread", "process"] = "thread"
+    #: Seconds to wait for an engine child process to exit before it is killed.
+    engine_process_stop_seconds: float = 10.0
     min_lot_size: float = 0.01
     lot_step: float = 0.01
     max_lot_size: float = 5.0
@@ -393,6 +400,13 @@ class Settings(BaseSettings):
     def _per_symbol_range(cls, value: int) -> int:
         if not 1 <= value <= 10:
             raise ValueError("max_positions_per_symbol must be between 1 and 10")
+        return value
+
+    @field_validator("engine_process_stop_seconds")
+    @classmethod
+    def _process_stop_range(cls, value: float) -> float:
+        if not 1 <= value <= 120:
+            raise ValueError("engine_process_stop_seconds must be between 1 and 120")
         return value
 
     @field_validator(

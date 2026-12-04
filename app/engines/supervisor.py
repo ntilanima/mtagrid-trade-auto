@@ -26,8 +26,16 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping  # noqa: F401 - Mapping is used in checks
 
-from app.engines.state import EngineState, EngineStateError, EngineTransitionError
+from app.config import settings
+from app.engines.process import ProcessEngineRunner, ProcessHandle
+from app.engines.state import (
+    ACTIVE_STATES,
+    EngineState,
+    EngineStateError,
+    EngineTransitionError,
+)
 from app.engines.service import EngineService
+from app.observability import notifications
 
 __all__ = ["EngineSupervisor", "SupervisorError", "supervisor"]
 
@@ -69,6 +77,10 @@ class EngineSupervisor:
         worker_factory: WorkerFactory | None = None,
         tick_interval_seconds: int | None = None,
         thread_factory: Callable[..., threading.Thread] | None = None,
+        runner: str | None = None,
+        process_runner: ProcessEngineRunner | None = None,
+        process_stop_seconds: float | None = None,
+        min_interval_seconds: int = 10,
     ) -> None:
         self.service = service or EngineService()
         self._factory = worker_factory or _default_worker_factory
@@ -76,9 +88,31 @@ class EngineSupervisor:
         self._thread_factory = thread_factory or threading.Thread
         self._running: dict[str, _Running] = {}
         self._lock = threading.RLock()
+        #: ``thread`` (default) keeps engines in this process; ``process`` gives
+        #: each engine its own child process so a hard crash takes one account.
+        chosen = (runner or getattr(settings, "engine_runner", "thread") or "thread").lower()
+        self.runner = "process" if chosen == "process" else "thread"
+        self._process_runner = process_runner or ProcessEngineRunner()
+        self._processes: dict[str, ProcessHandle] = {}
+        #: Production floor: an engine that ticks faster than this is almost
+        #: certainly a misconfiguration. Drills and the soak harness lower it.
+        self._min_interval = max(1, int(min_interval_seconds))
+        self._process_stop_seconds = float(
+            process_stop_seconds
+            if process_stop_seconds is not None
+            else getattr(settings, "engine_process_stop_seconds", 10.0)
+        )
+
+    @property
+    def process_mode(self) -> bool:
+        return self.runner == "process"
 
     # --- introspection -------------------------------------------------
     def live(self, engine_id: str) -> bool:
+        if self.process_mode:
+            with self._lock:
+                handle = self._processes.get(engine_id)
+            return bool(handle is not None and self._process_runner.alive(handle))
         with self._lock:
             record = self._running.get(engine_id)
             return bool(record and record.thread.is_alive())
@@ -87,12 +121,18 @@ class EngineSupervisor:
         engines = self.service.list()
         now = datetime.now(timezone.utc)
         for engine in engines:
-            with self._lock:
-                record = self._running.get(engine["engine_id"])
-            engine["thread_alive"] = bool(record and record.thread.is_alive())
-            engine["live_since"] = (
-                None if record is None else record.started_at.isoformat()
-            )
+            if self.process_mode:
+                engine["thread_alive"] = self.live(engine["engine_id"])
+                engine["worker_alive"] = engine["thread_alive"]
+                engine["live_since"] = engine.get("started_at")
+            else:
+                with self._lock:
+                    record = self._running.get(engine["engine_id"])
+                engine["thread_alive"] = bool(record and record.thread.is_alive())
+                engine["worker_alive"] = engine["thread_alive"]
+                engine["live_since"] = (
+                    None if record is None else record.started_at.isoformat()
+                )
             last = engine.get("last_tick_at") or engine.get("started_at")
             stale_after = max(30, 3 * int(engine.get("interval_seconds") or 60))
             if last:
@@ -123,7 +163,9 @@ class EngineSupervisor:
             "stale": sum(1 for engine in engines if engine.get("stale")),
             "owner": self.service.owner,
             "generated_at": now.isoformat(),
-            "runner": "thread-per-engine (process isolation arrives in M7)",
+            "runner": "process-per-engine"
+            if self.process_mode
+            else "thread-per-engine (set ENGINE_RUNNER=process for isolation)",
         }
 
     # --- control -------------------------------------------------------
@@ -146,7 +188,14 @@ class EngineSupervisor:
         if account.get("is_enabled") is False:  # pragma: no cover - defensive
             raise SupervisorError("the account is disabled", code="ACCOUNT_DISABLED")
 
-        self.service.claim(engine_id, interval_seconds=self._default_interval)
+        if self.process_mode:
+            return self._start_process(engine_id, engine, account, mode)
+
+        self.service.claim(
+            engine_id,
+            interval_seconds=self._default_interval,
+            min_interval=self._min_interval,
+        )
         self.service.transition(
             engine_id, EngineState.STARTING, desired=EngineState.RUNNING, touch_started=True
         )
@@ -160,6 +209,12 @@ class EngineSupervisor:
                 desired=EngineState.STOPPED,
                 error=f"startup failed: {type(exc).__name__}: {exc}",
                 release_owner=True,
+            )
+            notifications.notify_async(
+                "engine_error",
+                f"Engine failed to start: {exc}",
+                account=account.get("name") or "",
+                engine=engine_id[:8],
             )
             logger.exception(
                 "Engine startup failed",
@@ -187,6 +242,13 @@ class EngineSupervisor:
             "Engine started",
             extra={"event": "engine_started", "engine": engine_id, "mode": mode},
         )
+        notifications.notify_async(
+            "engine_started",
+            f"Engine started for {account.get('name') or engine_id}",
+            account=account.get("name") or "",
+            engine=engine_id[:8],
+            mode=mode,
+        )
         return {
             **self.service.get(engine_id),
             "startup": startup,
@@ -194,6 +256,8 @@ class EngineSupervisor:
 
     def pause_engine(self, engine_id: str, *, reason: str = "operator") -> dict[str, Any]:
         engine = self.service.get(engine_id)
+        if self.process_mode:
+            return self._pause_process(engine, reason=reason)
         if engine["state"] != EngineState.RUNNING:
             raise SupervisorError(
                 f"only a RUNNING engine can be paused (it is {engine['state']})",
@@ -210,10 +274,25 @@ class EngineSupervisor:
             "Engine paused",
             extra={"event": "engine_paused", "engine": engine_id, "reason": reason},
         )
+        notifications.notify_async(
+            "engine_paused",
+            f"Engine paused: {reason}",
+            account=(engine.get("account") or {}).get("name", ""),
+            engine=engine_id[:8],
+        )
         return self.service.get(engine_id)
 
     def resume_engine(self, engine_id: str) -> dict[str, Any]:
         engine = self.service.get(engine_id)
+        if self.process_mode:
+            if engine["state"] != EngineState.PAUSED:
+                raise SupervisorError(
+                    f"only a PAUSED engine can be resumed (it is {engine['state']})",
+                    code="ENGINE_NOT_PAUSED",
+                )
+            return self._start_process(
+                engine_id, engine, engine.get("account") or {}, "resume"
+            )
         if engine["state"] != EngineState.PAUSED:
             raise SupervisorError(
                 f"only a PAUSED engine can be resumed (it is {engine['state']})",
@@ -241,6 +320,8 @@ class EngineSupervisor:
 
     def stop_engine(self, engine_id: str, *, reason: str = "operator") -> dict[str, Any]:
         engine = self.service.get(engine_id)
+        if self.process_mode:
+            return self._stop_process(engine, reason=reason)
         if engine["state"] == EngineState.STOPPED and not self.live(engine_id):
             return engine
         if engine["state"] == EngineState.ERROR and not self.live(engine_id):
@@ -271,6 +352,12 @@ class EngineSupervisor:
             "Engine stopped",
             extra={"event": "engine_stopped", "engine": engine_id, "reason": reason},
         )
+        notifications.notify_async(
+            "engine_stopped",
+            f"Engine stopped ({reason}). Positions are untouched.",
+            account=(engine.get("account") or {}).get("name", ""),
+            engine=engine_id[:8],
+        )
         return self.service.get(engine_id)
 
     def restart_engine(self, engine_id: str) -> dict[str, Any]:
@@ -293,7 +380,7 @@ class EngineSupervisor:
             )
         stopped: list[str] = []
         with self._lock:
-            engine_ids = list(self._running)
+            engine_ids = sorted(set(self._running) | set(self._processes))
         for engine_id in engine_ids:
             try:
                 self.stop_engine(engine_id, reason=f"emergency stop: {reason}")
@@ -325,6 +412,12 @@ class EngineSupervisor:
     def reconcile_engine(self, engine_id: str) -> dict[str, Any]:
         """Re-reconcile the book without restarting the loop."""
 
+        if self.process_mode:
+            raise SupervisorError(
+                "the worker lives in its own process; restart the engine to "
+                "reconcile, or use the account's reconciliation endpoint",
+                code="ENGINE_PROCESS_MODE",
+            )
         worker = self._worker_for(engine_id)
         if worker is None:
             raise SupervisorError(
@@ -338,6 +431,12 @@ class EngineSupervisor:
     def run_once(self, engine_id: str) -> dict[str, Any]:
         """One tick, with containment: a failure marks the engine ERROR only."""
 
+        if self.process_mode:
+            raise SupervisorError(
+                "this deployment runs each engine as its own process, so the tick "
+                "happens there; see the engine's heartbeat and counters instead",
+                code="ENGINE_PROCESS_MODE",
+            )
         worker = self._worker_for(engine_id)
         if worker is None:
             raise SupervisorError(
@@ -356,6 +455,11 @@ class EngineSupervisor:
                 error=f"tick failed: {type(exc).__name__}: {exc}",
             )
             self._stop_thread(engine_id)
+            notifications.notify_async(
+                "engine_error",
+                f"Engine tick failed and the engine was stopped: {exc}",
+                engine=engine_id[:8],
+            )
             logger.exception(
                 "Engine tick failed; the engine is now ERROR",
                 extra={"event": "engine_tick_failed", "engine": engine_id},
@@ -365,7 +469,33 @@ class EngineSupervisor:
             ) from exc
 
     def _loop(self, engine_id: str, worker: Any, stop_event: threading.Event) -> None:
-        interval = max(10, int(self._interval_for(engine_id)))
+        interval = max(self._min_interval, int(self._interval_for(engine_id)))
+        try:
+            self._tick_until_stopped(engine_id, worker, stop_event, interval)
+        finally:
+            # The thread owns the worker while it runs: whatever ended the loop
+            # (stop, policy, failure) the broker session is closed here.  The
+            # worker is then dropped so a resume reconnects and reconciles
+            # instead of reusing a closed session.
+            try:
+                worker.shutdown()
+            except Exception:  # noqa: BLE001 - teardown is best effort
+                logger.debug(
+                    "Engine worker shutdown failed",
+                    extra={"event": "engine_shutdown_failed", "engine": engine_id},
+                )
+            with self._lock:
+                record = self._running.get(engine_id)
+                if record is not None and record.worker is worker:
+                    self._running.pop(engine_id, None)
+
+    def _tick_until_stopped(
+        self,
+        engine_id: str,
+        worker: Any,
+        stop_event: threading.Event,
+        interval: int,
+    ) -> None:
         while not stop_event.is_set():
             try:
                 result = worker.tick()
@@ -380,6 +510,11 @@ class EngineSupervisor:
                     desired=EngineState.STOPPED,
                     error=f"tick failed: {type(exc).__name__}: {exc}",
                 )
+                notifications.notify_async(
+                    "engine_error",
+                    f"Engine loop stopped after a failure: {exc}",
+                    engine=engine_id[:8],
+                )
                 logger.exception(
                     "Engine loop stopped after a failure",
                     extra={"event": "engine_loop_failed", "engine": engine_id},
@@ -391,7 +526,7 @@ class EngineSupervisor:
 
     def shutdown(self) -> None:
         with self._lock:
-            engine_ids = list(self._running)
+            engine_ids = sorted(set(self._running) | set(self._processes))
         for engine_id in engine_ids:
             try:
                 self.stop_engine(engine_id, reason="shutdown")
@@ -409,39 +544,190 @@ class EngineSupervisor:
         stands.  Releasing it is an explicit operator action.
         """
 
-        from app.execution.control import DatabaseExecutionControl
+        from app.engines.control import apply_policy_stop
 
-        code = str(stop.get("code") or "POLICY")
-        message = str(stop.get("message") or "")
-        detail = f"{code}: {message}"[:200]
-        try:
-            self.service.transition(
-                engine_id,
-                EngineState.PAUSED,
-                desired=EngineState.PAUSED,
-                pause_reason=detail,
-            )
-        except EngineTransitionError:
-            logger.warning(
-                "Policy fired but the engine could not be paused",
-                extra={"event": "policy_pause_refused", "engine": engine_id, "code": code},
-            )
-        try:
-            account_id = self.service.get(engine_id)["account_id"]
-            DatabaseExecutionControl().halt(f"account:{account_id}", detail)
-        except Exception:  # noqa: BLE001 - the pause already happened; report it
-            logger.exception(
-                "Policy could not persist the account halt",
-                extra={"event": "policy_halt_failed", "engine": engine_id, "code": code},
-            )
+        apply_policy_stop(self.service, engine_id, stop)
         with self._lock:
             record = self._running.get(engine_id)
             if record is not None:
                 record.stop.set()
-        logger.warning(
-            "Engine paused by a protective policy",
-            extra={"event": "engine_policy_pause", "engine": engine_id, "code": code},
+
+    # --- process mode ---------------------------------------------------
+    def _start_process(
+        self, engine_id: str, engine: dict, account: dict, mode: str
+    ) -> dict[str, Any]:
+        """Ask for RUNNING, then let the child claim and report for itself."""
+
+        with self._lock:
+            handle = self._processes.get(engine_id)
+        if handle is not None and self._process_runner.alive(handle):
+            raise SupervisorError(
+                "this engine already has a live process",
+                code="ENGINE_ALREADY_RUNNING",
+            )
+
+        current = engine["state"]
+        if current == EngineState.PAUSED:
+            self.service.transition(
+                engine_id, EngineState.STARTING, desired=EngineState.RUNNING
+            )
+        else:
+            self.service.transition(
+                engine_id,
+                EngineState.STARTING,
+                desired=EngineState.RUNNING,
+                touch_started=True,
+            )
+        # The child owns the record; the API process must not hold the claim.
+        self.service.clear_owner(engine_id)
+
+        try:
+            handle = self._process_runner.start(engine_id)
+        except Exception as exc:  # noqa: BLE001 - report, never leave STARTING
+            self.service.transition(
+                engine_id,
+                EngineState.ERROR,
+                desired=EngineState.STOPPED,
+                error=f"could not start the engine process: {type(exc).__name__}: {exc}",
+                release_owner=True,
+            )
+            notifications.notify_async(
+                "engine_error",
+                f"Engine process could not start: {exc}",
+                account=account.get("name") or "",
+                engine=engine_id[:8],
+            )
+            raise SupervisorError(
+                f"the engine process could not start: {exc}",
+                code="ENGINE_PROCESS_START_FAILED",
+            ) from exc
+
+        with self._lock:
+            self._processes[engine_id] = handle
+        watcher = self._thread_factory(
+            target=self._watch_process,
+            args=(engine_id, handle),
+            name=f"engine-watch-{engine_id[:8]}",
+            daemon=True,
         )
+        watcher.start()
+        notifications.notify_async(
+            "engine_started",
+            f"Engine started for {account.get('name') or engine_id} (own process)",
+            account=account.get("name") or "",
+            engine=engine_id[:8],
+            mode=mode,
+            pid=getattr(handle, "pid", None),
+        )
+        record = self.service.get(engine_id)
+        record["startup"] = {
+            "runner": "process",
+            "pid": getattr(handle, "pid", None),
+            "note": (
+                "the child reconciles the book and reports its own heartbeat; "
+                "watch ticks and heartbeat_at rather than this response"
+            ),
+        }
+        return record
+
+    def _watch_process(self, engine_id: str, handle: ProcessHandle) -> None:
+        """A child that exits on its own is a failure unless we asked it to."""
+
+        try:
+            code = handle.wait()
+        except Exception:  # noqa: BLE001 - a broken handle is a dead engine
+            code = None
+        with self._lock:
+            if self._processes.get(engine_id) is handle:
+                self._processes.pop(engine_id, None)
+        try:
+            record = self.service.get(engine_id)
+        except EngineStateError:  # pragma: no cover - the record was removed
+            return
+        if (record["state"] or "").upper() in (EngineState.RUNNING, EngineState.STARTING):
+            self.service.transition(
+                engine_id,
+                EngineState.ERROR,
+                desired=EngineState.STOPPED,
+                error=f"engine process exited unexpectedly (code {code})",
+                release_owner=True,
+            )
+            notifications.notify_async(
+                "engine_error",
+                f"Engine process exited unexpectedly (code {code})",
+                engine=engine_id[:8],
+            )
+            logger.error(
+                "Engine process exited unexpectedly",
+                extra={
+                    "event": "engine_process_exited",
+                    "engine": engine_id,
+                    "code": code,
+                },
+            )
+
+    def _stop_process(self, engine: dict, *, reason: str) -> dict[str, Any]:
+        engine_id = engine["engine_id"]
+        if engine["state"] == EngineState.STOPPED and not self.live(engine_id):
+            return engine
+        try:
+            self.service.transition(
+                engine_id, EngineState.STOPPING, desired=EngineState.STOPPED
+            )
+        except EngineTransitionError:
+            pass
+        with self._lock:
+            handle = self._processes.pop(engine_id, None)
+        code = None
+        if handle is not None:
+            code = self._process_runner.stop(
+                handle, timeout=self._process_stop_seconds
+            )
+        self.service.release(engine_id, state=EngineState.STOPPED)
+        notifications.notify_async(
+            "engine_stopped",
+            f"Engine stopped ({reason}) in its own process. Positions are untouched.",
+            account=(engine.get("account") or {}).get("name", ""),
+            engine=engine_id[:8],
+        )
+        logger.info(
+            "Engine process stopped",
+            extra={
+                "event": "engine_process_stopped",
+                "engine": engine_id,
+                "reason": reason,
+                "exit_code": code,
+            },
+        )
+        return self.service.get(engine_id)
+
+    def _pause_process(self, engine: dict, *, reason: str) -> dict[str, Any]:
+        engine_id = engine["engine_id"]
+        if engine["state"] != EngineState.RUNNING:
+            raise SupervisorError(
+                f"only a RUNNING engine can be paused (it is {engine['state']})",
+                code="ENGINE_NOT_RUNNING",
+            )
+        # The intent is written first: even if the child is wedged, the record says
+        # PAUSED and a restart cannot resume it by accident.
+        self.service.transition(
+            engine_id,
+            EngineState.PAUSED,
+            desired=EngineState.PAUSED,
+            pause_reason=reason,
+        )
+        with self._lock:
+            handle = self._processes.pop(engine_id, None)
+        if handle is not None:
+            self._process_runner.stop(handle, timeout=self._process_stop_seconds)
+        self.service.release(engine_id, state=EngineState.PAUSED)
+        notifications.notify_async(
+            "engine_paused",
+            f"Engine paused: {reason}",
+            account=(engine.get("account") or {}).get("name", ""),
+            engine=engine_id[:8],
+        )
+        return self.service.get(engine_id)
 
     # --- helpers -------------------------------------------------------
     def _worker_for(self, engine_id: str) -> Any | None:

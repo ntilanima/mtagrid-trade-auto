@@ -134,8 +134,8 @@ refuses to boot on it.
 | M3 ✅ | MT5 Windows gateway: one terminal process per account, authenticated session API, per-account adapter, verification, market data, reconciliation, recovery, Windows service. |
 | M4 ✅ | Independent engines: one supervised worker per account, durable state machine, start/pause/resume/stop/restart/emergency stop, per-account risk context and submission, reconciliation before resuming, console controls. |
 | M5 ✅ | Advanced risk and execution management: sizing from the broker's own volume grid and pip value, notional exposure caps by symbol and currency leg, a durable per-account trading day (opening balance, equity high-water), protective policies that pause an engine and halt its account, and an account-scoped halt/release API. |
-| M6 | Complete Trading Command Center: real-time dashboard, orders, positions, analytics, Telegram. |
-| M7 | Production deployment and extended demo operation, with recovery and authorisation validation. |
+| M6 ✅ | Complete Trading Command Center: one durable snapshot (engines, accounts, orders, risk, activity), ledger analytics with unknowns excluded, account-level notification events with a no-send preview, and a Command Centre console page that opens no broker session. |
+| M7 ✅ | Production deployment: process-per-engine isolation, a readiness report shared by API/CLI/entrypoint, systemd and Compose artefacts gated on a preflight, and operator drills that prove recovery and the live trading refusal. |
 
 A milestone is complete only when its migrations run, its tests pass, its
 documentation is updated and its security implications are reviewed.

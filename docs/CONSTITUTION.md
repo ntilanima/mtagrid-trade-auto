@@ -123,6 +123,14 @@ This file describes *what must always remain true*.
 | Protective policies pause, never flatten | `app/engines/policies.py`, `app/engines/supervisor.py` | `tests/test_risk_policies.py`, `tests/test_engine_supervisor.py` |
 | Per-account halt scope | `app/execution/account_engine.py`, `app/risk/account_state.py` | `tests/test_risk_api.py`, `tests/test_account_engine.py` |
 | Loss limits measured from the day's opening balance | `app/risk/account_state.py` | `tests/test_account_daily_state.py` |
+| A dashboard never opens a broker session | `app/command_centre/service.py`, `app/execution/history.py` | `tests/test_command_centre.py` |
+| Unknown profit is never a zero | `app/analytics/ledger.py` | `tests/test_analytics_performance.py` |
+| Notifications are outbound-only and never affect trading | `app/observability/notifications.py` | `tests/test_notification_wiring.py` |
+| Checking the alert wiring cannot message a chat | `app/api/routes_command_centre.py` | `tests/test_command_centre.py` |
+| One engine cannot crash another | `app/engines/runner.py`, `app/engines/process.py` | `tests/test_engine_process_mode.py` |
+| A child refuses to trade without operator intent | `app/engines/runner.py` | `tests/test_engine_process_mode.py` |
+| Deployment readiness is measured, not claimed | `app/deployment/preflight.py`, `scripts/preflight.py` | `tests/test_deployment.py` |
+| Recovery and live refusal are drilled, not asserted | `scripts/drill_recovery.py`, `scripts/verify_authorisation.py` | run before each release |
 
 Amendments to this constitution require: the diff, the reason, the tests that
 still hold, and a note in `docs/ARCHITECTURE_AUDIT.md` under "Decision log".

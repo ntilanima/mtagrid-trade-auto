@@ -23,6 +23,7 @@ import {
   Lock,
   Menu,
   PieChart,
+  Radar,
   Radio,
   ScrollText,
   Settings as SettingsIcon,
@@ -37,6 +38,7 @@ import { routingLabel } from './lib/brokers.js';
 import { useApi } from './lib/hooks.js';
 import { logEvent } from './lib/sessionLog.js';
 
+import CommandCentre from './pages/CommandCentre.jsx';
 import Overview from './pages/Overview.jsx';
 import Intelligence from './pages/Intelligence.jsx';
 import LiveMarket from './pages/LiveMarket.jsx';
@@ -104,6 +106,7 @@ function accountsSummary(automation) {
 }
 
 const NAV_ITEMS = [
+  { id: 'command-centre', label: 'Command Centre', icon: Radar },
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'intelligence', label: 'Market Intelligence', icon: LineChart },
   { id: 'live-market', label: 'Live Market', icon: Activity },
@@ -124,7 +127,7 @@ const NAV_ITEMS = [
 ];
 
 export default function App() {
-  const [page, setPage] = useState('overview');
+  const [page, setPage] = useState('command-centre');
   //: Cross-page handoff ("open these signals for EURUSD H1"). Kept in one place
   //: so a page can preselect, and cleared when navigation carries no context.
   const [focus, setFocus] = useState(null);
@@ -189,6 +192,8 @@ export default function App() {
 
   const renderPage = () => {
     switch (page) {
+      case 'command-centre':
+        return <CommandCentre {...pageProps} />;
       case 'overview':
         return <Overview {...pageProps} />;
       case 'intelligence':

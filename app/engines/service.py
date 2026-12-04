@@ -160,7 +160,13 @@ class EngineService:
         finally:
             session.close()
 
-    def claim(self, engine_id: str, *, interval_seconds: int | None = None) -> dict[str, Any]:
+    def claim(
+        self,
+        engine_id: str,
+        *,
+        interval_seconds: int | None = None,
+        min_interval: int = 10,
+    ) -> dict[str, Any]:
         """Take ownership of an engine record for this process.
 
         A record owned by another live ``host:pid`` is refused: two processes
@@ -181,7 +187,9 @@ class EngineService:
                 )
             row.owner = self.owner
             if interval_seconds is not None:
-                row.interval_seconds = max(10, int(interval_seconds))
+                # A production floor of ten seconds; drills and the soak harness
+                # pass a lower one explicitly rather than editing the record.
+                row.interval_seconds = max(int(min_interval), int(interval_seconds))
             session.commit()
             return self._public(row)
         finally:
@@ -231,6 +239,23 @@ class EngineService:
                 row.owner = ""
             session.commit()
             return self._public(row)
+        finally:
+            session.close()
+
+    def clear_owner(self, engine_id: str) -> None:
+        """Release the owner without touching the state (process-mode start).
+
+        The API process asks for an engine, then the child claims it.  Clearing the
+        owner first is what lets the child claim a record the API just moved to
+        STARTING.
+        """
+
+        session = self._db()
+        try:
+            row = session.get(TradingEngineRecord, engine_id)
+            if row is not None:
+                row.owner = ""
+                session.commit()
         finally:
             session.close()
 

@@ -28,6 +28,7 @@ from typing import Any
 
 from app.broker.base import BrokerAdapter
 from app.broker.errors import BrokerError
+from app.observability import notifications
 from app.broker.models import (
     OrderRequest,
     OrderResult,
@@ -76,6 +77,16 @@ class ExecutionOutcome:
             "order": None if self.order_result is None else self.order_result.to_dict(),
             "exposure": self.exposure,
         }
+
+
+def status_label(result: OrderResult) -> str:
+    """Human wording for an order result, used in notification text."""
+
+    if result.status.value == "filled":
+        return f"filled {result.filled_volume or 0:.2f} lots"
+    if result.accepted:
+        return "accepted"
+    return f"not accepted ({result.code or 'no code'})"
 
 
 def deterministic_client_order_id(
@@ -167,6 +178,13 @@ class AccountExecutionEngine:
 
         halted = self._kill_switch_reason()
         if halted is not None:
+            notifications.notify_async(
+                "kill_switch",
+                f"An order for {signal.symbol} was refused by a halt",
+                account=self.account_id[:8],
+                symbol=signal.symbol,
+                reason=halted,
+            )
             return ExecutionOutcome(
                 status="blocked", code="KILL_SWITCH", message=halted
             )
@@ -261,6 +279,13 @@ class AccountExecutionEngine:
             "projection": projection,
         }
         if not projection["ok"]:
+            notifications.notify_async(
+                "exposure_blocked",
+                f"{signal.symbol} was refused by an exposure cap",
+                account=self.account_id[:8],
+                symbol=signal.symbol,
+                code=projection["code"],
+            )
             return ExecutionOutcome(
                 status="blocked",
                 code=projection["code"],
@@ -298,6 +323,13 @@ class AccountExecutionEngine:
                     )
                 )
             )
+            notifications.notify_async(
+                "order_rejected",
+                f"{signal.symbol} was rejected by the broker: {exc}",
+                account=self.account_id[:8],
+                symbol=signal.symbol,
+                code=getattr(exc, "code", type(exc).__name__),
+            )
             return ExecutionOutcome(
                 status="rejected",
                 code=getattr(exc, "code", type(exc).__name__),
@@ -308,6 +340,14 @@ class AccountExecutionEngine:
 
         self.store.update(entry.with_result(result))
         self.submissions += 1
+        notifications.notify_async(
+            "order_submitted",
+            f"{signal.symbol} {side.value.upper()} {decision.lots} lots: {status_label(result)}",
+            account=self.account_id[:8],
+            symbol=signal.symbol,
+            lots=decision.lots,
+            broker_order=result.broker_order_id,
+        )
         status = (
             "filled"
             if result.status.value == "filled"
