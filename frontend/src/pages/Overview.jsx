@@ -1,9 +1,17 @@
 /** Overview: one screen for the paper account plus the server's own health. */
 import { useMemo } from 'react';
-import { Activity, RefreshCw, ShieldCheck } from 'lucide-react';
+import { Activity, Lock, RefreshCw, ShieldCheck } from 'lucide-react';
 import { EquityArea, SignedBars } from '../components/charts.jsx';
 import { Badge, Button, Callout, Card, ErrorNote, Loading, SectionHeader, StatTile } from '../components/ui.jsx';
 import { endpoints } from '../lib/api.js';
+import {
+  BROKER_DISPLAY_NAMES,
+  ROUTABLE_BROKERS,
+  brokerStateLabel,
+  brokerStateTone,
+  describeBrokerPermission,
+  routingLabel,
+} from '../lib/brokers.js';
 import { useApi } from '../lib/hooks.js';
 import { money, pct, relativeAge, signedMoney, titleCase } from '../lib/format.js';
 
@@ -13,10 +21,99 @@ export default function Overview({ status, refreshStatus, navigate, notify }) {
   const trades = useApi(() => endpoints.paperTrades(250), []);
   const signals = useApi(() => endpoints.signals(8), []);
   const performance = useApi(() => endpoints.paperPerformance(), []);
+  //: The broker verdicts are not derivable from the paper account: an adapter
+  //: can be connected, unreachable or on the wrong account, and only these two
+  //: endpoints know which. They are polled, so a bridge that dies mid-session
+  //: shows up here instead of only on the Broker Connections page.
+  const brokerHealth = useApi(() => endpoints.brokerHealth(), [], { pollMs: 20000 });
+  const autotrader = useApi(() => endpoints.autotrader(), [], { pollMs: 20000 });
 
   const paper = account.data;
   const metrics = performance.data?.metrics || {};
   const closed = trades.data?.trades || [];
+
+  const execution = status?.execution || {};
+  const routing = execution.routing || brokerHealth.data?.routing || null;
+  const dualExecution = Boolean(execution.dual_execution);
+
+  /**
+   * One row per account this deployment can reach: MT5 demo, cTrader demo,
+   * paper and live. Nothing is inferred — a broker that is not connected
+   * reports no money, and the live row is a refusal, not a balance.
+   */
+  const accountRows = useMemo(() => {
+    const healthBrokers = brokerHealth.data?.brokers || {};
+    const snapshots = Object.fromEntries(
+      (autotrader.data?.brokers || []).map((item) => [item.name, item])
+    );
+
+    const rows = ROUTABLE_BROKERS.map((name) => {
+      const health = healthBrokers[name] || {};
+      const snapshot = snapshots[name] || {};
+      const brokerAccount = snapshot.account || null;
+      const state = health.state || (brokerHealth.error ? 'unavailable' : 'unknown');
+      const permission = describeBrokerPermission(
+        execution.brokers?.[name] || autotrader.data?.broker_permissions?.[name]
+      );
+      return {
+        key: name,
+        label: BROKER_DISPLAY_NAMES[name],
+        scope: health.simulated
+          ? 'simulated adapter — no broker contacted'
+          : `${health.environment || snapshot.environment || 'demo'} account`,
+        stateLabel: brokerStateLabel(state),
+        tone: brokerStateTone(state),
+        //: A simulated backend reports ``account_verified: true`` because its
+        //: account *is* demo — but nothing was verified with a broker, so the
+        //: cell says so instead of borrowing the demo verification's authority.
+        verified: Boolean(health.account_verified) && !health.simulated,
+        verifyLabel: health.simulated
+          ? 'no broker contacted'
+          : health.account_verified
+            ? 'demo verified'
+            : 'demo unverified',
+        orders: permission.label,
+        ordersTone: permission.effective ? 'warning' : 'neutral',
+        balance: brokerAccount ? money(brokerAccount.balance, brokerAccount.currency) : '—',
+        equity: brokerAccount ? money(brokerAccount.equity, brokerAccount.currency) : '—',
+        detail: health.detail || '',
+      };
+    });
+
+    rows.push({
+      key: 'paper',
+      label: 'Paper account',
+      scope: `${paper?.currency || 'USD'} · internal ledger, no broker order`,
+      stateLabel: paper ? 'SIMULATED' : 'UNAVAILABLE',
+      tone: paper ? 'warning' : 'danger',
+      verified: false,
+      verifyLabel: 'internal ledger only',
+      orders: 'SIMULATED FILLS',
+      ordersTone: 'neutral',
+      balance: paper ? money(paper.balance, paper.currency) : '—',
+      equity: paper ? money(paper.equity, paper.currency) : '—',
+      detail: '',
+    });
+
+    const liveAuthorised = Boolean(status?.live_trading?.authorised);
+    rows.push({
+      key: 'live',
+      label: 'Live account',
+      scope: `${execution.environment || 'demo'} environment · locked by policy`,
+      stateLabel: liveAuthorised ? 'AUTHORISED' : 'LOCKED',
+      tone: 'danger',
+      verified: false,
+      verifyLabel: '',
+      orders: 'REFUSED',
+      ordersTone: 'neutral',
+      balance: '—',
+      equity: '—',
+      detail: liveAuthorised
+        ? 'This build cannot place a live order; the adapters refuse a live account regardless of the setting.'
+        : 'No live order can be placed: this build has no live execution path and the adapters refuse a live account.',
+    });
+    return rows;
+  }, [status, brokerHealth.data, brokerHealth.error, autotrader.data, paper]);
 
   const equitySeries = useMemo(() => {
     if (!paper) return [];
@@ -56,9 +153,11 @@ export default function Overview({ status, refreshStatus, navigate, notify }) {
         right={
           <Button
             onClick={() => {
-              [account, positions, trades, signals, performance].forEach((item) => item.refresh());
+              [account, positions, trades, signals, performance, brokerHealth, autotrader].forEach((item) =>
+                item.refresh()
+              );
               refreshStatus();
-              notify('Refreshed account, positions, trades and status');
+              notify('Refreshed account, positions, trades, brokers and status');
             }}
           >
             <RefreshCw className="w-3.5 h-3.5" /> Refresh all
@@ -67,6 +166,86 @@ export default function Overview({ status, refreshStatus, navigate, notify }) {
       />
 
       <ErrorNote error={account.error || positions.error || trades.error} />
+
+      <Card className="p-4 space-y-3">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold">Trading accounts</h2>
+            <p className="text-xs text-zinc-400 max-w-2xl">
+              Every account this deployment can reach, and what each one may do. A broker row shows only money the
+              broker reported: an adapter that is not connected shows
+              <span className="font-mono"> — </span>
+              instead of a remembered balance.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Badge variant={routing === 'hybrid' ? 'purple' : 'neutral'}>
+              ROUTING: {routingLabel(routing).toUpperCase()}
+            </Badge>
+            <Badge variant={dualExecution ? 'warning' : 'neutral'}>
+              DUAL EXECUTION: {dualExecution ? 'ON' : 'OFF'}
+            </Badge>
+            <Button variant="secondary" onClick={() => navigate('brokers')}>
+              Broker connections
+            </Button>
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs text-left">
+            <thead className="text-[11px] uppercase text-zinc-400 border-b border-[#1E2230]">
+              <tr>
+                <th className="py-2 pr-3">Account</th>
+                <th className="py-2 px-2">State</th>
+                <th className="py-2 px-2">Orders</th>
+                <th className="py-2 px-2">Balance</th>
+                <th className="py-2 pl-2 text-right">Equity</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#181C28]">
+              {accountRows.map((row) => (
+                <tr key={row.key} className="hover:bg-[#151822]">
+                  <td className="py-2 pr-3">
+                    <div className="font-semibold flex items-center gap-1.5">
+                      {row.key === 'live' ? <Lock className="w-3 h-3 text-rose-300" /> : null}
+                      {row.label}
+                    </div>
+                    <div className="text-[10px] text-zinc-500 font-mono">{row.scope}</div>
+                  </td>
+                  <td className="py-2 px-2">
+                    <Badge variant={row.tone}>{row.stateLabel}</Badge>
+                    {row.verifyLabel ? (
+                      <div
+                        className={`text-[10px] font-mono mt-0.5 ${row.verified ? 'text-emerald-400/80' : 'text-zinc-500'}`}
+                      >
+                        {row.verifyLabel}
+                      </div>
+                    ) : null}
+                  </td>
+                  <td className="py-2 px-2">
+                    <Badge variant={row.ordersTone}>{row.orders}</Badge>
+                  </td>
+                  <td className="py-2 px-2 font-mono">{row.balance}</td>
+                  <td className="py-2 pl-2 text-right font-mono">{row.equity}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+
+        {accountRows.filter((row) => row.detail).map((row) => (
+          <p key={`detail-${row.key}`} className="text-[11px] text-amber-200/85">
+            <span className="text-zinc-400">{row.label}:</span> {row.detail}
+          </p>
+        ))}
+
+        {brokerHealth.error ? (
+          <p className="text-[11px] text-rose-300">
+            Broker health is unavailable ({brokerHealth.error.message || 'request failed'}), so the adapter states
+            above are not being refreshed. Treat any broker order capability as unknown until it answers.
+          </p>
+        ) : null}
+      </Card>
 
       {paper ? (
         <>

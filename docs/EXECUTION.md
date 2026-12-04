@@ -408,6 +408,39 @@ mode and says so; the control buttons are disabled rather than failing when
 clicked. Account numbers are masked, and no password, token or secret is ever in
 a response (a test asserts this).
 
+### Which accounts the console shows
+
+The Overview page carries one **Trading accounts** matrix with a row per account
+this deployment can reach, so an operator does not have to infer the account
+model from four different panels:
+
+| Row | Source | Answers |
+| --- | --- | --- |
+| MetaTrader 5 | `GET /api/autotrader/brokers/health` for `state`, `GET /api/autotrader` for money | is the adapter connected, is the account verified demo, may it receive orders |
+| cTrader | the same two endpoints | the same questions, independently answered |
+| Paper account | `/api/status.paper` and `/api/paper/*` | internal ledger, simulated fills only |
+| Live account | `/api/status.live_trading` | `LOCKED` and `REFUSED`; this build has no live path |
+
+Three rules keep it honest:
+
+1. **No broker money without a broker session.** `account` is `null` unless the
+   adapter is connected, so a broker row shows `—` rather than the last balance
+   the console happened to see.
+2. **`routed` is shown separately from `permitted`.** Under `BROKER_ROUTING=mt5_only`
+   cTrader is permitted-but-unrouted, and the badge says `NOT ROUTED` instead of
+   promising an order the engine would never send.
+3. **`hybrid` does not imply two orders.** The routing badge and
+   `DUAL EXECUTION: ON/OFF` are always displayed together, in the header, the
+   safety strip and on Broker Connections. The shell's subtitle reads the
+   routing from `/api/status.execution.routing`; the previous static
+   `hybrid FX` label was replaced because it claimed hybrid routing on a
+   deployment configured `mt5_only`.
+
+The safety strip's **Execution layer** cell names the brokers that would
+actually take an order (`ARMED · MT5+CTRADER`), or says `NO BROKER ROUTED` when
+the layer is enabled but routing, an approval or an adapter state leaves none —
+an enabled layer alone is not the same as a usable order path.
+
 ## Lifecycle log and the Execution Centre
 
 `execution_records` answers *"what is the state of this order now?"*. It cannot

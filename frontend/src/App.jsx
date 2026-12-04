@@ -33,6 +33,7 @@ import {
 import SafetyPanel from './components/SafetyPanel.jsx';
 import { Badge, Button, Card, Modal, inputClass } from './components/ui.jsx';
 import { api, endpoints, setApiKey, clearApiKey } from './lib/api.js';
+import { routingLabel } from './lib/brokers.js';
 import { useApi } from './lib/hooks.js';
 import { logEvent } from './lib/sessionLog.js';
 
@@ -178,7 +179,8 @@ export default function App() {
           <div className="min-w-0">
             <div className="text-sm font-semibold leading-none truncate">MtaaGrid Auto</div>
             <div className="text-[10px] text-zinc-500 font-mono mt-0.5 hidden sm:block">
-              {meta.data?.version ? `v${meta.data.version}` : 'operator console'} · hybrid FX
+              {meta.data?.version ? `v${meta.data.version}` : 'operator console'} ·{' '}
+              {routingLabel(status.data?.execution?.routing)}
             </div>
           </div>
           <div className="hidden md:flex items-center gap-1.5 ml-2">

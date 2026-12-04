@@ -7,6 +7,7 @@
  */
 import { AlertTriangle, Lock, RefreshCw, ShieldCheck } from 'lucide-react';
 import { Badge, Button, Card } from './ui.jsx';
+import { ROUTABLE_BROKERS, routingLabel } from '../lib/brokers.js';
 import { relativeAge, titleCase } from '../lib/format.js';
 
 function Cell({ label, value, tone = 'neutral', icon }) {
@@ -39,6 +40,18 @@ export default function SafetyPanel({ status, error, loading, onRefresh }) {
   const liveAuthorised = Boolean(live?.authorised);
   const authDisabled = security ? security.api_auth_enabled === false : false;
   const stale = market && market.synthetic === false && market.fresh === false;
+  //: "Armed" is not enough: the layer can be enabled while routing, an approval
+  //: or an adapter state leaves no broker able to take the order. Naming the
+  //: brokers that would actually receive one is the honest version of the cell.
+  const effectiveBrokers = ROUTABLE_BROKERS.filter(
+    (name) => execution?.brokers?.[name]?.effective
+  );
+  const layerValue = !execution?.layer_enabled
+    ? 'DISABLED'
+    : !execution?.permits_orders
+      ? 'REFUSED'
+      : `ARMED · ${effectiveBrokers.length ? effectiveBrokers.map((n) => n.toUpperCase()).join('+') : 'NO BROKER ROUTED'}`;
+  const routing = execution?.routing;
 
   return (
     <Card className="p-3.5 sm:p-4 border-violet-500/25 bg-gradient-to-r from-[#11131C] via-[#131420] to-[#11131A]">
@@ -76,8 +89,8 @@ export default function SafetyPanel({ status, error, loading, onRefresh }) {
           />
           <Cell
             label="Execution layer"
-            value={execution?.layer_enabled ? (execution?.permits_orders ? 'ARMED (DEMO)' : 'REFUSED') : 'DISABLED'}
-            tone={execution?.layer_enabled ? 'warning' : 'neutral'}
+            value={layerValue}
+            tone={execution?.layer_enabled ? (effectiveBrokers.length ? 'warning' : 'neutral') : 'neutral'}
           />
           <Cell
             label="Paper trading"
@@ -103,6 +116,10 @@ export default function SafetyPanel({ status, error, loading, onRefresh }) {
             {market?.synthetic ? ' · SIMULATED' : ''}
             {market?.latest_bar ? ` · newest ${market.timeframe} bar ${relativeAge(market.age_minutes)} old` : ''}
             {stale ? ' — STALE, ENTRIES BLOCKED' : ''}
+          </span>
+          <span className="text-zinc-600">|</span>
+          <span className={routing === 'hybrid' ? 'text-violet-300' : 'text-zinc-400'}>
+            ROUTING: {routingLabel(routing).toUpperCase()} · DUAL {execution?.dual_execution ? 'ON' : 'OFF'}
           </span>
           <span className="text-zinc-600">|</span>
           <span className="text-zinc-500">

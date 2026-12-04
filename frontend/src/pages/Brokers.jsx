@@ -10,28 +10,17 @@ import { Info, Lock, RefreshCw, ShieldCheck } from 'lucide-react';
 import { Badge, Button, Callout, Card, ErrorNote, Loading, SectionHeader } from '../components/ui.jsx';
 import { endpoints } from '../lib/api.js';
 import { useApi } from '../lib/hooks.js';
+import {
+  brokerStateLabel,
+  brokerStateTone,
+  describeBrokerPermission,
+  routingLabel,
+} from '../lib/brokers.js';
 import { money, timestamp } from '../lib/format.js';
 
 function valueOrUnavailable(value, formatter) {
   return value === null || value === undefined ? 'Unavailable' : formatter(value);
 }
-
-//: How each adapter state reads to an operator. "healthy" is only ever true
-//: for a connected adapter whose account the broker verified as demo.
-const BROKER_STATE_TONES = {
-  connected: 'success',
-  authenticated: 'warning',
-  simulated: 'warning',
-  disconnected: 'neutral',
-  not_configured: 'neutral',
-  unknown: 'warning',
-  bridge_unreachable: 'danger',
-  terminal_unavailable: 'danger',
-  not_authenticated: 'danger',
-  live_account_refused: 'danger',
-  account_mismatch: 'danger',
-  unavailable: 'danger',
-};
 
 function HealthRow({ label, value }) {
   return (
@@ -44,7 +33,7 @@ function HealthRow({ label, value }) {
 
 function BrokerStateCard({ name, health, error }) {
   const state = health?.state || (error ? 'unavailable' : 'unknown');
-  const tone = BROKER_STATE_TONES[state] || 'warning';
+  const tone = brokerStateTone(state);
   const simulated = Boolean(health?.simulated);
   return (
     <Card className="p-3.5 space-y-2">
@@ -57,7 +46,7 @@ function BrokerStateCard({ name, health, error }) {
               : 'reported by the adapter and the terminal/bridge'}
           </p>
         </div>
-        <Badge variant={tone}>{String(state).replace(/_/g, ' ').toUpperCase()}</Badge>
+        <Badge variant={tone}>{brokerStateLabel(state)}</Badge>
       </div>
       <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 text-[11px] font-mono">
         <HealthRow label="Connected" value={health?.connected ? 'yes' : 'no'} />
@@ -96,6 +85,10 @@ export default function Brokers({ notify }) {
   const provider = health.data || {};
   const account = ctrader.data || {};
   const connected = Boolean(account.verified && account.connected);
+  //: Routing is reported by the health probe and by the panel; either answer is
+  //: the same setting. Never inferred from "which brokers are configured".
+  const routing = executionHealth.data?.routing || data?.authorisation?.routing || null;
+  const dualExecution = Boolean(data?.authorisation?.dual_execution);
 
   const syncAccount = async () => {
     setBusy('sync');
@@ -152,6 +145,26 @@ export default function Brokers({ notify }) {
         same normalised intent onto MT5 or cTrader, and each adapter reports its own capability. Only demo/simulated
         execution is reachable in this build.
       </Callout>
+
+      <Card className="p-3 space-y-2">
+        <div className="flex flex-wrap items-center gap-2 text-[11px]">
+          <span className="uppercase tracking-wider text-zinc-400">Actual routing</span>
+          <Badge variant={routing === 'hybrid' ? 'purple' : 'neutral'}>{routingLabel(routing).toUpperCase()}</Badge>
+          <Badge variant={dualExecution ? 'warning' : 'neutral'}>
+            DUAL EXECUTION: {dualExecution ? 'ON' : 'OFF'}
+          </Badge>
+          <Badge variant={executionHealth.data?.layer_enabled ? 'warning' : 'neutral'}>
+            LAYER: {executionHealth.data?.layer_enabled ? 'ENABLED' : 'DISABLED'}
+          </Badge>
+        </div>
+        <p className="text-[11px] text-zinc-500">
+          {routing === 'hybrid'
+            ? dualExecution
+              ? 'Hybrid routing with dual execution on: one signal can open a position on both brokers, each with its own quote and idempotency key.'
+              : 'Hybrid routing with dual execution off: the primary platform receives the order and the second broker stays idle for that signal.'
+            : `Only ${routingLabel(routing)} receives orders. The other adapter is still reported below, because "reachable" and "routed" are different questions.`}
+        </p>
+      </Card>
 
       <div className="grid gap-3 sm:grid-cols-2">
         <BrokerStateCard
@@ -273,7 +286,7 @@ export default function Brokers({ notify }) {
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         {brokers.map((broker) => {
-          const permission = data?.broker_permissions?.[broker.name];
+          const permission = describeBrokerPermission(data?.broker_permissions?.[broker.name]);
           return (
             <Card key={broker.name} className="p-4 space-y-3">
               <div className="flex items-start justify-between gap-2">
@@ -292,17 +305,7 @@ export default function Brokers({ notify }) {
                 <div className="p-2.5 rounded bg-[#0B0D12] border border-[#1E2230]">
                   <div className="text-[10px] uppercase text-zinc-500">Orders permitted</div>
                   <div className="mt-1">
-                    <Badge
-                      variant={
-                        !permission?.routed ? 'neutral' : permission?.effective ? 'warning' : 'neutral'
-                      }
-                    >
-                      {!permission?.routed
-                        ? 'NOT ROUTED'
-                        : permission?.effective
-                          ? 'DEMO ONLY'
-                          : permission?.reason || 'NOT CONFIGURED'}
-                    </Badge>
+                    <Badge variant={permission.effective ? 'warning' : 'neutral'}>{permission.label}</Badge>
                   </div>
                 </div>
                 <div className="p-2.5 rounded bg-[#0B0D12] border border-[#1E2230]">
