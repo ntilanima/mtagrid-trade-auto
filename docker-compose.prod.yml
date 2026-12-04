@@ -1,23 +1,35 @@
 # Production-shaped deployment for a single Ubuntu VPS.
 #
+# This file belongs to Compose project `forex-autobot` and nothing else.  The
+# host also runs the MtaaGrid production stack (ports 3000/3001/3002, project
+# `mtaagrid`), which this deployment must never touch: different project name,
+# different network, different volume, different database names, a port range
+# nothing else uses, and no `docker system prune` in any script that touches it.
+#
 # Safety posture is unchanged and enforced by the application, not by this file:
 #   TRADING_MODE=paper, LIVE_TRADING_ENABLED=false, EXECUTION_ENABLED=false,
 #   MT5_SIMULATED=true, CTRADER_EXECUTION_ENABLED=false, HYBRID_DUAL_EXECUTION=false.
 # The API is published on the loopback interface only; a reverse proxy terminates
-# TLS (see deploy/nginx.conf).
+# TLS (see deploy/nginx/auto.mtaagrid.com.conf).
+name: forex-autobot
+
 services:
   db:
     image: postgres:16-alpine
     restart: unless-stopped
+    # Resources are provisional until the host is measured (scripts/audit_host.sh).
+    # They are set low on purpose: MtaaGrid has priority on this VPS.
+    mem_limit: 512m
+    # No published port: the database is reachable only on the project network.
     environment:
-      POSTGRES_DB: ${POSTGRES_DB:-mtaagrid}
-      POSTGRES_USER: ${POSTGRES_USER:-mtaagrid}
+      POSTGRES_DB: ${POSTGRES_DB:-forex}
+      POSTGRES_USER: ${POSTGRES_USER:-forex}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env.production}
     volumes:
-      - mtaagrid_pg:/var/lib/postgresql/data
+      - forex_pg:/var/lib/postgresql/data
       - ./backups:/backups
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-mtaagrid} -d ${POSTGRES_DB:-mtaagrid}"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-forex} -d ${POSTGRES_DB:-forex}"]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -31,6 +43,7 @@ services:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
+    mem_limit: 1024m
     depends_on:
       db:
         condition: service_healthy
@@ -40,9 +53,11 @@ services:
       APP_ENV: production
       # One child process per engine: a crash takes one account, not the API.
       ENGINE_RUNNER: process
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-mtaagrid}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-mtaagrid}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-forex}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-forex}
     ports:
-      - "127.0.0.1:8000:8000"
+      # 8010: chosen because 3000/3001/3002 belong to MtaaGrid and 8000 is the
+      # first port anyone reaches for. Loopback only; nginx is the front door.
+      - "127.0.0.1:8010:8000"
     # Migrate, then refuse to start unless the preflight report is clean.
     command: ["sh", "-c", "alembic upgrade head && python scripts/preflight.py && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1"]
     healthcheck:
@@ -64,8 +79,11 @@ services:
     networks: [internal]
 
 volumes:
-  mtaagrid_pg:
+  # Named after this project, never `mtaagrid_*`: an accidental volume reuse is
+  # how one deployment ends up reading another deployment's database.
+  forex_pg:
 
 networks:
   internal:
+    name: forex-internal
     driver: bridge
