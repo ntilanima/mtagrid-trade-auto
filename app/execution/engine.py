@@ -1619,7 +1619,12 @@ class ExecutionEngine:
         # The cached snapshot predates any close, so refresh the balance before
         # deriving the day's realised P&L from it.
         account = adapter.refresh_account()
-        return self.tracker.sync(broker, adapter.positions(), account)
+        return self.tracker.sync(
+            broker,
+            adapter.positions(),
+            account,
+            environment=adapter.environment.value,
+        )
 
     def reconcile(
         self,

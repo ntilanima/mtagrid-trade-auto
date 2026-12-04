@@ -492,6 +492,30 @@ with the acknowledgement phrase, a live-capable adapter, and a code change,
 because the adapters refuse a live account — rather than showing zeros, which
 would claim a live account is flat.
 
+### A broker equity curve, recorded rather than reconstructed
+
+The paper curve is derived: starting balance plus each closed paper trade. A
+broker curve cannot be derived that way, because a broker balance also moves for
+deposits, withdrawals, deals placed in the terminal by hand and corporate
+actions — none of which leave a row in `execution_records`. So broker equity is
+**recorded as it is observed**:
+
+* `broker_equity_snapshots` (migration 0009) holds one reading per account —
+  `broker`, `environment`, `captured_at`, `balance`, `equity`, `margin_used`.
+* `PositionTracker.sync()` writes one, throttled to
+  `EQUITY_SNAPSHOT_SECONDS` (60) and pruned to `EQUITY_SNAPSHOT_LIMIT` (500) per
+  account, so the table stays small and the curve stays legible.
+* `load_equity_series(broker, environment)` returns them oldest first, and
+  `/api/autotrader/performance` exposes them per scope as `equity_series`.
+
+Three limits are stated in the UI rather than papered over: the readings are
+per reconciliation and not a tick chart; an empty series means *nothing recorded
+yet* (the card says so instead of drawing a flat line at the current balance);
+and a locked scope shows no curve at all, because there is no session to observe.
+
+Every tile on a locked scope is `—`, including *Closed trades*: zero rows in this
+ledger means "none recorded here", not "the live account never traded".
+
 ## Lifecycle log and the Execution Centre
 
 `execution_records` answers *"what is the state of this order now?"*. It cannot

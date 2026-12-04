@@ -8,7 +8,7 @@ broker's own balance movement.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import create_engine
@@ -27,7 +27,7 @@ from app.db.database import Base
 from app.execution.authorisation import ExecutionAuthorisation
 from app.execution.engine import ExecutionEngine
 from app.execution.state import InMemoryExecutionStore
-from app.execution.tracker import PositionTracker
+from app.execution.tracker import PositionTracker, load_equity_series
 from app.strategies.base import TradeSignal
 
 BAR_TIME = datetime(2025, 6, 2, 10, tzinfo=timezone.utc)
@@ -333,3 +333,51 @@ def test_sync_refuses_a_broker_that_is_not_connected(tracker):
     with pytest.raises(Exception) as error:
         engine.sync("mt5")
     assert "not connected" in str(error.value)
+
+
+# --- observed equity readings --------------------------------------------
+
+
+def _series(tracker, broker: str = "mt5", environment: str = "demo"):
+    return load_equity_series(
+        broker,
+        environment,
+        session_factory=tracker._session_factory,
+    )
+
+
+def test_a_sync_records_the_equity_the_broker_reported(tracker):
+    """A broker equity curve needs readings: a deposit leaves no ledger row."""
+
+    tracker.sync("mt5", [], account(10_000, 10_120), now=OPENED)
+
+    series = _series(tracker)
+
+    assert len(series) == 1
+    assert series[0]["balance"] == 10_000.0
+    assert series[0]["equity"] == 10_120.0
+    assert series[0]["at"].startswith("2025-06-02")
+
+
+def test_readings_are_throttled_but_follow_the_account(tracker):
+    tracker.sync("mt5", [], account(10_000), now=OPENED)
+    # Inside the throttle window: a second call the same minute adds nothing.
+    tracker.sync("mt5", [], account(10_050), now=OPENED + timedelta(seconds=30))
+    assert len(_series(tracker)) == 1
+
+    tracker.sync("mt5", [], account(10_050), now=OPENED + timedelta(seconds=90))
+
+    series = _series(tracker)
+    assert [row["equity"] for row in series] == [10_000.0, 10_050.0]
+
+
+def test_a_live_reading_is_never_drawn_on_the_demo_curve(tracker):
+    tracker.sync("mt5", [], account(10_000), now=OPENED, environment="demo")
+    tracker.sync("mt5", [], account(500), now=OPENED, environment="live")
+
+    assert [row["equity"] for row in _series(tracker, environment="demo")] == [10_000.0]
+    assert [row["equity"] for row in _series(tracker, environment="live")] == [500.0]
+
+
+def test_an_account_with_no_readings_returns_an_empty_series(tracker):
+    assert _series(tracker, broker="ctrader") == []

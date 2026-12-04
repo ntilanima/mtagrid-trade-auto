@@ -47,7 +47,7 @@ from app.execution.engine import ExecutionEngine, ManagementRules
 from app.db.database import SessionLocal
 from app.execution.performance import summarise_realised
 from app.execution.state import DatabaseExecutionStore
-from app.execution.tracker import PositionTracker
+from app.execution.tracker import PositionTracker, load_equity_series
 from app.execution.validation import compare_paper_and_broker
 from app.market_data.instruments import get_instrument
 from app.observability import metrics
@@ -860,6 +860,30 @@ ACCOUNT_SCOPES: tuple[tuple[str, str | None, str | None], ...] = (
 BROKER_LABELS = {"mt5": "MT5", "ctrader": "cTrader"}
 
 
+def _equity_series(
+    broker: str, environment: str, limit: int = 120
+) -> list[dict]:
+    """Observed equity readings for one account, oldest first.
+
+    An unreadable table degrades to an empty series: the console then says no
+    readings exist yet, which is true, instead of failing the whole panel.
+    """
+
+    try:
+        return load_equity_series(broker, environment, limit=limit)
+    except Exception as exc:  # pragma: no cover - table may not exist yet
+        logger.warning(
+            "Equity snapshots unavailable",
+            extra={
+                "event": "equity_series_unavailable",
+                "broker": broker,
+                "environment": environment,
+                "reason": type(exc).__name__,
+            },
+        )
+        return []
+
+
 def _scope_realised(
     name: str, environment: str, *, active: bool, account: dict | None, day: dict
 ) -> tuple[dict, bool]:
@@ -990,6 +1014,10 @@ def broker_performance() -> dict:
                 [position.to_dict() for position in broker_positions] if active else []
             ),
             "open_risk": _broker_open_risk(broker_positions) if active else None,
+            #: Observed equity readings for this environment. Never reconstructed
+            #: from trades: a broker balance moves for reasons the ledger cannot
+            #: see. Empty means nothing recorded yet, not a flat account.
+            "equity_series": _equity_series(name, environment),
             "realised": realised,
         }
 

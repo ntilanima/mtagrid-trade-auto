@@ -22,16 +22,16 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.broker.models import AccountInfo, Position
 from app.config import Settings, settings
 from app.db.database import SessionLocal
-from app.db.models import BrokerDailyState, TrackedPosition
+from app.db.models import BrokerDailyState, BrokerEquitySnapshot, TrackedPosition
 from app.market_data.instruments import get_instrument
 from app.risk.sizing import quote_to_account_rate
 
@@ -39,11 +39,26 @@ __all__ = [
     "ClosedPosition",
     "PositionTracker",
     "SyncResult",
+    "load_equity_series",
 ]
 
 logger = logging.getLogger(__name__)
 
 VOLUME_EPSILON = 1e-9
+
+#: How often an equity reading is written, and how many are kept per account.
+#: Both are about a legible curve rather than precision: a reading every minute
+#: is enough to see a day, and 500 of them cover the recent past.
+EQUITY_SNAPSHOT_SECONDS = 60
+EQUITY_SNAPSHOT_LIMIT = 500
+
+
+def _utc(value: datetime) -> datetime:
+    """Treat a naive timestamp as UTC, which is how SQLite returns it."""
+
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
 
 
 @dataclass
@@ -102,6 +117,52 @@ class SyncResult:
         }
 
 
+def load_equity_series(
+    broker: str,
+    environment: str,
+    limit: int = 120,
+    session_factory: Any = None,
+) -> list[dict[str, Any]]:
+    """Recorded equity readings for one account, oldest first.
+
+    These are observations, not a reconstruction: each row is a balance and
+    equity the broker published during a reconciliation. That is the only
+    honest way to draw a broker curve, because a deposit or a deal placed in the
+    terminal moves the balance without leaving a row in the trade ledger.
+
+    An empty list means nothing has been recorded yet — the console says so
+    rather than drawing a flat line at the current balance.
+    """
+
+    session = (session_factory or SessionLocal)()
+    try:
+        rows = session.execute(
+            select(BrokerEquitySnapshot)
+            .where(
+                BrokerEquitySnapshot.broker == broker,
+                BrokerEquitySnapshot.environment == environment,
+            )
+            .order_by(BrokerEquitySnapshot.captured_at.desc())
+            .limit(max(1, limit))
+        ).scalars().all()
+        return [
+            {
+                "at": _utc(row.captured_at).isoformat(),
+                "label": _utc(row.captured_at).strftime("%d %H:%M"),
+                "equity": round(float(row.equity), 2),
+                "balance": round(float(row.balance), 2),
+                "margin_used": (
+                    None
+                    if row.margin_used is None
+                    else round(float(row.margin_used), 2)
+                ),
+            }
+            for row in reversed(rows)
+        ]
+    finally:
+        session.close()
+
+
 class PositionTracker:
     """Persists broker positions across reconciliations."""
 
@@ -117,12 +178,70 @@ class PositionTracker:
         return self._session_factory()
 
     # --- reconciliation ------------------------------------------------
+    def _record_equity(
+        self,
+        session: Session,
+        broker: str,
+        environment: str,
+        account: AccountInfo,
+        moment: datetime,
+    ) -> None:
+        """Write one equity reading, throttled, then prune the tail.
+
+        The row is evidence rather than calculation: the balance and equity the
+        broker published at ``moment``. Throttling keeps a day's curve legible
+        without a row per heartbeat; pruning keeps the table bounded.
+        """
+
+        last = session.execute(
+            select(BrokerEquitySnapshot)
+            .where(
+                BrokerEquitySnapshot.broker == broker,
+                BrokerEquitySnapshot.environment == environment,
+            )
+            .order_by(BrokerEquitySnapshot.captured_at.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        if last is not None:
+            elapsed = (moment - _utc(last.captured_at)).total_seconds()
+            if elapsed < EQUITY_SNAPSHOT_SECONDS:
+                return
+
+        session.add(
+            BrokerEquitySnapshot(
+                broker=broker,
+                environment=environment,
+                captured_at=moment,
+                balance=float(account.balance),
+                equity=float(account.equity),
+                margin_used=(
+                    None if account.margin_used is None else float(account.margin_used)
+                ),
+            )
+        )
+        session.flush()
+
+        stale = session.execute(
+            select(BrokerEquitySnapshot.id)
+            .where(
+                BrokerEquitySnapshot.broker == broker,
+                BrokerEquitySnapshot.environment == environment,
+            )
+            .order_by(BrokerEquitySnapshot.captured_at.desc())
+            .offset(EQUITY_SNAPSHOT_LIMIT)
+        ).scalars().all()
+        if stale:
+            session.execute(
+                delete(BrokerEquitySnapshot).where(BrokerEquitySnapshot.id.in_(stale))
+            )
+
     def sync(
         self,
         broker: str,
         positions: list[Position],
         account: AccountInfo,
         now: datetime | None = None,
+        environment: str = "demo",
     ) -> SyncResult:
         moment = now or datetime.now(timezone.utc)
         day = moment.date()
@@ -246,6 +365,10 @@ class PositionTracker:
                 float(account.equity),
             )
             daily.updated_at = moment
+            # A reading of what the broker reports right now. Without it there is
+            # no broker equity curve to draw: deposits and manual deals leave no
+            # trace in the trade ledger.
+            self._record_equity(session, broker, environment, account, moment)
             session.commit()
 
             return SyncResult(

@@ -354,6 +354,9 @@ def test_performance_offers_every_account_scope_without_connecting(client):
         assert scope["open_positions"] == []
         assert scope["realised"]["closed_positions"] == 0
         assert scope["realised"]["win_rate_pct"] is None
+        # Nothing has been observed yet, so there is no curve to draw -- an
+        # empty series is honest, a flat line at the balance would not be.
+        assert scope["equity_series"] == []
 
     # Live is a locked scope in this build, not a hidden one.
     for scope_id in ("ctrader_live", "mt5_live"):

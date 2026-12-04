@@ -357,6 +357,35 @@ class BrokerDailyState(Base):
     )
 
 
+class BrokerEquitySnapshot(Base):
+    """One *observed* equity reading for one account.
+
+    A broker balance moves for reasons this application never sees — deposits,
+    withdrawals, deals placed in the terminal by hand, corporate actions — so a
+    broker equity curve cannot be rebuilt from closed trades the way the paper
+    curve is. It has to be recorded as it is observed, and that is exactly what
+    this row is: a reading, not an inference.
+    """
+
+    __tablename__ = "broker_equity_snapshots"
+    __table_args__ = (
+        Index("ix_broker_equity_lookup", "broker", "environment", "captured_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    broker: Mapped[str] = mapped_column(String(16), index=True)
+    #: demo or live. Kept on the row so a demo reading can never be drawn on a
+    #: live account's curve.
+    environment: Mapped[str] = mapped_column(String(8), default="demo")
+    captured_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, index=True
+    )
+    balance: Mapped[float] = mapped_column(Float, default=0.0)
+    equity: Mapped[float] = mapped_column(Float, default=0.0)
+    #: ``None`` when the broker did not publish free/used margin.
+    margin_used: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+
 class ExecutionControl(Base):
     """Durable kill switch and daily trade counter.
 

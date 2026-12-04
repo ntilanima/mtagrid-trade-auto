@@ -257,70 +257,49 @@ function PaperPanel({ status, navigate }) {
 
 
 /**
- * A scope that exists in the model but cannot be reached.
+ * Why a scope cannot be shown, in place of numbers — not in place of the panel.
  *
- * Rendered instead of an empty dashboard: a blank panel with zeroed tiles would
- * claim a live account is flat and unprofitable, when there is no live account
- * in this build at all. What it can show is the ledger check — the live scope
- * reads only rows recorded in live mode, which is how we know it is really
- * separate rather than merely hidden.
+ * The same tiles and charts render below with em dashes, so a live account is
+ * structurally present and visibly empty rather than silently missing. What is
+ * offered here is the ledger check: the live scope reads only rows recorded in
+ * live mode, which is how we know the split is real rather than cosmetic.
  */
-function LockedScope({ scope, health }) {
+function LockedNotice({ scope }) {
   const realised = scope?.realised || {};
   const environment = scope?.environment || 'live';
+  const count = realised.closed_positions ?? 0;
   return (
-    <div className="space-y-4">
-      <PanelHeader
-        title={`${scope?.label || 'Account'} · locked`}
-        subtitle="This scope is part of the account model, so it is reported — as a refusal. No balance, equity or performance is invented for it."
-        badges={
-          <>
-            <Badge variant="danger">
-              <Lock className="w-3 h-3" /> {String(scope?.reason || 'LOCKED').replace(/_/g, ' ')}
-            </Badge>
-            <Badge variant="neutral">{environment.toUpperCase()}</Badge>
-            <Badge variant={scope?.routed ? 'warning' : 'neutral'}>
-              {scope?.routed ? 'ROUTED' : 'NOT ROUTED'}
-            </Badge>
-          </>
-        }
-      />
-
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-        <StatTile label="Balance" value="—" sub="no live session" />
-        <StatTile label="Equity" value="—" sub="no live session" />
-        <StatTile label="Open risk" value="—" sub="no live session" />
-        <StatTile label="Closed trades" value={realised.closed_positions ?? 0} sub="live-mode rows only" />
-      </div>
-
-      <Card className="p-4 space-y-2">
-        <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-300">
-          What would have to change
+    <Card className="p-4 space-y-2 border-rose-500/30 bg-rose-500/5">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <Badge variant="danger">
+          <Lock className="w-3 h-3" /> {String(scope?.reason || 'LOCKED').replace(/_/g, ' ')}
+        </Badge>
+        <h3 className="text-xs font-semibold text-rose-100">
+          No {environment} account is reachable, so every figure below is unknown rather than zero.
         </h3>
-        <ul className="text-[11px] text-zinc-400 space-y-1 list-decimal list-inside">
-          <li>
-            <span className="font-mono">EXECUTION_ENVIRONMENT=live</span> and{' '}
-            <span className="font-mono">LIVE_TRADING_ACKNOWLEDGEMENT</span> set to the exact documented phrase.
-          </li>
-          <li>
-            A live-capable adapter for this broker: a logged-in live terminal for MT5, or a live cTrader
-            account with the orders scope approved.
-          </li>
-          <li>
-            A code change. This build refuses a live account at the adapter, and the risk limits the gate
-            enforces are demo-tuned.
-          </li>
-        </ul>
-        <p className="text-[11px] text-zinc-500">
-          Ledger check: this scope reads only rows recorded in{' '}
-          <span className="font-mono">{environment}</span> mode, which is why it holds{' '}
-          {realised.closed_positions ?? 0} closed position{realised.closed_positions === 1 ? '' : 's'}.
-          A demo result can never appear here.
-        </p>
-        {health?.detail ? <p className="text-[11px] text-zinc-500">{health.detail}</p> : null}
-        <p className="text-[11px] text-zinc-500">{LIVE_NOTE}</p>
-      </Card>
-    </div>
+      </div>
+      <ul className="text-[11px] text-zinc-400 space-y-1 list-decimal list-inside">
+        <li>
+          <span className="font-mono">EXECUTION_ENVIRONMENT=live</span> and{' '}
+          <span className="font-mono">LIVE_TRADING_ACKNOWLEDGEMENT</span> set to the exact documented
+          phrase.
+        </li>
+        <li>
+          A live-capable adapter for this broker: a logged-in live terminal for MT5, or a live cTrader
+          account with the orders scope approved.
+        </li>
+        <li>
+          A code change. This build refuses a live account at the adapter, and the risk limits the gate
+          enforces are demo-tuned.
+        </li>
+      </ul>
+      <p className="text-[11px] text-zinc-500">
+        Ledger check: this scope reads only rows recorded in{' '}
+        <span className="font-mono">{environment}</span> mode, which is why it holds {count} closed
+        position{count === 1 ? '' : 's'}. A demo result can never appear here.
+      </p>
+      <p className="text-[11px] text-zinc-500">{LIVE_NOTE}</p>
+    </Card>
   );
 }
 
@@ -334,10 +313,6 @@ function LockedScope({ scope, health }) {
  * last number seen.
  */
 function BrokerPanel({ scope, health, status }) {
-  if (scope && scope.available === false) {
-    return <LockedScope scope={scope} health={health} />;
-  }
-
   const name = scope?.broker || 'mt5';
   const environment = scope?.environment || 'demo';
   const account = scope?.account || null;
@@ -349,6 +324,11 @@ function BrokerPanel({ scope, health, status }) {
   const currency = account?.currency;
   const openPositions = scope?.open_positions || [];
   const openRisk = scope?.open_risk;
+  //: A scope that cannot be reached keeps the full layout: the tiles are the
+  //: same and every value is unknown. A shorter panel would read as "no such
+  //: account", and a zeroed one as "flat and unprofitable".
+  const locked = scope?.available === false;
+  const equitySeries = scope?.equity_series || [];
   const sample = Number(realised.reported_positions || 0);
 
   const winRate = ratioMetric(realised.win_rate_pct, sample);
@@ -364,7 +344,11 @@ function BrokerPanel({ scope, health, status }) {
     value: row.value,
   }));
 
-  const noSession = connected ? undefined : 'adapter not connected';
+  const noSession = connected
+    ? undefined
+    : locked
+      ? 'no live session'
+      : 'adapter not connected';
   const state = health?.state || (scope ? 'disconnected' : 'unknown');
 
   return (
@@ -372,9 +356,11 @@ function BrokerPanel({ scope, health, status }) {
       <PanelHeader
         title={`${scope?.label || BROKER_DISPLAY_NAMES[name]} account`}
         subtitle={
-          connected
-            ? 'Balance, equity and positions come from the adapter. Realised money comes from the execution ledger, using the amounts the broker reported for positions this application closed.'
-            : 'No broker session is open, so balance, equity and positions are unknown. The realised history below is still real: it is read from the ledger, which outlives the session.'
+          locked
+            ? `The ${environment} scope is part of the account model, so the full panel renders — with everything unknown. No balance, equity or performance is invented for an account this build cannot reach.`
+            : connected
+              ? 'Balance, equity and positions come from the adapter. Realised money comes from the execution ledger, using the amounts the broker reported for positions this application closed.'
+              : 'No broker session is open, so balance, equity and positions are unknown. The realised history below is still real: it is read from the ledger, which outlives the session.'
         }
         badges={
           <>
@@ -396,6 +382,8 @@ function BrokerPanel({ scope, health, status }) {
           </>
         }
       />
+
+      {locked ? <LockedNotice scope={scope} /> : null}
 
       {health?.detail ? <p className="text-[11px] text-zinc-400">{health.detail}</p> : null}
 
@@ -419,7 +407,7 @@ function BrokerPanel({ scope, health, status }) {
         <StatTile
           label="Open risk"
           value={connected && openRisk ? money(openRisk.amount, currency) : '—'}
-          sub={`${openPositions.length} position(s)`}
+          sub={locked ? 'no live session' : `${openPositions.length} position(s)`}
         />
         <StatTile
           label="Realised today"
@@ -427,7 +415,14 @@ function BrokerPanel({ scope, health, status }) {
           sub={daily.known ? `limit ${money(daily.limit, currency)}` : 'no reconciled baseline'}
           tone={daily.known && daily.realised_pnl < 0 ? 'negative' : 'neutral'}
         />
-        <StatTile label="Closed trades" value={realised.closed_positions ?? 0} />
+        {/* A locked scope cannot know how many live trades exist: zero rows in
+            this ledger means "none recorded here", not "the account never
+            traded", so the count is unknown rather than 0. */}
+        <StatTile
+          label="Closed trades"
+          value={locked ? '—' : realised.closed_positions ?? 0}
+          sub={locked ? 'no live session' : undefined}
+        />
         <StatTile
           label="Win rate"
           value={winRate != null ? pct(winRate) : '—'}
@@ -450,24 +445,63 @@ function BrokerPanel({ scope, health, status }) {
 
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        <Card className="lg:col-span-7 p-4">
+        <Card className="lg:col-span-6 p-4">
+          <div className="flex items-center justify-between mb-2">
+            <div>
+              <h2 className="text-sm font-semibold">Equity curve</h2>
+              <p className="text-xs text-zinc-400">
+                Recorded readings, one per reconciliation — the equity the broker published at that
+                moment. Not reconstructed from trades, because a deposit or a deal placed in the
+                terminal moves equity without leaving a ledger row.
+              </p>
+            </div>
+            <Badge variant="neutral">{String(environment).toUpperCase()}</Badge>
+          </div>
+          {equitySeries.length ? (
+            <EquityArea data={equitySeries} height={200} colour="#34D399" />
+          ) : (
+            <div className="h-48 grid place-items-center text-xs text-zinc-500 text-center px-4">
+              {locked
+                ? 'No live session, so no equity can be recorded for this scope.'
+                : 'No equity readings recorded yet. One is written per reconciliation, so the curve starts filling the next time the engine syncs this account.'}
+            </div>
+          )}
+        </Card>
+
+        <Card className="lg:col-span-6 p-4">
           <div className="flex items-center justify-between mb-2">
             <div>
               <h2 className="text-sm font-semibold">Cumulative realised P&amp;L</h2>
               <p className="text-xs text-zinc-400">
-                Ledger records only, in close order. This is not an account equity curve: deposits,
-                withdrawals and deals placed outside this application are not in it.
+                Ledger records only, in close order: the money the broker reported for positions this
+                application closed.
               </p>
             </div>
             <Badge variant="neutral">{String(name).toUpperCase()}</Badge>
           </div>
-          <EquityArea data={curve} height={210} colour="#38BDF8" />
+          {curve.length ? (
+            <EquityArea data={curve} height={200} colour="#38BDF8" />
+          ) : (
+            <div className="h-48 grid place-items-center text-xs text-zinc-500 text-center px-4">
+              {locked
+                ? 'No live session, so there is no realised history for this scope.'
+                : 'No closed position with a broker-reported result yet, so there is nothing to plot.'}
+            </div>
+          )}
         </Card>
 
-        <Card className="lg:col-span-5 p-4">
+        <Card className="lg:col-span-12 p-4">
           <h2 className="text-sm font-semibold mb-1">Realised P&amp;L by close date</h2>
           <p className="text-xs text-zinc-400 mb-2">Grouped by close date (UTC), from the ledger.</p>
-          <SignedBars data={dailyBars} height={200} />
+          {dailyBars.length ? (
+            <SignedBars data={dailyBars} height={160} />
+          ) : (
+            <div className="h-40 grid place-items-center text-xs text-zinc-500 text-center px-4">
+              {locked
+                ? 'No live session, so no daily realised P&L exists for this scope.'
+                : 'No realised P&L to chart: no closed position has a broker-reported result.'}
+            </div>
+          )}
         </Card>
       </div>
 
@@ -526,7 +560,11 @@ function BrokerPanel({ scope, health, status }) {
               {!openPositions.length ? (
                 <tr>
                   <td colSpan="7" className="py-6 text-center text-zinc-500 font-sans">
-                    {connected ? 'No open positions at this broker.' : 'No broker session, so no positions can be read.'}
+                    {locked
+                      ? 'No live session, so no positions can be read.'
+                      : connected
+                        ? 'No open positions at this broker.'
+                        : 'No broker session, so no positions can be read.'}
                   </td>
                 </tr>
               ) : null}
@@ -551,7 +589,9 @@ function BrokerPanel({ scope, health, status }) {
             reported commission or swap, so {realised.costs_incomplete === 1 ? 'its' : 'their'} net is profit only.
           </p>
         ) : null}
-        {!connected ? <p className="text-[11px] text-zinc-500">{LIVE_NOTE}</p> : null}
+        {!connected && !locked ? (
+          <p className="text-[11px] text-zinc-500">{LIVE_NOTE}</p>
+        ) : null}
       </div>
     </div>
   );

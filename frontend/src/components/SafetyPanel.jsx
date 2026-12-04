@@ -10,7 +10,7 @@ import { Badge, Button, Card } from './ui.jsx';
 import { ROUTABLE_BROKERS, routingLabel } from '../lib/brokers.js';
 import { relativeAge, titleCase } from '../lib/format.js';
 
-function Cell({ label, value, tone = 'neutral', icon }) {
+function Cell({ label, value, tone = 'neutral', icon, title }) {
   const toneClass = {
     neutral: 'text-zinc-300 border-[#222636]',
     danger: 'text-rose-300 border-rose-500/30',
@@ -19,7 +19,10 @@ function Cell({ label, value, tone = 'neutral', icon }) {
     violet: 'text-violet-300 border-violet-500/30',
   }[tone];
   return (
-    <div className={`px-2.5 py-1.5 rounded bg-[#0B0D12] border flex items-center justify-between gap-1.5 ${toneClass}`}>
+    <div
+      className={`px-2.5 py-1.5 rounded bg-[#0B0D12] border flex items-center justify-between gap-1.5 ${toneClass}`}
+      title={title}
+    >
       <span className="text-zinc-400">{label}</span>
       <span className="font-mono font-semibold inline-flex items-center gap-1">
         {icon}
@@ -74,13 +77,13 @@ export default function SafetyPanel({ status, error, loading, onRefresh }) {
           </div>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-2 text-[11px] min-w-0">
+        <div className="grid grid-cols-2 sm:grid-cols-2 xl:grid-cols-4 gap-2 text-[11px] min-w-0">
           <Cell
             label="Environment"
-            value={titleCase(status?.environment || '—').toUpperCase()}
+            value={`${titleCase(status?.environment || '—').toUpperCase()} · ${(status?.trading_mode || '—').toUpperCase()}`}
             tone={status?.environment === 'production' ? 'violet' : 'neutral'}
+            title="Deployment environment and the trading mode it enforces"
           />
-          <Cell label="Research mode" value={(status?.trading_mode || '—').toUpperCase()} tone="success" />
           <Cell
             label="Live trading"
             value={liveAuthorised ? 'AUTHORISED' : 'LOCKED'}
@@ -91,11 +94,6 @@ export default function SafetyPanel({ status, error, loading, onRefresh }) {
             label="Execution layer"
             value={layerValue}
             tone={execution?.layer_enabled ? (effectiveBrokers.length ? 'warning' : 'neutral') : 'neutral'}
-          />
-          <Cell
-            label="Paper trading"
-            value={unavailable ? 'UNKNOWN' : 'AVAILABLE'}
-            tone={unavailable ? 'warning' : 'success'}
           />
           <Cell
             label="Kill switch"
@@ -122,8 +120,11 @@ export default function SafetyPanel({ status, error, loading, onRefresh }) {
             ROUTING: {routingLabel(routing).toUpperCase()} · DUAL {execution?.dual_execution ? 'ON' : 'OFF'}
           </span>
           <span className="text-zinc-600">|</span>
-          <span className="text-zinc-500">
-            RISK: {status?.risk_policy ? `${status.risk_policy.risk_per_trade_pct}% / trade · ${status.risk_policy.daily_loss_limit_pct}% daily · ${status.risk_policy.max_drawdown_pct}% max DD` : 'unknown'}
+          <span
+            className="text-zinc-500"
+            title={status?.risk_policy ? `${status.risk_policy.risk_per_trade_pct}% per trade, ${status.risk_policy.daily_loss_limit_pct}% daily loss limit, ${status.risk_policy.max_drawdown_pct}% maximum drawdown` : 'risk policy unavailable'}
+          >
+            RISK {status?.risk_policy ? `${status.risk_policy.risk_per_trade_pct} / ${status.risk_policy.daily_loss_limit_pct} / ${status.risk_policy.max_drawdown_pct}%` : '—'}
           </span>
         </div>
         <Button variant="secondary" onClick={onRefresh} disabled={loading}>
