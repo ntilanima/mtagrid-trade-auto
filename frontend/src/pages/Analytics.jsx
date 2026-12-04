@@ -4,7 +4,7 @@ import { EquityArea, SignedBars } from '../components/charts.jsx';
 import { Badge, Callout, Card, ErrorNote, Loading, SectionHeader, StatTile } from '../components/ui.jsx';
 import { endpoints } from '../lib/api.js';
 import { useApi } from '../lib/hooks.js';
-import { money, pct, signedMoney } from '../lib/format.js';
+import { money, pct, ratioMetric, signedMoney } from '../lib/format.js';
 
 export default function Analytics() {
   const report = useApi(() => endpoints.performanceReport(), []);
@@ -15,6 +15,9 @@ export default function Analytics() {
   const paper = account.data;
   const metrics = performance.data?.metrics || {};
   const closed = trades.data?.trades || [];
+  //: Same rule as the Overview: a ratio over an empty ledger is "--", not 0.00%.
+  const totalTrades = Number(metrics.total_trades ?? closed.length ?? 0);
+  const winRate = ratioMetric(metrics.win_rate_pct, totalTrades);
 
   const bySymbol = useMemo(() => {
     const map = new Map();
@@ -51,12 +54,33 @@ export default function Analytics() {
       {(report.loading && !report.data) || (performance.loading && !performance.data) ? <Loading /> : null}
 
       <div className="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-8 gap-2.5">
-        <StatTile label="Paper balance" value={money(paper?.balance ?? 0, paper?.currency)} />
-        <StatTile label="Paper equity" value={money(paper?.equity ?? 0, paper?.currency)} tone="accent" />
-        <StatTile label="Closed trades" value={metrics.total_trades ?? 0} />
-        <StatTile label="Win rate" value={metrics.win_rate_pct != null ? pct(metrics.win_rate_pct) : '—'} />
-        <StatTile label="Profit factor" value={metrics.profit_factor ?? '—'} />
-        <StatTile label="Expectancy" value={metrics.expectancy ?? '—'} />
+        <StatTile
+          label="Paper balance"
+          value={paper ? money(paper.balance, paper.currency) : '—'}
+          sub={paper ? paper.currency : 'account unavailable'}
+        />
+        <StatTile
+          label="Paper equity"
+          value={paper ? money(paper.equity, paper.currency) : '—'}
+          sub={paper ? undefined : 'account unavailable'}
+          tone="accent"
+        />
+        <StatTile label="Closed trades" value={metrics.total_trades ?? closed.length} />
+        <StatTile
+          label="Win rate"
+          value={winRate != null ? pct(winRate) : '—'}
+          sub={winRate == null ? 'no closed trades' : undefined}
+        />
+        <StatTile
+          label="Profit factor"
+          value={metrics.profit_factor ?? '—'}
+          sub={metrics.profit_factor == null ? 'no closed trades' : undefined}
+        />
+        <StatTile
+          label="Expectancy"
+          value={totalTrades ? (metrics.expectancy ?? '—') : '—'}
+          sub={totalTrades ? undefined : 'no closed trades'}
+        />
         <StatTile label="Signals stored" value={report.data?.signals?.total ?? '—'} sub={`${report.data?.signals?.approved ?? 0} approved`} />
         <StatTile label="Backtests stored" value={report.data?.backtests?.total ?? '—'} />
       </div>

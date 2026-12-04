@@ -40,6 +40,13 @@ as code, not as documentation promises.
 11. **Budget before size.** Position sizing budgets the spread and the round-trip
     commission as part of the trade risk, so a stopped-out trade cannot lose more than
     `equity * RISK_PER_TRADE_PCT`. A trade that cannot fit is refused, not opened.
+12. **Paper figures are never presented as account figures.** The console labels the
+    paper block and the header balance explicitly (`PAPER`, `SIMULATED · NOT A BROKER
+    ACCOUNT`), and no view adds a paper balance to a broker balance. A performance
+    ratio is `—` until closed trades exist: `compute_metrics()` answers `0.0` for win
+    rate and drawdown on an empty ledger, which would read as a measured `0.00%`, so
+    the console renders an em dash with the reason instead
+    (`frontend/src/lib/format.js:ratioMetric`).
 
 ## Threat model
 

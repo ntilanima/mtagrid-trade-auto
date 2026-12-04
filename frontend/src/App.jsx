@@ -193,9 +193,19 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-2">
-          <div className="hidden sm:flex items-center gap-2 px-2.5 py-1 rounded-lg bg-[#131620] border border-[#252A3C] text-[11px] font-mono">
+          <div
+            className="hidden sm:flex items-center gap-2 px-2.5 py-1 rounded-lg bg-[#131620] border border-[#252A3C] text-[11px] font-mono"
+            title="Paper account balance (simulated). No broker account balance is included."
+          >
             <Wallet className="w-3.5 h-3.5 text-violet-300" />
-            {wallet ? `${wallet.balance.toLocaleString('en-US', { maximumFractionDigits: 2 })} ${wallet.currency}` : '—'}
+            {wallet ? (
+              <>
+                <span className="text-[10px] uppercase text-amber-300/80">paper</span>
+                {`${wallet.balance.toLocaleString('en-US', { maximumFractionDigits: 2 })} ${wallet.currency}`}
+              </>
+            ) : (
+              '—'
+            )}
           </div>
           <button
             type="button"

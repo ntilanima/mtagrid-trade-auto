@@ -76,3 +76,18 @@ export function toneForNumber(value) {
   if (value === null || value === undefined || Number.isNaN(Number(value))) return 'neutral';
   return Number(value) > 0 ? 'positive' : Number(value) < 0 ? 'negative' : 'neutral';
 }
+
+/**
+ * A performance ratio is undefined before there are trades.
+ *
+ * ``compute_metrics`` answers ``0.0`` for win rate and drawdown on an empty
+ * trade list, which is arithmetically defensible and operationally a lie:
+ * ``0.00%`` reads as a measured result, while ``profit_factor`` next to it
+ * correctly says ``—``. This returns ``null`` so every caller renders the same
+ * em dash and can explain why.
+ */
+export function ratioMetric(value, totalTrades) {
+  if (!totalTrades) return null;
+  if (value === null || value === undefined || Number.isNaN(Number(value))) return null;
+  return Number(value);
+}

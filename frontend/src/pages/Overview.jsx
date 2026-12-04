@@ -13,7 +13,7 @@ import {
   routingLabel,
 } from '../lib/brokers.js';
 import { useApi } from '../lib/hooks.js';
-import { money, pct, relativeAge, signedMoney, titleCase } from '../lib/format.js';
+import { money, pct, ratioMetric, relativeAge, signedMoney, titleCase } from '../lib/format.js';
 
 export default function Overview({ status, refreshStatus, navigate, notify }) {
   const account = useApi(() => endpoints.paperAccount(), []);
@@ -31,6 +31,14 @@ export default function Overview({ status, refreshStatus, navigate, notify }) {
   const paper = account.data;
   const metrics = performance.data?.metrics || {};
   const closed = trades.data?.trades || [];
+
+  //: Ratios need trades before they mean anything. ``compute_metrics`` returns
+  //: 0.0 for win rate and drawdown on an empty ledger, which the tiles rendered
+  //: as a measured "0.00%" beside a profit factor of "—".
+  const totalTrades = Number(metrics.total_trades ?? closed.length ?? 0);
+  const winRate = ratioMetric(metrics.win_rate_pct, totalTrades);
+  const profitFactor = ratioMetric(metrics.profit_factor, totalTrades);
+  const maxDrawdown = ratioMetric(metrics.max_drawdown_pct, totalTrades);
 
   const execution = status?.execution || {};
   const routing = execution.routing || brokerHealth.data?.routing || null;
@@ -249,15 +257,42 @@ export default function Overview({ status, refreshStatus, navigate, notify }) {
 
       {paper ? (
         <>
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold">Paper account</h2>
+              <p className="text-xs text-zinc-400 max-w-2xl">
+                Simulated fills in {paper.currency}, settled by the internal ledger. No broker balance is mixed in:
+                those are reported in <span className="font-mono">Trading accounts</span> above, and this block never
+                adds them together.
+              </p>
+            </div>
+            <Badge variant="warning">SIMULATED · NOT A BROKER ACCOUNT</Badge>
+          </div>
+
           <div className="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-8 gap-2.5">
-            <StatTile label="Balance" value={money(paper.balance, paper.currency)} sub={paper.currency} />
-            <StatTile label="Equity" value={money(paper.equity, paper.currency)} tone="accent" />
+            <StatTile label="Paper balance" value={money(paper.balance, paper.currency)} sub={paper.currency} />
+            <StatTile label="Paper equity" value={money(paper.equity, paper.currency)} tone="accent" />
             <StatTile label="Open risk" value={money(paper.open_risk, paper.currency)} sub={`${paper.open_positions} position(s)`} />
             <StatTile label="Risk / trade" value={money(paper.risk_budget_per_trade, paper.currency)} sub={`${paper.risk_per_trade_pct ?? status?.risk_policy?.risk_per_trade_pct ?? '—'}% of equity`} />
-            <StatTile label="Trades (all)" value={metrics.total_trades ?? closed.length} />
-            <StatTile label="Win rate" value={metrics.win_rate_pct != null ? pct(metrics.win_rate_pct) : '—'} tone="accent" />
-            <StatTile label="Profit factor" value={metrics.profit_factor ?? '—'} tone={(metrics.profit_factor || 0) >= 1 ? 'positive' : 'negative'} />
-            <StatTile label="Max drawdown" value={metrics.max_drawdown_pct != null ? pct(metrics.max_drawdown_pct) : '—'} tone="warning" />
+            <StatTile label="Closed trades" value={metrics.total_trades ?? closed.length} />
+            <StatTile
+              label="Win rate"
+              value={winRate != null ? pct(winRate) : '—'}
+              sub={winRate == null ? 'no closed trades' : undefined}
+              tone={winRate == null ? 'neutral' : 'accent'}
+            />
+            <StatTile
+              label="Profit factor"
+              value={profitFactor != null ? profitFactor : '—'}
+              sub={profitFactor == null ? 'no closed trades' : undefined}
+              tone={profitFactor == null ? 'neutral' : profitFactor >= 1 ? 'positive' : 'negative'}
+            />
+            <StatTile
+              label="Max drawdown"
+              value={maxDrawdown != null ? pct(maxDrawdown) : '—'}
+              sub={maxDrawdown == null ? 'no closed trades' : undefined}
+              tone={maxDrawdown == null ? 'neutral' : 'warning'}
+            />
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
