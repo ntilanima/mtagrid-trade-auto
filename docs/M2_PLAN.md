@@ -1,0 +1,91 @@
+# M2 — Complete cTrader integration (per account)
+
+**Goal.** Turn the cTrader integration from "one credential set in `.env`" into
+"any number of registered accounts, each with its own OAuth tokens, its own
+session, its own environment and its own observed snapshot" — without weakening
+a single execution gate.
+
+**Non-goals.** MT5 per-account sessions (M3), engine orchestration (M4), live
+account activation (locked in this build), order routing from a browser click.
+
+---
+
+## Delivered
+
+| Area | Implementation |
+| --- | --- |
+| OAuth 2.0 | `app/broker/ctrader_oauth.py` — documented authorisation URL, token endpoint, code exchange, single-use refresh, expiry handling, secret-free errors |
+| Token storage | Tokens are merged into the account's encrypted blob (`access_token`, `refresh_token`, `token_type`, `expires_at`), preserving the client identity |
+| Token refresh | `AccountService.refresh_access_token` + automatic refresh inside a session before it expires |
+| Per-account session | `app/broker/ctrader_session.py` — own credentials, host derived from the environment, read-only payload allow-list (11 types, no order message) |
+| Account discovery | `ProtoOAGetAccountsByAccessTokenReq` 2149 / 2150 (documented numbering) |
+| Account information | trader 2121, assets 2112, symbols 2114, symbol detail 2116 |
+| Market data | historical trendbars 2137 through the *account's* session, labelled `ctrader`, never synthetic |
+| Positions and orders | reconcile 2124, normalised to symbols, lots, protection state |
+| Realised history | deal list 2133 with the documented 7-day window |
+| Equity honesty | `balance + netUnrealizedPnL` only when every open position reports; otherwise `None` |
+| Reconciliation | broker positions versus tracked ids, with the ledger scope stated |
+| Verification | `app/accounts/verification.py` — real snapshot on success; `locked`/`unsupported`/`failed` otherwise |
+| Per-account execution | `app/broker/ctrader_account_execution.py` — Settings overlay carrying the account identity; every existing gate (layer, approval, demo-only) still applies |
+| Snapshot persistence | migration `0011`: `last_balance`, `last_equity`, `last_margin_used`, `last_snapshot_at`, `last_snapshot_note` + `account_id` on ledger tables |
+| APIs | `/api/ctrader/oauth/*`, `/api/accounts/{id}/{snapshot,discovery,symbols,candles,positions,deals,reconciliation}` |
+| Console | Account registry → *Broker session*: OAuth link, code exchange, token refresh, snapshot, symbols, discovery, reconciliation |
+| Tests | `test_ctrader_oauth.py` (13), `test_ctrader_session.py` (20), `test_account_verification.py` (10), `test_ctrader_account_execution.py` (6), `test_ctrader_oauth_api.py` (9) |
+
+---
+
+## Acceptance criteria and evidence
+
+| # | Criterion | Evidence |
+| --- | --- | --- |
+| 1 | OAuth URL and token calls match Spotware's documentation | `test_authorisation_url_carries_the_documented_parameters`, `test_exchange_code_uses_the_documented_grant_and_parses_tokens`; payload numbers taken from `ProtoOAPayloadType` in Spotware's published protobuf |
+| 2 | Tokens are never returned or logged | `test_manual_exchange_stores_tokens_without_returning_them`, `test_transport_failure_does_not_leak_the_secret_or_code`, `test_health_never_contains_a_token` |
+| 3 | A session authenticates as *its* account | `test_the_session_authenticates_the_account_not_the_deployment` (deployment token absent from every frame) |
+| 4 | Demo/live separation is structural | host from `host_for_environment`, live refused with `LIVE_ACCOUNT_LOCKED` before any connection |
+| 5 | No order can leave the read session | allow-list test: 2106/2110/2111/2108 refused before a frame is built |
+| 6 | Unknown is not zero | unreported P&L → equity `None`; `margin_free` always `None` (not published) |
+| 7 | Verification reflects reality | success persists balance/equity/leverage + capture time; failure keeps `verification_pending` and the code |
+| 8 | Per-account execution keeps every gate | disabled layer / unapproved app still refused; live account refused |
+| 9 | Migrations still run everywhere | `tests/test_migrations.py` asserts head `0011` and the new columns on SQLite; PostgreSQL DDL renders |
+| 10 | No regression | full suite: **771 passed** |
+
+### Verification commands
+
+```bash
+.venv/bin/python -m pytest                    # 771 passed
+.venv/bin/alembic upgrade head                # 0009 -> 0010 -> 0011
+DATABASE_URL='postgresql+psycopg://u:p@host/db' \
+  .venv/bin/alembic upgrade 0009:0011 --sql    # PostgreSQL DDL renders
+cd frontend && npm run build                  # ✓ built
+```
+
+---
+
+## What M2 does **not** prove
+
+* **No real broker session was opened while building this.** The tests use a
+  scripted proxy; the code paths, frames and parsers are exercised, but a live
+  demo handshake still needs the operator's application credentials. Use
+  `scripts/verify_ctrader.py` / `scripts/ctrader_demo_verify.py` and then the
+  console's *Authorisation link* → *Exchange code* → *Snapshot* flow against a
+  demo account, and record the result here before claiming it end to end.
+* Live accounts remain locked (`LIVE_TRADING_ENABLED` is a refused value), so a
+  verified live snapshot is not available in this build.
+* MT5 verification reports `ACCOUNT_SCOPED_SESSION_NOT_IMPLEMENTED` (M3).
+* Order submission stays on the existing, separately approved demo path; M2 adds
+  no HTTP order route and the read session cannot produce one.
+
+---
+
+## Security review note
+
+* Tokens and client secrets live only in the encrypted credential blob; OAuth
+  responses are reduced to `{present, token_type, expires_at}` before leaving
+  the server.
+* The authorisation flow binds a short-lived `state` to the account it was
+  started for, and a manual exchange exists so a restart is not a dead end.
+* Live credential writes still require the explicit risk acknowledgement.
+* New routes avoid `orders|execute|execution|live|funding`; the existing test
+  that scans the OpenAPI document for those segments still passes.
+* The per-account execution adapter copies the process settings rather than
+  mutating them, so two accounts cannot leak credentials into each other.

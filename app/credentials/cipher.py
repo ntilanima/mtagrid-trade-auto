@@ -72,6 +72,10 @@ CREDENTIAL_FIELDS: dict[str, tuple[str, ...]] = {
         "access_token",
         "refresh_token",
         "account_id",
+        # Token metadata, stored with the secret so a refresh is auditable and
+        # an expired token is never used silently.
+        "token_type",
+        "expires_at",
     ),
     "mt5": (
         "login",

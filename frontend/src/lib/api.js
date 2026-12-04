@@ -205,6 +205,32 @@ export const endpoints = {
   connections: () => api.get('/api/broker-connections'),
   createConnection: (payload) => api.post('/api/broker-connections', payload),
 
+  // --- per-account broker session (read-only) ----------------------------
+  accountSnapshot: (id) => api.get(`/api/accounts/${id}/snapshot`),
+  accountDiscovery: (id) => api.get(`/api/accounts/${id}/discovery`),
+  accountSymbols: (id, symbols) =>
+    api.get(
+      `/api/accounts/${id}/symbols${
+        symbols && symbols.length ? `?symbols=${encodeURIComponent(symbols.join(','))}` : ''
+      }`
+    ),
+  accountCandles: (id, symbol, timeframe = 'H1', count = 200) =>
+    api.get(
+      `/api/accounts/${id}/candles?symbol=${encodeURIComponent(symbol)}&timeframe=${timeframe}&count=${count}`
+    ),
+  accountPositions: (id) => api.get(`/api/accounts/${id}/positions`),
+  accountDeals: (id, days = 7) => api.get(`/api/accounts/${id}/deals?days=${days}`),
+  accountReconciliation: (id) => api.get(`/api/accounts/${id}/reconciliation`),
+
+  // --- cTrader OAuth ----------------------------------------------------
+  oauthStatus: () => api.get('/api/ctrader/oauth/status'),
+  oauthAuthorisation: (accountId, scope = 'trading') =>
+    api.get(`/api/ctrader/oauth/authorisation?account_id=${accountId}&scope=${scope}`),
+  oauthExchange: (accountId, code, verify = true) =>
+    api.post('/api/ctrader/oauth/token', { account_id: accountId, code, verify }),
+  oauthRefresh: (accountId) =>
+    api.post('/api/ctrader/oauth/refresh', { account_id: accountId }),
+
   // --- scoped configuration ---------------------------------------------
   configSections: () => api.get('/api/config/sections'),
   accountEffectiveConfig: (id) => api.get(`/api/config/accounts/${id}/effective`),

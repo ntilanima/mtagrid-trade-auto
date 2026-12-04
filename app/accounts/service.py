@@ -30,12 +30,18 @@ import logging
 import re
 import uuid
 from datetime import datetime, timezone
+from collections.abc import Callable
 from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.accounts.verification import (
+    AccountVerifier,
+    VerificationResult,
+    default_verifier_factory,
+)
 from app.config import LIVE_ACKNOWLEDGEMENT_PHRASE, Settings, settings
 from app.credentials import (
     CREDENTIAL_FIELDS,
@@ -223,11 +229,15 @@ class AccountService:
         *,
         config: Settings | None = None,
         cipher: CredentialCipher | None = None,
+        verifier_factory: Callable[[str], AccountVerifier | None] | None = None,
     ) -> None:
         self._session_factory = session_factory or SessionLocal
         self.config = config or settings
         self._store = SettingsStore(self._session_factory)
         self._cipher = cipher
+        #: Injected in tests; the default maps ctrader -> CTraderVerifier and
+        #: mt5 -> MT5Verifier (which refuses until M3).
+        self._verifier_factory = verifier_factory or default_verifier_factory
 
     # --- plumbing -----------------------------------------------------
     def _session(self) -> Session:
@@ -1172,108 +1182,277 @@ class AccountService:
         actor: str = "operator",
         owner_scope: str | None = None,
     ) -> dict:
-        """Say exactly what was verified — which, in M1, is only the secret storage.
+        """Open the account's own read-only broker session and read its snapshot.
 
-        A per-account broker session is M2 (cTrader) / M3 (MT5) work.  Until
-        then this method checks that the credentials exist and decrypt, records
-        that nothing was opened, and refuses to call the account verified.
+        The result is one of: ``verified`` (real broker data, with a capture
+        time), ``failed`` (authentication/transport/parse), ``unsupported``
+        (no per-account session exists for that broker yet, e.g. MT5 until M3)
+        or ``locked`` (a live account in this build).
         """
 
         scope = (owner_scope or self.config.owner_scope or "default").strip().lower()
         session = self._session()
         try:
             row = self._load_account(session, account_id, scope)
-            existing = session.execute(
+            credential = session.execute(
                 select(AccountCredential).where(AccountCredential.account_id == row.id)
             ).scalars().first()
-            broker, environment = row.broker, row.environment
-            fields = list(existing.fields or []) if existing else []
-            ciphertext = existing.ciphertext if existing else ""
-            capability = self._session_capability(row.broker)
-            if existing is not None:
-                row.verification_detail = (
-                    "credentials present; a per-account broker session is not "
-                    f"implemented until {capability['milestone']}"
-                )
-                session.commit()
+            account_view = {
+                "id": row.id,
+                "name": row.name,
+                "broker": row.broker,
+                "environment": row.environment,
+                "symbols": list(row.symbols or []),
+            }
+            ciphertext = credential.ciphertext if credential else ""
+            fields = list(credential.fields or []) if credential else []
         finally:
             session.close()
 
         if not ciphertext:
-            result = {
-                "account_id": account_id,
-                "broker": broker,
-                "environment": environment,
-                "attempted": False,
-                "verified": False,
-                "code": "CREDENTIALS_MISSING",
-                "detail": "No credentials are stored for this account.",
-            }
-            self._audit(
-                account_id, action="account.verify", actor=actor,
-                validation="unverified", detail="credentials missing",
+            result = VerificationResult(
+                broker=account_view["broker"],
+                environment=account_view["environment"],
+                verified=False,
+                code="CREDENTIALS_MISSING",
+                detail="No credentials are stored for this account.",
+                attempted=False,
             )
-            return result
+            self._apply_verification(account_id, scope, result, actor=actor)
+            return {
+                "account_id": account_id,
+                "credential_fields": fields,
+                **result.to_dict(),
+            }
 
-        decryptable = True
-        decryption_error = ""
         try:
-            self.cipher().decrypt(ciphertext)
+            credentials = self.cipher().decrypt(ciphertext)
         except CredentialError as exc:
-            decryptable = False
-            decryption_error = str(exc)
+            result = VerificationResult(
+                broker=account_view["broker"],
+                environment=account_view["environment"],
+                verified=False,
+                code=str(getattr(exc, "code", "CREDENTIAL_DECRYPT_FAILED")),
+                detail=str(exc),
+                attempted=True,
+            )
+            self._apply_verification(account_id, scope, result, actor=actor)
+            return {
+                "account_id": account_id,
+                "credential_fields": fields,
+                **result.to_dict(),
+            }
 
-        code = (
-            "ACCOUNT_SCOPED_SESSION_NOT_IMPLEMENTED"
-            if decryptable
-            else "CREDENTIAL_DECRYPT_FAILED"
-        )
-        detail = (
-            capability["detail"]
-            if decryptable
-            else decryption_error
-        )
-        result = {
+        verifier = self._verifier_factory(account_view["broker"])
+        if verifier is None:
+            result = VerificationResult(
+                broker=account_view["broker"],
+                environment=account_view["environment"],
+                verified=False,
+                code="UNSUPPORTED_BROKER",
+                detail=f"no verifier exists for {account_view['broker']!r}",
+                attempted=False,
+            )
+        else:
+            result = verifier.verify(account_view, credentials)
+
+        self._apply_verification(account_id, scope, result, actor=actor)
+        return {
             "account_id": account_id,
-            "broker": broker,
-            "environment": environment,
-            "attempted": False,
-            "verified": False,
-            "code": code,
-            "detail": detail,
             "credential_fields": fields,
-            "next_milestone": capability["milestone"],
-            "note": (
-                "No broker connection was opened and no account data is claimed. "
-                "A stored, decryptable secret is not a verified broker session."
-            ),
+            **result.to_dict(),
         }
+
+    def _apply_verification(
+        self,
+        account_id: str,
+        scope: str,
+        result: VerificationResult,
+        *,
+        actor: str,
+    ) -> None:
+        """Persist the outcome.  A snapshot is stored only when it was observed."""
+
+        session = self._session()
+        try:
+            row = session.get(TradingAccount, account_id)
+            if row is None or row.owner_scope != scope:  # pragma: no cover - guarded
+                return
+            snapshot = result.snapshot or {}
+            if result.verified and snapshot:
+                row.status = "verified"
+                row.last_verified_at = result.verified_at
+                row.verification_detail = result.detail[:240]
+                if snapshot.get("account_id"):
+                    row.account_number = str(snapshot["account_id"])[:64]
+                if snapshot.get("currency"):
+                    row.currency = str(snapshot["currency"]).upper()[:8]
+                leverage = snapshot.get("leverage")
+                if leverage:
+                    row.leverage = float(leverage)
+                row.last_balance = snapshot.get("balance")
+                row.last_equity = snapshot.get("equity")
+                row.last_margin_used = snapshot.get("margin_used")
+                row.last_snapshot_at = result.verified_at
+                row.last_snapshot_note = (
+                    f"{snapshot.get('broker') or row.broker} "
+                    f"{snapshot.get('environment') or row.environment} snapshot; "
+                    f"equity source: {snapshot.get('equity_source') or 'unknown'}"
+                )[:240]
+            else:
+                if row.status == "registered":
+                    row.status = "verification_pending"
+                row.verification_detail = (
+                    f"{result.code}: {result.detail}" if result.code else result.detail
+                )[:240]
+            session.commit()
+        finally:
+            session.close()
+
         self._audit(
             account_id,
             action="account.verify",
             actor=actor,
-            validation="unverified" if decryptable else "failed",
-            new={"code": code, "fields": fields},
+            new={
+                "status": result.status,
+                "code": result.code,
+                "snapshot": bool(result.snapshot),
+            },
+            validation="ok" if result.verified else "unverified",
+            detail=result.detail,
         )
-        return result
 
-    @staticmethod
-    def _session_capability(broker: str) -> dict:
-        if broker == "ctrader":
-            return {
-                "milestone": "M2",
-                "detail": (
-                    "Credentials are stored and readable. A per-account cTrader "
-                    "session (OAuth + account discovery) arrives in M2; until then "
-                    "no connection is opened and no balance is reported."
+    # --- credential merge (OAuth token refresh) -----------------------
+    def merge_credentials(
+        self,
+        account_id: str,
+        patch: dict[str, str],
+        *,
+        actor: str = "system",
+        owner_scope: str | None = None,
+    ) -> dict:
+        """Merge fields into the stored blob without touching the others.
+
+        Used by the OAuth refresh path: a new access/refresh token pair is
+        written, while the client id and secret stay exactly as they were.
+        """
+
+        if not isinstance(patch, dict) or not patch:
+            raise AccountValidationError("a credential merge needs at least one field")
+        scope = (owner_scope or self.config.owner_scope or "default").strip().lower()
+        cipher = self.cipher()
+        session = self._session()
+        try:
+            row = self._load_account(session, account_id, scope)
+            allowed = set(CREDENTIAL_FIELDS.get(row.broker, ()))
+            unknown = sorted({str(key).lower() for key in patch} - allowed)
+            if unknown:
+                raise AccountValidationError(
+                    f"unknown credential field(s) for {row.broker}: {', '.join(unknown)}",
+                    code="CREDENTIAL_FIELD_UNKNOWN",
+                )
+            credential = session.execute(
+                select(AccountCredential).where(AccountCredential.account_id == row.id)
+            ).scalars().first()
+            if credential is None:
+                raise AccountNotFound(
+                    "no credentials have been stored for this account",
+                    code="CREDENTIALS_MISSING",
+                )
+            current = cipher.decrypt(credential.ciphertext)
+            merged = {**current, **{str(k).lower(): str(v) for k, v in patch.items()}}
+            try:
+                token = cipher.encrypt(merged)
+            except CredentialError as exc:
+                raise AccountValidationError(str(exc), code=exc.code) from exc
+            fields = describe_fields(merged)
+            primary = next(
+                (
+                    key
+                    for key in ("password", "access_token", "client_secret", "refresh_token", "login")
+                    if key in merged
                 ),
-            }
+                fields[0] if fields else "",
+            )
+            credential.ciphertext = token
+            credential.fields = fields
+            credential.hint = mask_value(str(merged.get(primary, "")))
+            credential.updated_by = actor[:64]
+            credential.updated_at = _utc_now()
+            session.commit()
+            view = self._credential_view(credential)
+        finally:
+            session.close()
+
+        self._audit(
+            account_id,
+            action="credentials.merge",
+            actor=actor,
+            new={"fields": sorted(str(k).lower() for k in patch), "hint": view["hint"]},
+            detail="token metadata updated",
+        )
+        return {"account_id": account_id, "credentials": view}
+
+    def refresh_access_token(
+        self,
+        account_id: str,
+        *,
+        actor: str = "operator",
+        owner_scope: str | None = None,
+    ) -> dict:
+        """Refresh one account's cTrader access token, keeping its secret.
+
+        The provider invalidates the old refresh token on use, so the new pair
+        is merged into the same encrypted blob in one transaction.  No token
+        value is returned: only its shape and expiry.
+        """
+
+        from app.broker.ctrader_oauth import CTraderOAuth, OAuthError
+
+        scope = (owner_scope or self.config.owner_scope or "default").strip().lower()
+        credentials = self.get_credentials(account_id, owner_scope=scope)
+        refresh_token = (credentials.get("refresh_token") or "").strip()
+        if not refresh_token:
+            raise AccountValidationError(
+                "no refresh token is stored for this account; complete the OAuth "
+                "authorisation again",
+                code="REFRESH_TOKEN_MISSING",
+            )
+        client_id = (credentials.get("client_id") or self.config.ctrader_client_id or "").strip()
+        client_secret = (
+            credentials.get("client_secret")
+            or self.config.ctrader_client_secret.get_secret_value()
+        ).strip()
+        try:
+            oauth = CTraderOAuth(
+                client_id,
+                client_secret,
+                redirect_uri=self.config.ctrader_oauth_redirect_uri,
+            )
+            token = oauth.refresh(refresh_token)
+        except OAuthError as exc:
+            raise AccountValidationError(
+                str(exc), code=exc.code
+            ) from exc
+        except Exception as exc:  # noqa: BLE001 - configuration refusal
+            raise AccountValidationError(str(exc), code="OAUTH_CLIENT_NOT_CONFIGURED") from exc
+
+        self.merge_credentials(
+            account_id, token.to_credentials(), actor=actor, owner_scope=scope
+        )
+        self._audit(
+            account_id,
+            action="oauth.refresh",
+            actor=actor,
+            new={"expires_at": token.expires_at.isoformat()},
+            detail="access and refresh token replaced",
+        )
         return {
-            "milestone": "M3",
-            "detail": (
-                "Credentials are stored and readable. A per-account MT5 session on "
-                "the Windows gateway arrives in M3; until then no terminal is "
-                "contacted and no balance is reported."
+            "account_id": account_id,
+            "token": token.masked(),
+            "note": (
+                "The provider invalidated the previous refresh token. Both new "
+                "tokens are stored encrypted; neither is returned here."
             ),
         }
 
@@ -1536,6 +1715,13 @@ class AccountService:
             "credentials": cls._credential_view(credential),
             "last_verified_at": _iso(row.last_verified_at),
             "verification_detail": row.verification_detail,
+            # Observed money, with the time it was read. None means the broker
+            # did not publish it; the console shows an em dash, never a zero.
+            "last_balance": row.last_balance,
+            "last_equity": row.last_equity,
+            "last_margin_used": row.last_margin_used,
+            "last_snapshot_at": _iso(row.last_snapshot_at),
+            "last_snapshot_note": row.last_snapshot_note,
             "created_at": _iso(row.created_at),
             "updated_at": _iso(row.updated_at),
         }

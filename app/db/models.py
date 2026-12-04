@@ -224,6 +224,12 @@ class ExecutionRecord(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    #: The trading account this order belongs to. NULL on rows written before
+    #: accounts existed; the M4 engine writes it so reconciliation can be
+    #: scoped to one account rather than one broker.
+    account_id: Mapped[str | None] = mapped_column(
+        String(36), nullable=True, index=True
+    )
     client_order_id: Mapped[str] = mapped_column(String(64), index=True)
     broker: Mapped[str] = mapped_column(String(16), index=True)
     signal_id: Mapped[str] = mapped_column(String(64), default="")
@@ -275,6 +281,9 @@ class ExecutionEvent(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    account_id: Mapped[str | None] = mapped_column(
+        String(36), nullable=True, index=True
+    )
     client_order_id: Mapped[str] = mapped_column(String(64), index=True)
     broker: Mapped[str] = mapped_column(String(16), index=True)
     stage: Mapped[str] = mapped_column(String(20), index=True)
@@ -304,6 +313,9 @@ class TrackedPosition(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    account_id: Mapped[str | None] = mapped_column(
+        String(36), nullable=True, index=True
+    )
     broker: Mapped[str] = mapped_column(String(16), index=True)
     position_id: Mapped[str] = mapped_column(String(32), index=True)
     symbol: Mapped[str] = mapped_column(String(16), index=True)
@@ -573,6 +585,15 @@ class TradingAccount(Base):
         DateTime(timezone=True), nullable=True
     )
     verification_detail: Mapped[str] = mapped_column(String(240), default="")
+    #: Last money reading the broker actually published. NULL means "not
+    #: reported", which is a different fact from zero.
+    last_balance: Mapped[float | None] = mapped_column(Float, nullable=True)
+    last_equity: Mapped[float | None] = mapped_column(Float, nullable=True)
+    last_margin_used: Mapped[float | None] = mapped_column(Float, nullable=True)
+    last_snapshot_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_snapshot_note: Mapped[str] = mapped_column(String(240), default="")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utc_now
     )

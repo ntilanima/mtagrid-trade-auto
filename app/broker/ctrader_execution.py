@@ -164,8 +164,12 @@ class SimulatedCTraderExecutionBackend:
 
     def account(self) -> Mapping[str, Any]:
         self._require_connected()
+        # The configured id, so a per-account simulated session reports *that*
+        # account rather than a shared placeholder.
+        raw_id = str(self.config.ctrader_account_id or "").strip()
+        account_id = int(raw_id) if raw_id.isdigit() else 123456
         return {
-            "ctidTraderAccountId": 123456,
+            "ctidTraderAccountId": account_id,
             "balance": self.balance,
             "equity": self.balance,
             "currency": self.currency,

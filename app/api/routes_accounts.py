@@ -303,3 +303,111 @@ def read_engine(account_id: str) -> dict:
             },
         )
     return engine
+
+
+# --- per-account broker reads (read-only session) -------------------------
+#
+# These routes open a short-lived session as the account and read what the
+# broker published.  They cannot place, amend, close or cancel anything: the
+# session's payload allow-list has no order message in it.
+
+
+def _session_http(exc: Exception) -> HTTPException:
+    if isinstance(exc, AccountError):
+        return _http(exc)
+    return HTTPException(
+        status_code=409,
+        detail={"code": "SESSION_UNAVAILABLE", "message": str(exc)},
+    )
+
+
+@router.get("/{account_id}/snapshot")
+def account_snapshot(account_id: str) -> dict:
+    """The account's live snapshot from its own broker session."""
+
+    from app.accounts.session_service import AccountSessionService, SessionUnavailable
+
+    try:
+        return AccountSessionService().snapshot(account_id)
+    except (AccountError, SessionUnavailable) as exc:
+        raise _session_http(exc) from exc
+
+
+@router.get("/{account_id}/discovery")
+def account_discovery(account_id: str) -> dict:
+    """Accounts this token can trade (cTrader 2149/2150)."""
+
+    from app.accounts.session_service import AccountSessionService, SessionUnavailable
+
+    try:
+        return AccountSessionService().discover_accounts(account_id)
+    except (AccountError, SessionUnavailable) as exc:
+        raise _session_http(exc) from exc
+
+
+@router.get("/{account_id}/symbols")
+def account_symbols(account_id: str, symbols: str = "") -> dict:
+    """Broker symbol ids and volume specifications for this account."""
+
+    from app.accounts.session_service import AccountSessionService, SessionUnavailable
+
+    wanted = [item.strip().upper() for item in symbols.split(",") if item.strip()]
+    try:
+        return AccountSessionService().symbols(account_id, wanted or None)
+    except (AccountError, SessionUnavailable) as exc:
+        raise _session_http(exc) from exc
+
+
+@router.get("/{account_id}/candles")
+def account_candles(
+    account_id: str,
+    symbol: str,
+    timeframe: str = "H1",
+    count: int = 300,
+) -> dict:
+    """Historical candles read through this account's session."""
+
+    from app.accounts.session_service import AccountSessionService, SessionUnavailable
+
+    try:
+        return AccountSessionService().candles(
+            account_id, symbol, timeframe, max(1, min(int(count), 5000))
+        )
+    except (AccountError, SessionUnavailable) as exc:
+        raise _session_http(exc) from exc
+
+
+@router.get("/{account_id}/positions")
+def account_positions(account_id: str) -> dict:
+    """Open positions and pending orders, as reconcile reports them."""
+
+    from app.accounts.session_service import AccountSessionService, SessionUnavailable
+
+    try:
+        return AccountSessionService().positions(account_id)
+    except (AccountError, SessionUnavailable) as exc:
+        raise _session_http(exc) from exc
+
+
+@router.get("/{account_id}/deals")
+def account_deals(account_id: str, days: int = 7) -> dict:
+    """Realised deal history for this account."""
+
+    from app.accounts.session_service import AccountSessionService, SessionUnavailable
+
+    try:
+        return AccountSessionService().deals(account_id, days=max(1, min(int(days), 7)))
+    except (AccountError, SessionUnavailable) as exc:
+        raise _session_http(exc) from exc
+
+
+@router.get("/{account_id}/reconciliation")
+def account_reconciliation(account_id: str) -> dict:
+    """Broker positions versus locally tracked positions, and the scope used."""
+
+    from app.accounts.session_service import AccountSessionService, SessionUnavailable
+
+    try:
+        return AccountSessionService().reconciliation(account_id)
+    except (AccountError, SessionUnavailable) as exc:
+        raise _session_http(exc) from exc

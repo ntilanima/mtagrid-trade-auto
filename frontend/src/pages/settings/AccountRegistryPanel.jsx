@@ -347,6 +347,8 @@ function AccountDetail({ account, options, onChanged, notify }) {
 
       <CredentialForm account={account} options={options} onSaved={onChanged} notify={notify} />
 
+      <BrokerSessionPanel account={account} notify={notify} onChanged={onChanged} />
+
       <Card className="p-4 space-y-2">
         <h3 className="text-sm font-semibold">Retire this account</h3>
         <p className="text-[11px] text-zinc-400">
@@ -370,6 +372,289 @@ function AccountDetail({ account, options, onChanged, notify }) {
         </div>
       </Card>
     </div>
+  );
+}
+
+
+function moneyOrDash(value, currency) {
+  if (value === null || value === undefined) return '—';
+  return `${Number(value).toLocaleString('en-US', { maximumFractionDigits: 2 })}${currency ? ` ${currency}` : ''}`;
+}
+
+/** The account's own broker session: OAuth, snapshot, symbols, reconcile. */
+function BrokerSessionPanel({ account, notify, onChanged }) {
+  const [busy, setBusy] = useState(null);
+  const [error, setError] = useState(null);
+  const [status, setStatus] = useState(null);
+  const [link, setLink] = useState(null);
+  const [code, setCode] = useState('');
+  const [exchange, setExchange] = useState(null);
+  const [snapshot, setSnapshot] = useState(null);
+  const [discovery, setDiscovery] = useState(null);
+  const [symbols, setSymbols] = useState(null);
+  const [reconciliation, setReconciliation] = useState(null);
+
+  const loadStatus = async () => {
+    setBusy('status');
+    setError(null);
+    try {
+      setStatus(await endpoints.oauthStatus());
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const getLink = async () => {
+    setBusy('link');
+    setError(null);
+    try {
+      const result = await endpoints.oauthAuthorisation(account.id, 'trading');
+      setLink(result);
+      notify('Authorisation link created — open it, approve, then paste the code');
+      if (result.url) window.open(result.url, '_blank', 'noopener,noreferrer');
+    } catch (err) {
+      setError(err);
+      notify(err.message || 'Could not create the authorisation link', 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const sendCode = async () => {
+    if (!code.trim()) return;
+    setBusy('exchange');
+    setError(null);
+    try {
+      const result = await endpoints.oauthExchange(account.id, code.trim(), true);
+      setExchange(result);
+      setCode('');
+      notify(
+        result.verification?.verified
+          ? 'Tokens stored and the session verified'
+          : `Tokens stored; verification: ${result.verification?.code || 'not requested'}`,
+        result.verification?.verified ? 'info' : 'warning'
+      );
+      await onChanged();
+    } catch (err) {
+      setError(err);
+      notify(err.message || 'The code was refused', 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const refreshToken = async () => {
+    setBusy('refresh');
+    setError(null);
+    try {
+      const result = await endpoints.oauthRefresh(account.id);
+      setExchange({ token: result.token });
+      notify(`Token refreshed; expires ${result.token?.expires_at?.slice(0, 16) || 'unknown'}`);
+      await onChanged();
+    } catch (err) {
+      setError(err);
+      notify(err.message || 'Refresh failed', 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const run = async (kind, action, setter, label) => {
+    setBusy(kind);
+    setError(null);
+    try {
+      setter(await action());
+      notify(label);
+    } catch (err) {
+      setError(err);
+      notify(err.message || `${kind} failed`, 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <Card className="p-4 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-sm font-semibold">Broker session</h3>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Badge variant={account.status === 'verified' ? 'success' : 'warning'}>
+            {account.status === 'verified' ? 'VERIFIED' : 'NOT VERIFIED'}
+          </Badge>
+          <Badge variant="neutral">read-only</Badge>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] font-mono">
+        <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">
+          balance {moneyOrDash(account.last_balance, account.currency)}
+        </div>
+        <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">
+          equity {moneyOrDash(account.last_equity, account.currency)}
+        </div>
+        <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">
+          margin used {moneyOrDash(account.last_margin_used, account.currency)}
+        </div>
+        <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">
+          observed {account.last_snapshot_at ? timestamp(account.last_snapshot_at) : 'never'}
+        </div>
+      </div>
+      <p className="text-[11px] text-zinc-500">
+        {account.last_snapshot_note || account.verification_detail || 'No broker reading has been taken yet.'} A dash means the
+        broker did not publish the value; it is never filled in with zero.
+      </p>
+
+      {account.broker !== 'ctrader' ? (
+        <Callout tone="info" title="MT5 sessions arrive in M3">
+          An MT5 account needs a terminal session on the Windows gateway. Until that exists the server will not claim a
+          balance it has not read, and credential verification reports the milestone instead of a false success.
+        </Callout>
+      ) : (
+        <>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="secondary" onClick={loadStatus} disabled={busy === 'status'}>
+              <ShieldAlert className="w-3.5 h-3.5" /> {busy === 'status' ? 'Checking…' : 'OAuth status'}
+            </Button>
+            <Button variant="secondary" onClick={getLink} disabled={busy === 'link'}>
+              <KeyRound className="w-3.5 h-3.5" /> {busy === 'link' ? 'Creating…' : 'Authorisation link'}
+            </Button>
+            <Button
+              variant="secondary"
+              onClick={() => run('snapshot', () => endpoints.accountSnapshot(account.id), setSnapshot, 'Snapshot refreshed')}
+              disabled={busy === 'snapshot'}
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${busy === 'snapshot' ? 'animate-spin' : ''}`} /> Snapshot
+            </Button>
+            <Button
+              variant="ghost"
+              onClick={() => run('discovery', () => endpoints.accountDiscovery(account.id), setDiscovery, 'Account list read')}
+              disabled={busy === 'discovery'}
+            >
+              {busy === 'discovery' ? 'Reading…' : 'Discover accounts'}
+            </Button>
+            <Button
+              variant="ghost"
+              onClick={() => run('symbols', () => endpoints.accountSymbols(account.id, account.symbols), setSymbols, 'Symbols read')}
+              disabled={busy === 'symbols'}
+            >
+              {busy === 'symbols' ? 'Reading…' : 'Symbols'}
+            </Button>
+            <Button
+              variant="ghost"
+              onClick={() => run('reconcile', () => endpoints.accountReconciliation(account.id), setReconciliation, 'Reconciliation complete')}
+              disabled={busy === 'reconcile'}
+            >
+              {busy === 'reconcile' ? 'Comparing…' : 'Reconcile'}
+            </Button>
+            <Button variant="ghost" onClick={refreshToken} disabled={busy === 'refresh'}>
+              {busy === 'refresh' ? 'Refreshing…' : 'Refresh token'}
+            </Button>
+          </div>
+
+          {link ? (
+            <div className="space-y-2 p-2.5 rounded border border-[#252A3C] bg-[#0B0D12]">
+              <p className="text-[11px] text-zinc-400">
+                Open this link, approve access, then paste the returned <span className="font-mono">code</span> below within
+                about a minute. State <span className="font-mono">{link.state?.slice(0, 10)}…</span>
+              </p>
+              <a className="text-[11px] font-mono text-violet-300 break-all" href={link.url} target="_blank" rel="noreferrer">
+                {link.url}
+              </a>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  className={`${inputClass} flex-1 min-w-[14rem] font-mono`}
+                  value={code}
+                  onChange={(event) => setCode(event.target.value)}
+                  placeholder="paste the authorisation code"
+                />
+                <Button onClick={sendCode} disabled={busy === 'exchange' || !code.trim()}>
+                  {busy === 'exchange' ? 'Exchanging…' : 'Exchange code'}
+                </Button>
+              </div>
+            </div>
+          ) : null}
+
+          {status ? (
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] font-mono">
+              <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">
+                client id {status.client_id_configured ? 'configured' : 'missing'}
+              </div>
+              <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">
+                secret {status.client_secret_configured ? 'configured' : 'missing'}
+              </div>
+              <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">
+                redirect {status.redirect_uri_configured ? 'configured' : 'missing'}
+              </div>
+              <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">
+                pending flows {status.pending_flows}
+              </div>
+            </div>
+          ) : null}
+
+          {exchange ? (
+            <div className="p-2.5 rounded border border-[#252A3C] bg-[#0B0D12] text-[11px] font-mono text-zinc-300 space-y-1">
+              <div>token: {exchange.token ? `expires ${String(exchange.token.expires_at).slice(0, 16)}` : 'stored'}</div>
+              {exchange.verification ? (
+                <div>
+                  verification: {exchange.verification.status || 'unknown'} · {exchange.verification.code || exchange.verification.detail}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+        </>
+      )}
+
+      <ErrorNote error={error} />
+
+      {snapshot ? (
+        <div className="p-2.5 rounded border border-[#252A3C] bg-[#0B0D12] text-[11px] font-mono text-zinc-300 space-y-1">
+          <div>
+            {snapshot.account} · {snapshot.environment} · {snapshot.currency || 'currency unknown'}
+          </div>
+          <div>
+            balance {moneyOrDash(snapshot.balance, snapshot.currency)} · equity{' '}
+            {moneyOrDash(snapshot.equity, snapshot.currency)} ({snapshot.equity_source})
+          </div>
+          <div>
+            positions {snapshot.positions_count} · pending {snapshot.pending_orders_count} · symbols {snapshot.symbols_count ?? '—'}
+          </div>
+          {(snapshot.warnings || []).map((warning) => (
+            <div key={warning} className="text-amber-300">{warning}</div>
+          ))}
+        </div>
+      ) : null}
+
+      {discovery ? (
+        <div className="p-2.5 rounded border border-[#252A3C] bg-[#0B0D12] text-[11px] font-mono text-zinc-300 space-y-1">
+          <div>{discovery.discovered.length} account(s) on this token · registered match: {String(discovery.matches_registered)}</div>
+          {discovery.discovered.map((row) => (
+            <div key={row.account_id} className="text-zinc-400">
+              {row.account} · {row.environment}
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      {symbols ? (
+        <div className="p-2.5 rounded border border-[#252A3C] bg-[#0B0D12] text-[11px] font-mono text-zinc-300 space-y-1">
+          {symbols.symbols.map((row) => (
+            <div key={row.symbol} className={row.listed ? 'text-zinc-300' : 'text-amber-300'}>
+              {row.symbol}: {row.listed ? `id ${row.symbol_id} · ${row.digits ?? '—'} digits · lot ${row.lot_size_cents ?? '—'}` : row.detail}
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      {reconciliation ? (
+        <div className="p-2.5 rounded border border-[#252A3C] bg-[#0B0D12] text-[11px] font-mono text-zinc-300 space-y-1">
+          <div>clean: {String(reconciliation.clean)} · scope: {reconciliation.ledger_scope}</div>
+          <div>broker-only: {reconciliation.broker_only.length} · local-only: {reconciliation.local_only.length}</div>
+          <div>unprotected: {reconciliation.unprotected.length}</div>
+        </div>
+      ) : null}
+    </Card>
   );
 }
 

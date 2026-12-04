@@ -76,6 +76,15 @@ preceded this work.
   `LIVE_TRADING_ENABLED` is false; the UI reports the request, not a capability.
 * **Engines** — `POST /api/accounts/{id}/engine` registers the account's single
   engine (state `STOPPED`). Supervision arrives in M4.
+* **cTrader OAuth (M2)** — `GET /api/ctrader/oauth/authorisation` returns the
+documented authorisation URL plus a short-lived state; `POST /api/ctrader/oauth/token`
+exchanges the code, stores the encrypted token pair on *that* account and verifies the
+session; `POST /api/ctrader/oauth/refresh` rotates it. No token value is ever returned.
+* **Per-account reads (M2)** — `GET /api/accounts/{id}/snapshot|discovery|symbols|
+candles|positions|deals|reconciliation` open the account's own read-only session.
+The allow-list has no order message, `margin_free` stays unknown because
+`ProtoOATrader` does not publish it, and equity is only derived when every open
+position reports a P&L.
 * **Console** — Settings → *Account registry* and *Configuration centre*.
 
 Set the credential key before storing secrets:

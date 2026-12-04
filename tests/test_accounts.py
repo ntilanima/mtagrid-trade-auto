@@ -277,12 +277,16 @@ def test_verification_states_what_it_did_and_never_claims_a_session(clean_db):
     assert without["verified"] is False
     assert without["code"] == "CREDENTIALS_MISSING"
 
+    # A partial credential set cannot start a session.  Since M2 the refusal is
+    # specific about *which* field is missing; a complete set is exercised in
+    # tests/test_account_verification.py against a scripted broker session.
     service.set_credentials(account["id"], {"client_id": "a", "access_token": "b"})
     result = service.verify_connection(account["id"])
-    assert result["attempted"] is False
     assert result["verified"] is False
-    assert result["code"] == "ACCOUNT_SCOPED_SESSION_NOT_IMPLEMENTED"
-    assert result["next_milestone"] == "M2"
+    assert result["code"] == "CREDENTIALS_INCOMPLETE"
+    # The application identity may come from the deployment, but the account id
+    # must belong to the account itself, so that is always required here.
+    assert "account_id" in result["detail"]
     assert service.get_account(account["id"])["status"] != "verified"
 
 

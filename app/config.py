@@ -182,6 +182,10 @@ class Settings(BaseSettings):
     ctrader_is_demo: bool = True
     ctrader_api_approved: bool = False
     ctrader_host: str = "demo.ctraderapi.com"
+    #: The redirect URI registered for this application on the cTrader Open API
+    #: portal (https://openapi.ctrader.com/apps).  Required for the OAuth code
+    #: flow; it is not a secret.
+    ctrader_oauth_redirect_uri: str = ""
     ctrader_port: int = 5035
     # Wire format for the read-only session.  Spotware serves length-prefixed
     # Protobuf on 5035 and JSON over a WebSocket on 5036; JSON sent to the

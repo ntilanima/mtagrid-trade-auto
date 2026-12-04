@@ -505,3 +505,32 @@ The records surface at `GET /api/autotrader/trade-history?days=7` (add
 `include_raw=1` to see the broker's own message per deal), and
 `ExecutionEngine.close_position()` uses the same records to write the realised
 `profit`/`commission`/`swap` onto the ledger row after a close.
+
+## Per-account sessions (M2)
+
+M1 made accounts durable records. M2 gives each cTrader account its **own** OAuth
+tokens and its own read-only session, instead of one credential set in `.env`:
+
+* `app/broker/ctrader_oauth.py` — the documented authorisation URL
+  (`id.ctrader.com/my/settings/openapi/grantingaccess/`) and token endpoint
+  (`openapi.ctrader.com/apps/token`), code exchange and single-use refresh.
+* `app/broker/ctrader_session.py` — application auth → *this account's* auth →
+  trader/assets/symbols/trendbars/reconcile/deals. Its allow-list has **no order
+  message**, so the read path cannot place, amend, close or cancel anything.
+* `/api/ctrader/oauth/{status,authorisation,callback,token,refresh}` and
+  `/api/accounts/{id}/{snapshot,discovery,symbols,candles,positions,deals,reconciliation}`.
+* Verification (`POST /api/accounts/{id}/verification`) now opens that session and
+  stores the observed balance, equity, used margin and capture time. Equity is
+  `balance + netUnrealizedPnL` only when every open position reports one;
+  `ProtoOATrader` has no `marginFree`, so free margin stays `None`.
+* Discovery uses `ProtoOAGetAccountsByAccessTokenReq` **2149 / 2150** (the
+  numbering comes from Spotware's published `ProtoOAPayloadType`, where the enum
+  name is `PROTO_OA_GET_ACCOUNTS_BY_ACCESS_TOKEN_REQ`).
+* Execution for one account is built by `app/broker/ctrader_account_execution.py`,
+  which copies the deployment settings and injects the account's identity. Every
+  gate still applies: `CTRADER_EXECUTION_ENABLED`, `CTRADER_API_APPROVED`, demo
+  only, and the risk/idempotency/kill-switch layers above the adapter. M4 wires
+  one adapter per engine.
+
+See [M2_PLAN.md](M2_PLAN.md) for the tests and the explicit non-claims (no live
+account was exercised while building this).

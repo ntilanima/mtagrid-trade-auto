@@ -42,19 +42,35 @@ def test_alembic_upgrade_head_creates_the_m1_tables(tmp_path, monkeypatch):
             revision = connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
-        assert revision == "0010"
+        assert revision == "0011"
         columns = {col["name"] for col in inspect(engine).get_columns("trading_accounts")}
-        assert {"owner_scope", "environment", "live_trading_authorised"} <= columns
+        assert {
+            "owner_scope",
+            "environment",
+            "live_trading_authorised",
+            "last_balance",
+            "last_equity",
+            "last_margin_used",
+            "last_snapshot_at",
+        } <= columns
+        # The execution ledger gained the account dimension in M2.
+        for table in ("tracked_positions", "execution_records", "execution_events"):
+            names = {col["name"] for col in inspect(engine).get_columns(table)}
+            assert "account_id" in names, table
     finally:
         engine.dispose()
 
 
-def test_migration_chain_ends_at_the_m1_revision():
+def test_migration_chain_ends_at_the_latest_revision():
     from importlib import import_module
 
-    module = import_module("migrations.versions.0010_multi_account_foundation")
-    assert module.revision == "0010"
-    assert module.down_revision == "0009"
+    m1 = import_module("migrations.versions.0010_multi_account_foundation")
+    assert m1.revision == "0010"
+    assert m1.down_revision == "0009"
+
+    m2 = import_module("migrations.versions.0011_account_snapshots")
+    assert m2.revision == "0011"
+    assert m2.down_revision == "0010"
 
 
 def test_no_route_exposes_a_forbidden_path():

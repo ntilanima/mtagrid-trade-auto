@@ -292,3 +292,38 @@ verification commands. In short:
 7. Tests: encryption, accounts, registry, migrations; regression of the
    existing 653 tests.
 8. Documentation update and a security review note.
+
+---
+
+## 11. Post-M2 status (2026-12-04)
+
+This section records what changed after the audit above. It is append-only: the
+original findings stay for the record.
+
+| Gap | Status | Evidence |
+| --- | --- | --- |
+| G1 no account model | **Closed** | `trading_accounts`, `broker_connections`, `account_credentials`, `trading_engine_records` (M1) |
+| G2 credentials only in `.env` | **Closed** | Fernet encryption at rest, per-account blobs, write-only API, rotation support |
+| G3 one global configuration | **Closed** | `configuration_entries` + revisions with five scopes and provenance (M1) |
+| G4 no engine registry/supervisor | **Partially closed** | Durable one-engine-per-account registration (M1); supervision and workers remain M4 |
+| G5 no users/roles | **Unchanged by design** | `owner_scope` isolates data; M1.5 introduces real principals |
+| G6 no live authorisation workflow | **Partially closed** | Per-account request/record/revoke with actor + timestamp; activation refused by the deployment |
+| G7 no cross-currency analytics | Open | M6 (needs a rate source, not an assumption) |
+| G8 no Redis / worker health | Open | M4/M7 |
+| G9 migrations not exercised on PostgreSQL | **Partially closed** | Chain runs on SQLite in tests; PostgreSQL DDL rendered; `scripts/verify_postgres.py` ready for the operator |
+| cTrader OAuth missing | **Closed** | `app/broker/ctrader_oauth.py` + `/api/ctrader/oauth/*` |
+| cTrader single-account only | **Closed for reads and the execution seam** | `app/broker/ctrader_session.py`, `app/broker/ctrader_account_execution.py`; engine wiring is M4 |
+| MT5 single-terminal bridge | Open | M3 (multi-session gateway) |
+
+**New risks introduced and mitigated**
+
+1. *Token handling.* Tokens are now per account and refreshable. Mitigations:
+   encrypted storage, masked responses, no token in logs or URLs, single-use
+   refresh handled by merging the new pair atomically.
+2. *Session fan-out.* One session per account means more connections. Mitigated
+   by short-lived sessions per request, a per-session rate limiter, and the
+   existing retry/backoff policy; a pooled session manager belongs to M4 where
+   an engine owns its account's connection.
+3. *Authorisation state is process-local.* A restart loses pending OAuth flows.
+   Mitigated by documenting the manual code exchange, which is the supported
+   recovery path; a pending flow never grants anything on its own.
