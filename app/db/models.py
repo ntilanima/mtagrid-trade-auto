@@ -343,6 +343,45 @@ class TrackedPosition(Base):
     )
 
 
+class AccountDailyState(Base):
+    """One trading day of one account, from the account's own broker facts.
+
+    ``broker_daily_state`` is keyed by broker, which is fine for a single-account
+deployment and wrong for a platform: two cTrader accounts share a broker name but
+not a balance.  This table is the per-account equivalent, and it is the reason the
+loss limits can be exact across a day boundary.
+
+    ``opening_balance`` is captured on the first observation of the day and never
+    rewritten.  ``high_water_equity`` is the drawdown reference the broker does not
+    publish, so it is persisted here across ticks.
+    """
+
+    __tablename__ = "account_daily_state"
+    __table_args__ = (
+        UniqueConstraint("account_id", "trading_day", name="uq_account_daily"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    account_id: Mapped[str] = mapped_column(String(36), index=True)
+    trading_day: Mapped[date] = mapped_column(Date, index=True)
+    opening_balance: Mapped[float] = mapped_column(Float, default=0.0)
+    opening_equity: Mapped[float] = mapped_column(Float, default=0.0)
+    #: Highest equity the engine has observed for this account today.
+    high_water_equity: Mapped[float] = mapped_column(Float, default=0.0)
+    #: Realised P&L the engine attributed to this account today (broker deals).
+    realised_pnl: Mapped[float] = mapped_column(Float, default=0.0)
+    trades_closed: Mapped[int] = mapped_column(Integer, default=0)
+    consecutive_losses: Mapped[int] = mapped_column(Integer, default=0)
+    #: Policy codes that fired today, with the message that explains each one.
+    policy_state: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, onupdate=_utc_now
+    )
+
+
 class BrokerDailyState(Base):
     """The day's opening balance, so realised P&L is a broker fact.
 
@@ -413,7 +452,9 @@ class ExecutionControl(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    scope: Mapped[str] = mapped_column(String(32), index=True)
+    #: ``global``, a broker name, or ``account:<uuid>`` (M5).  64 characters so
+    #: an account scope fits with room to spare.
+    scope: Mapped[str] = mapped_column(String(64), index=True)
     halted: Mapped[bool] = mapped_column(Boolean, default=False)
     halt_reason: Mapped[str] = mapped_column(String(200), default="")
     halted_at: Mapped[datetime | None] = mapped_column(

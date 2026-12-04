@@ -215,6 +215,14 @@ export const endpoints = {
   reconcileEngine: (engineId) => api.post(`/api/engines/${engineId}/reconcile`, {}),
   emergencyStopEngines: (reason) =>
     api.post('/api/engines/emergency-stop', { reason: reason || 'operator emergency stop' }),
+
+  // --- account risk and exposure (M5) ------------------------------------
+  riskState: (id) => api.get(`/api/accounts/${id}/risk-state`),
+  exposure: (id) => api.get(`/api/accounts/${id}/exposure`),
+  riskHalt: (id, reason) =>
+    api.post(`/api/accounts/${id}/risk-halt`, { reason: reason || 'operator risk halt' }),
+  riskRelease: (id, confirmation) =>
+    api.post(`/api/accounts/${id}/risk-release`, { confirmation }),
   connections: () => api.get('/api/broker-connections'),
   createConnection: (payload) => api.post('/api/broker-connections', payload),
 

@@ -24,10 +24,11 @@ from app.broker.base import BrokerAdapter
 from app.broker.errors import BrokerError
 from app.config import Settings, settings
 from app.engines.context import build_context, summarise_positions
+from app.engines.policies import PolicyAction, evaluate_policies
 from app.engines.service import EngineService
 from app.execution.account_engine import AccountExecutionEngine
 from app.market_data.base import CANDLE_COLUMNS
-from app.risk.gate import evaluate_signal
+from app.risk.account_state import AccountDailyStateService, account_daily_state
 from app.strategies.base import Strategy, TradeSignal
 
 __all__ = ["EngineWorker", "frame_from_rows"]
@@ -64,6 +65,9 @@ class TickSummary:
     submitted: int = 0
     rejected: int = 0
     equity: float | None = None
+    #: A protective policy that fired during this tick.  The supervisor pauses
+    #: the engine and records it; the worker never decides its own fate silently.
+    policy_stop: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -76,6 +80,7 @@ class TickSummary:
             "submitted": self.submitted,
             "rejected": self.rejected,
             "equity": self.equity,
+            "policy_stop": self.policy_stop,
         }
 
 
@@ -96,6 +101,8 @@ class EngineWorker:
         config: Settings | None = None,
         history_limit: int = 400,
         session_check: Callable[[], tuple[bool, str]] | None = None,
+        state_service: AccountDailyStateService | None = None,
+        interval_seconds: int = 60,
     ) -> None:
         self.engine = dict(engine)
         self.account = dict(account)
@@ -110,6 +117,11 @@ class EngineWorker:
         self.config = config or settings
         self.history_limit = int(history_limit)
         self.session_check = session_check
+        self.state_service = state_service or account_daily_state
+        self.interval_seconds = max(10, int(interval_seconds or 60))
+        self.daily_state: dict[str, Any] | None = None
+        self.data_failures = 0
+        self.last_facts: dict[str, Any] = {}
 
         self.symbols = [str(item).upper() for item in engine.get("symbols") or []]
         self.timeframes = [str(item).upper() for item in engine.get("timeframes") or []]
@@ -152,6 +164,18 @@ class EngineWorker:
         self.service.record_reconcile(self.engine_id, status)
         if equity is not None:
             self.peak_equity = self.service.record_peak(self.engine_id, equity)
+        balance = None
+        if self.adapter is not None:
+            balance = self.adapter.account_info().balance
+        elif self.snapshot is not None:
+            balance = self.snapshot().get("balance")
+        if equity is not None or balance is not None:
+            self.daily_state = self.state_service.observe(
+                self.account_id, balance=balance, equity=equity
+            )
+        # No broker facts at all: the trading day stays unset rather than being
+        # created with a zero opening balance, which would fake a loss limit of 0.
+
         self.started = True
         logger.info(
             "Engine worker started",
@@ -210,19 +234,75 @@ class EngineWorker:
         self.service.bump_orders(
             self.engine_id, submitted=summary.submitted, rejected=summary.rejected
         )
+        action = self._policy_check()
+        if action is not None:
+            summary.policy_stop = action.to_dict()
+            self.state_service.set_policy(
+                self.account_id, action.code, action.message
+            )
         return summary.to_dict()
+
+    # --- policies ------------------------------------------------------
+    def _policy_check(self) -> PolicyAction | None:
+        """Evaluate the protective policies against this account's own facts."""
+
+        equity = None
+        balance = None
+        if self.adapter is not None:
+            info = self.adapter.refresh_account()
+            equity, balance = info.equity, info.balance
+        elif self.snapshot is not None:
+            payload = self.snapshot()
+            equity, balance = payload.get("equity"), payload.get("balance")
+        if equity is not None or balance is not None:
+            self.daily_state = self.state_service.observe(
+                self.account_id, balance=balance, equity=equity
+            )
+
+        facts = dict(self.last_facts or {})
+        if self.daily_state:
+            facts["opening_balance"] = self.daily_state["opening_balance"]
+            facts["high_water_equity"] = self.daily_state["high_water_equity"]
+            facts.setdefault("day_realized_pnl", self.daily_state["realised_pnl"])
+            if facts.get("consecutive_losses") is None:
+                facts["consecutive_losses"] = self.daily_state["consecutive_losses"]
+        if equity is not None:
+            facts["equity"] = equity
+
+        age = None
+        last = self.service.get(self.engine_id).get("last_market_data_at")
+        if last:
+            try:
+                moment = datetime.fromisoformat(str(last))
+            except ValueError:
+                moment = None
+            if moment is not None:
+                if moment.tzinfo is None:
+                    moment = moment.replace(tzinfo=timezone.utc)
+                age = (datetime.now(timezone.utc) - moment).total_seconds()
+
+        return evaluate_policies(
+            facts,
+            config=self.config,
+            data_age_seconds=age,
+            interval_seconds=self.interval_seconds,
+            data_failures=self.data_failures,
+        )
 
     def _evaluate(self, symbol: str, timeframe: str, summary: TickSummary) -> None:
         try:
             rows = self.market_data(symbol, timeframe, self.history_limit)
         except BrokerError as exc:
+            self.data_failures += 1
             summary.notes.append(f"{symbol} {timeframe}: DATA_UNAVAILABLE ({exc.code})")
             return
         except Exception as exc:  # noqa: BLE001 - a provider failure is data, not a crash
+            self.data_failures += 1
             summary.notes.append(
                 f"{symbol} {timeframe}: DATA_ERROR ({type(exc).__name__})"
             )
             return
+        self.data_failures = 0
         frame = frame_from_rows(rows)
         if len(frame) < getattr(self.strategy, "required_history", 1):
             summary.notes.append(f"{symbol} {timeframe}: NOT_ENOUGH_HISTORY")
@@ -279,8 +359,17 @@ class EngineWorker:
             spread_pips=quote.spread_pips(self.adapter.instrument(symbol)),
             peak_equity=self.peak_equity,
             config=self.config,
+            daily_state=self.daily_state,
         )
         summary.equity = facts["equity"]
+        self.last_facts = facts
+        if facts.get("history_available", False):
+            self.state_service.record_pnl(
+                self.account_id,
+                realised_pnl=facts.get("day_realized_pnl"),
+                trades_closed=context.trades_today,
+                consecutive_losses=facts.get("consecutive_losses"),
+            )
         if facts["equity"]:
             self.peak_equity = self.service.record_peak(self.engine_id, facts["equity"])
         if not facts.get("history_available", True):

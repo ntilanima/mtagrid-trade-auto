@@ -42,6 +42,7 @@ class FakeWorker:
         self.fail_tick: Exception | None = None
         self.fail_startup: Exception | None = None
         self.position_closes = 0
+        self.policy_stop: dict | None = None
 
     def startup(self):
         self.startups += 1
@@ -61,7 +62,11 @@ class FakeWorker:
         if self.service is not None:
             # Mimic EngineWorker: a tick is a heartbeat.
             self.service.heartbeat(self.engine["engine_id"], tick=True)
-        return {"engine_id": self.engine["engine_id"], "ticks": self.ticks}
+        return {
+            "engine_id": self.engine["engine_id"],
+            "ticks": self.ticks,
+            "policy_stop": self.policy_stop,
+        }
 
     def shutdown(self):
         self.shutdowns += 1
@@ -181,6 +186,47 @@ def test_stop_closes_the_worker_and_never_a_position(clean_db):
     worker = factory.created[0]
     assert worker.shutdowns == 1
     assert worker.position_closes == 0
+
+
+def test_a_policy_stop_pauses_the_engine_and_halts_its_account(clean_db):
+    engine = _engine()
+    factory = Workers()
+    supervisor = _supervisor(factory)
+    supervisor.start_engine(engine["engine_id"])
+    factory.created[0].policy_stop = {
+        "code": "DAILY_LOSS_LIMIT",
+        "message": "realised -120.00 today against a 100.00 limit",
+    }
+
+    supervisor.run_once(engine["engine_id"])
+
+    record = EngineService().get(engine["engine_id"])
+    assert record["state"] == EngineState.PAUSED
+    assert record["desired_state"] == "PAUSED"
+    assert record["pause_reason"].startswith("DAILY_LOSS_LIMIT")
+
+    from app.execution.control import DatabaseExecutionControl
+
+    halted = DatabaseExecutionControl().load(f"account:{engine['account_id']}")
+    assert halted.halted is True
+    assert "DAILY_LOSS_LIMIT" in halted.halt_reason
+
+
+def test_a_policy_pause_can_be_resumed_by_an_operator(clean_db):
+    engine = _engine()
+    factory = Workers()
+    supervisor = _supervisor(factory)
+    supervisor.start_engine(engine["engine_id"])
+    factory.created[0].policy_stop = {"code": "MAX_DRAWDOWN", "message": "below floor"}
+    supervisor.run_once(engine["engine_id"])
+
+    # Resuming is allowed; the account halt is released separately, so a resume
+    # cannot quietly re-enable orders.
+    resumed = supervisor.resume_engine(engine["engine_id"])
+    assert resumed["state"] == EngineState.RUNNING
+    from app.execution.control import DatabaseExecutionControl
+
+    assert DatabaseExecutionControl().load(f"account:{engine['account_id']}").halted is True
 
 
 def test_an_errored_engine_can_be_stopped_and_restarted(clean_db):

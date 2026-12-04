@@ -133,7 +133,7 @@ refuses to boot on it.
 | M2 ✅ | Complete cTrader per account: OAuth 2.0, token refresh, demo sessions, account discovery, market data, positions, reconciliation, honest verification, per-account execution seam. |
 | M3 ✅ | MT5 Windows gateway: one terminal process per account, authenticated session API, per-account adapter, verification, market data, reconciliation, recovery, Windows service. |
 | M4 ✅ | Independent engines: one supervised worker per account, durable state machine, start/pause/resume/stop/restart/emergency stop, per-account risk context and submission, reconciliation before resuming, console controls. |
-| M5 | Advanced risk and execution management: sizing from broker facts, exposure, emergency stop policies. |
+| M5 ✅ | Advanced risk and execution management: sizing from the broker's own volume grid and pip value, notional exposure caps by symbol and currency leg, a durable per-account trading day (opening balance, equity high-water), protective policies that pause an engine and halt its account, and an account-scoped halt/release API. |
 | M6 | Complete Trading Command Center: real-time dashboard, orders, positions, analytics, Telegram. |
 | M7 | Production deployment and extended demo operation, with recovery and authorisation validation. |
 

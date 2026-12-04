@@ -310,6 +310,42 @@ class RiskSettings(BaseModel):
         step=0.5,
         unit="min",
     )
+    max_gross_exposure_pct: float = num(
+        500.0,
+        label="Maximum gross exposure",
+        help_text=(
+            "Open notional across every position, as a percentage of equity. "
+            "500% means five times equity may be open at once."
+        ),
+        minimum=10.0,
+        maximum=1000.0,
+        step=10.0,
+        unit="%",
+        advanced=True,
+    )
+    max_symbol_exposure_pct: float = num(
+        200.0,
+        label="Maximum exposure per symbol",
+        help_text="Notional allowed on one instrument, as a percentage of equity.",
+        minimum=10.0,
+        maximum=1000.0,
+        step=10.0,
+        unit="%",
+        advanced=True,
+    )
+    max_currency_exposure_pct: float = num(
+        300.0,
+        label="Maximum exposure per currency",
+        help_text=(
+            "Notional allowed on one currency leg (base or quote), as a "
+            "percentage of equity."
+        ),
+        minimum=10.0,
+        maximum=1000.0,
+        step=10.0,
+        unit="%",
+        advanced=True,
+    )
 
 
 class StrategySettings(BaseModel):

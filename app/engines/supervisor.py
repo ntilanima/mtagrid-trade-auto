@@ -24,7 +24,7 @@ import logging
 import threading
 import time
 from datetime import datetime, timezone
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping  # noqa: F401 - Mapping is used in checks
 
 from app.engines.state import EngineState, EngineStateError, EngineTransitionError
 from app.engines.service import EngineService
@@ -344,7 +344,10 @@ class EngineSupervisor:
                 "the engine has no live worker", code="ENGINE_NOT_RUNNING"
             )
         try:
-            return worker.tick()
+            result = worker.tick()
+            if isinstance(result, Mapping) and result.get("policy_stop"):
+                self._apply_policy_stop(engine_id, result["policy_stop"])
+            return result
         except Exception as exc:  # noqa: BLE001 - contain the failure
             self.service.transition(
                 engine_id,
@@ -365,7 +368,11 @@ class EngineSupervisor:
         interval = max(10, int(self._interval_for(engine_id)))
         while not stop_event.is_set():
             try:
-                worker.tick()
+                result = worker.tick()
+                if isinstance(result, Mapping) and result.get("policy_stop"):
+                    self._apply_policy_stop(engine_id, result["policy_stop"])
+                    stop_event.set()
+                    break
             except Exception as exc:  # noqa: BLE001 - contain the failure
                 self.service.transition(
                     engine_id,
@@ -393,6 +400,48 @@ class EngineSupervisor:
                     "Engine could not be stopped during shutdown",
                     extra={"event": "engine_shutdown_failed", "engine": engine_id},
                 )
+
+    def _apply_policy_stop(self, engine_id: str, stop: Mapping[str, Any]) -> None:
+        """Pause the engine and halt its account scope after a policy fires.
+
+        The durable account halt is deliberate: pausing alone would allow a
+        restart to trade again while the loss that triggered the policy still
+        stands.  Releasing it is an explicit operator action.
+        """
+
+        from app.execution.control import DatabaseExecutionControl
+
+        code = str(stop.get("code") or "POLICY")
+        message = str(stop.get("message") or "")
+        detail = f"{code}: {message}"[:200]
+        try:
+            self.service.transition(
+                engine_id,
+                EngineState.PAUSED,
+                desired=EngineState.PAUSED,
+                pause_reason=detail,
+            )
+        except EngineTransitionError:
+            logger.warning(
+                "Policy fired but the engine could not be paused",
+                extra={"event": "policy_pause_refused", "engine": engine_id, "code": code},
+            )
+        try:
+            account_id = self.service.get(engine_id)["account_id"]
+            DatabaseExecutionControl().halt(f"account:{account_id}", detail)
+        except Exception:  # noqa: BLE001 - the pause already happened; report it
+            logger.exception(
+                "Policy could not persist the account halt",
+                extra={"event": "policy_halt_failed", "engine": engine_id, "code": code},
+            )
+        with self._lock:
+            record = self._running.get(engine_id)
+            if record is not None:
+                record.stop.set()
+        logger.warning(
+            "Engine paused by a protective policy",
+            extra={"event": "engine_policy_pause", "engine": engine_id, "code": code},
+        )
 
     # --- helpers -------------------------------------------------------
     def _worker_for(self, engine_id: str) -> Any | None:

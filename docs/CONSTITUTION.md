@@ -116,6 +116,13 @@ This file describes *what must always remain true*.
 | Configuration precedence | `app/config_registry/service.py` | `tests/test_config_registry.py` |
 | Per-account live authorisation | `app/accounts/service.py` | `tests/test_accounts.py` |
 | Migrations on both engines | `migrations/versions/*` | `tests/test_migrations.py`, `scripts/verify_postgres.py` |
+| One supervised worker per account | `app/engines/supervisor.py`, `app/engines/service.py` | `tests/test_engine_supervisor.py`, `tests/test_engine_service.py` |
+| A restart never re-arms trading | `app/engines/service.py:recover` | `tests/test_engine_service.py` |
+| Sizing from broker facts | `app/risk/account_sizing.py` | `tests/test_account_sizing.py` |
+| Exposure caps in notional | `app/risk/exposure.py` | `tests/test_exposure.py` |
+| Protective policies pause, never flatten | `app/engines/policies.py`, `app/engines/supervisor.py` | `tests/test_risk_policies.py`, `tests/test_engine_supervisor.py` |
+| Per-account halt scope | `app/execution/account_engine.py`, `app/risk/account_state.py` | `tests/test_risk_api.py`, `tests/test_account_engine.py` |
+| Loss limits measured from the day's opening balance | `app/risk/account_state.py` | `tests/test_account_daily_state.py` |
 
 Amendments to this constitution require: the diff, the reason, the tests that
 still hold, and a note in `docs/ARCHITECTURE_AUDIT.md` under "Decision log".

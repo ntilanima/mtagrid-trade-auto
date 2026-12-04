@@ -42,7 +42,7 @@ def test_alembic_upgrade_head_creates_the_m1_tables(tmp_path, monkeypatch):
             revision = connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
-        assert revision == "0012"
+        assert revision == "0013"
         columns = {col["name"] for col in inspect(engine).get_columns("trading_accounts")}
         assert {
             "owner_scope",
@@ -74,6 +74,27 @@ def test_alembic_upgrade_head_creates_the_m1_tables(tmp_path, monkeypatch):
             "peak_equity",
             "interval_seconds",
         } <= engine_columns
+        # M5 added the per-account trading day.
+        assert "account_daily_state" in tables
+        daily_columns = {
+            col["name"] for col in inspect(engine).get_columns("account_daily_state")
+        }
+        assert {
+            "account_id",
+            "trading_day",
+            "opening_balance",
+            "opening_equity",
+            "high_water_equity",
+            "realised_pnl",
+            "consecutive_losses",
+            "policy_state",
+        } <= daily_columns
+        scope = next(
+            col
+            for col in inspect(engine).get_columns("execution_control")
+            if col["name"] == "scope"
+        )
+        assert scope["type"].length >= 64
     finally:
         engine.dispose()
 
@@ -92,6 +113,10 @@ def test_migration_chain_ends_at_the_latest_revision():
     m4 = import_module("migrations.versions.0012_engine_supervision")
     assert m4.revision == "0012"
     assert m4.down_revision == "0011"
+
+    m5 = import_module("migrations.versions.0013_risk_management")
+    assert m5.revision == "0013"
+    assert m5.down_revision == "0012"
 
 
 def test_no_route_exposes_a_forbidden_path():

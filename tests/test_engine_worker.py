@@ -202,6 +202,7 @@ def _worker(
     market_data=None,
     strategy=None,
     session_check=None,
+    snapshot=None,
 ) -> EngineWorker:
     return EngineWorker(
         engine=bundle["engine"],
@@ -211,6 +212,7 @@ def _worker(
         service=EngineService(),
         adapter=adapter,
         execution=execution,
+        snapshot=snapshot,
         config=settings(),
         session_check=session_check,
     )
@@ -383,6 +385,51 @@ def test_no_instruments_is_reported(clean_db):
     result = worker.tick()
 
     assert any("NO_INSTRUMENTS" in note for note in result["notes"])
+
+
+def test_a_daily_loss_policy_pauses_the_engine(clean_db):
+    from app.risk.account_state import AccountDailyStateService
+
+    bundle = _engine(mode="paper")
+    worker = _worker(bundle, snapshot=lambda: {"balance": 10_000.0, "equity": 10_000.0})
+    worker.startup()
+    state = AccountDailyStateService()
+    state.record_pnl(
+        bundle["account"]["id"],
+        realised_pnl=-120.0,
+        trades_closed=2,
+        consecutive_losses=1,
+    )
+
+    result = worker.tick()
+
+    assert result["policy_stop"] is not None
+    assert result["policy_stop"]["code"] == "DAILY_LOSS_LIMIT"
+    saved = state.policies(bundle["account"]["id"])
+    assert "DAILY_LOSS_LIMIT" in saved
+
+
+def test_a_healthy_tick_reports_no_policy(clean_db):
+    bundle = _engine(mode="paper")
+    worker = _worker(bundle)
+    worker.startup()
+
+    result = worker.tick()
+
+    assert result["policy_stop"] is None
+
+
+def test_the_tick_keeps_the_trading_day_up_to_date(clean_db):
+    from app.risk.account_state import AccountDailyStateService
+
+    bundle = _engine(mode="paper")
+    worker = _worker(bundle, snapshot=lambda: {"balance": 10_000.0, "equity": 10_000.0})
+    worker.startup()
+
+    state = AccountDailyStateService().read(bundle["account"]["id"])
+    assert state is not None
+    assert state["opening_balance"] == pytest.approx(10_000.0)
+    assert state["high_water_equity"] == pytest.approx(10_000.0)
 
 
 def test_shutdown_closes_the_session_and_no_position(clean_db):

@@ -107,7 +107,14 @@ def test_settings_document_is_typed_and_complete(client):
         "restrictions",
     }
     risk_fields = body["sections"]["risk"]["fields"]
-    assert len(risk_fields) == 15
+    # 15 money limits up to M4, plus the three exposure caps M5 added.
+    assert len(risk_fields) == 18
+    keys = {row["name"] for row in risk_fields}
+    assert {
+        "max_gross_exposure_pct",
+        "max_symbol_exposure_pct",
+        "max_currency_exposure_pct",
+    } <= keys
     field = next(row for row in risk_fields if row["name"] == "risk_per_trade_pct")
     assert field["value"] == 0.25
     assert field["default"] == 0.25

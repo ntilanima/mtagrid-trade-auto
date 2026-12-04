@@ -38,6 +38,8 @@ from app.broker.models import (
 from app.config import Settings, settings
 from app.execution.control import GLOBAL_SCOPE, DatabaseExecutionControl
 from app.execution.state import DatabaseExecutionStore, LedgerEntry
+from app.risk.account_sizing import broker_pip_value, size_for_instrument
+from app.risk.exposure import compute_exposure, project_order
 from app.risk.gate import RiskContext, RiskDecision, evaluate_signal
 from app.strategies.base import TradeSignal
 
@@ -56,6 +58,9 @@ class ExecutionOutcome:
     client_order_id: str = ""
     decision: RiskDecision | None = None
     order_result: OrderResult | None = None
+    #: The account's exposure after (or instead of) this order, when it was
+    #: measured.  ``None`` means the check did not run (paper mode).
+    exposure: dict[str, Any] | None = None
 
     @property
     def order_submitted(self) -> bool:
@@ -69,6 +74,7 @@ class ExecutionOutcome:
             "client_order_id": self.client_order_id,
             "decision": None if self.decision is None else self.decision.to_dict(),
             "order": None if self.order_result is None else self.order_result.to_dict(),
+            "exposure": self.exposure,
         }
 
 
@@ -117,17 +123,36 @@ class AccountExecutionEngine:
         self.submissions = 0
 
     # --- guards --------------------------------------------------------
+    @property
+    def account_scope(self) -> str:
+        """The durable halt scope that belongs to this account alone."""
+
+        return f"account:{self.account_id}"
+
     def _kill_switch_reason(self) -> str | None:
-        try:
-            record = self.control.load(GLOBAL_SCOPE)
-        except Exception as exc:  # noqa: BLE001 - unknown state is halted
-            logger.error(
-                "Kill switch state could not be read",
-                extra={"event": "kill_switch_unavailable", "reason": type(exc).__name__},
-            )
-            return "CONTROL_STATE_UNAVAILABLE"
-        if record.halted:
-            return record.halt_reason or "halted"
+        """The deployment-wide halt, or this account's own halt.
+
+        Two scopes exist so a breach on one account stops that account without
+        stopping the platform, and the global switch still stops everything.
+        An unreadable state counts as halted: unknown is not permission.
+        """
+
+        for scope in (GLOBAL_SCOPE, self.account_scope):
+            try:
+                record = self.control.load(scope)
+            except Exception as exc:  # noqa: BLE001 - unknown state is halted
+                logger.error(
+                    "Kill switch state could not be read",
+                    extra={
+                        "event": "kill_switch_unavailable",
+                        "scope": scope,
+                        "reason": type(exc).__name__,
+                    },
+                )
+                return "CONTROL_STATE_UNAVAILABLE"
+            if record.halted:
+                label = "this account" if scope != GLOBAL_SCOPE else "the deployment"
+                return f"{record.halt_reason or 'halted'} ({label})"
         return None
 
     # --- execution -----------------------------------------------------
@@ -146,7 +171,33 @@ class AccountExecutionEngine:
                 status="blocked", code="KILL_SWITCH", message=halted
             )
 
-        decision = evaluate_signal(signal, context, self.config)
+        account = self.adapter.account_info()
+        currency = account.currency or self.config.account_currency
+        instrument = self.adapter.instrument(signal.symbol)
+        per_pip = broker_pip_value(
+            signal.symbol, instrument, account_currency=currency, config=self.config
+        )
+
+        def sizer(target: TradeSignal, equity: float, costs_per_lot: float):
+            return size_for_instrument(
+                target,
+                equity,
+                costs_per_lot,
+                instrument=instrument,
+                account_currency=currency,
+                config=self.config,
+            )
+
+        # The gate is shared, but the size and the pip value are this account's:
+        # its broker's volume grid decides whether the risk budget is expressible
+        # at all.
+        decision = evaluate_signal(
+            signal,
+            context,
+            self.config,
+            sizer=sizer,
+            pip_value=lambda _symbol: per_pip,
+        )
         if not decision.approved:
             return ExecutionOutcome(
                 status="blocked",
@@ -186,6 +237,36 @@ class AccountExecutionEngine:
                 code="INVALID_ORDER",
                 message=str(exc),
                 decision=decision,
+            )
+
+        # Exposure is a hard, separate limit: the price-based gate cannot see how
+        # much notional the account already carries.
+        report = compute_exposure(
+            self.adapter.positions(),
+            resolver=self.adapter.instrument,
+            equity=context.equity,
+            currency=currency,
+            config=self.config,
+        )
+        projection = project_order(
+            report,
+            symbol=signal.symbol,
+            volume=decision.lots,
+            price=reference,
+            spec=instrument,
+            config=self.config,
+        )
+        exposure_view = {
+            "now": report.to_dict(),
+            "projection": projection,
+        }
+        if not projection["ok"]:
+            return ExecutionOutcome(
+                status="blocked",
+                code=projection["code"],
+                message=projection["message"],
+                decision=decision,
+                exposure=exposure_view,
             )
 
         entry = LedgerEntry.from_request(
@@ -241,4 +322,5 @@ class AccountExecutionEngine:
             client_order_id=client_order_id,
             decision=decision,
             order_result=result,
+            exposure=exposure_view,
         )

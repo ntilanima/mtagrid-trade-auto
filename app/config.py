@@ -156,6 +156,14 @@ class Settings(BaseSettings):
     max_data_age_multiple: float = 3.0
     #: Maximum age of an executable quote handed to the risk gate.
     max_quote_age_minutes: float = 5.0
+    #: Gross open notional (all positions, both directions) as a percentage of
+    #: equity.  ``500`` means five times equity may be open at once.
+    max_gross_exposure_pct: float = 500.0
+    #: Notional allowed on one instrument, as a percentage of equity.
+    max_symbol_exposure_pct: float = 200.0
+    #: Notional allowed on one currency leg (base or quote), as a percentage of
+    #: equity.  EURUSD + GBPUSD + EURGBP all consume EUR, GBP and USD.
+    max_currency_exposure_pct: float = 300.0
     min_lot_size: float = 0.01
     lot_step: float = 0.01
     max_lot_size: float = 5.0
@@ -385,6 +393,19 @@ class Settings(BaseSettings):
     def _per_symbol_range(cls, value: int) -> int:
         if not 1 <= value <= 10:
             raise ValueError("max_positions_per_symbol must be between 1 and 10")
+        return value
+
+    @field_validator(
+        "max_gross_exposure_pct",
+        "max_symbol_exposure_pct",
+        "max_currency_exposure_pct",
+    )
+    @classmethod
+    def _exposure_range(cls, value: float) -> float:
+        # 0 would forbid every order and 1000 is already 10x leverage; anything
+        # beyond that is a typo, not a policy.
+        if not 0 < value <= 1000:
+            raise ValueError("exposure limits must be greater than 0 and at most 1000")
         return value
 
     @field_validator("max_consecutive_losses", "max_positions_per_currency")
@@ -827,6 +848,9 @@ class Settings(BaseSettings):
             "max_daily_trades": self.max_daily_trades,
             "max_open_positions": self.max_open_positions,
             "max_open_risk_pct": self.max_open_risk_pct,
+            "max_gross_exposure_pct": self.max_gross_exposure_pct,
+            "max_symbol_exposure_pct": self.max_symbol_exposure_pct,
+            "max_currency_exposure_pct": self.max_currency_exposure_pct,
             "max_positions_per_currency": self.max_positions_per_currency,
             "max_positions_per_symbol": self.max_positions_per_symbol,
             "monthly_loss_limit_pct": self.monthly_loss_limit_pct,

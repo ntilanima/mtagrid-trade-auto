@@ -163,4 +163,5 @@ def build_worker(engine: dict, account: dict, service: EngineService) -> EngineW
         config=config,
         history_limit=history_limit,
         session_check=_session_check(resolved),
+        interval_seconds=int(engine.get("interval_seconds") or 60),
     )

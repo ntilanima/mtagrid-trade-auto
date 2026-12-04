@@ -89,8 +89,15 @@ def build_context(
     config: Settings | None = None,
     session_ok: bool | None = None,
     session_reason: str = "",
+    daily_state: dict[str, Any] | None = None,
 ) -> tuple[RiskContext, dict[str, Any]]:
-    """Return the gate's context plus the raw facts it was built from."""
+    """Return the gate's context plus the raw facts it was built from.
+
+    ``daily_state`` is the account's durable trading day (M5): its
+    ``opening_balance`` is the reference the loss limits are measured against, and
+    its ``high_water_equity`` is the drawdown peak the broker does not publish.
+    Without it the current balance is used, which is the M4 behaviour.
+    """
 
     cfg = config or settings
     account = adapter.refresh_account()
@@ -129,9 +136,15 @@ def build_context(
                 break
 
     # The gate compares realised P&L against a percentage of the reference
-    # balance.  The broker's current balance is the only per-account baseline
-    # this milestone has; M5 adds the day's opening balance from the tracker.
+    # balance.  With a durable trading day that is the day's opening balance;
+    # without one it falls back to the current balance.
     starting_balance = float(account.balance or 0.0)
+    if daily_state:
+        starting_balance = float(daily_state.get("opening_balance") or starting_balance)
+        high_water = daily_state.get("high_water_equity")
+        if high_water:
+            peak_equity = max(float(peak_equity or 0.0), float(high_water))
+    peak_equity = None if peak_equity is None else float(peak_equity)
     context = RiskContext(
         equity=float(account.equity or 0.0),
         starting_balance=starting_balance,
@@ -165,6 +178,9 @@ def build_context(
         "month_realized_pnl": month,
         "consecutive_losses": streak,
         "history_available": history_available,
+        "opening_balance": starting_balance,
+        "high_water_equity": peak_equity,
+        "daily_state": daily_state,
         **summary,
     }
     return context, facts

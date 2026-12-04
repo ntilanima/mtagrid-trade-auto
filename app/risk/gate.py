@@ -7,6 +7,7 @@ pre-approval flag, and there is no execution path behind it.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 
 from app.config import Settings, settings
@@ -118,8 +119,18 @@ def evaluate_signal(
     signal: TradeSignal | None,
     context: RiskContext,
     config: Settings | None = None,
+    *,
+    sizer: Callable[[TradeSignal, float, float], PositionSize] | None = None,
+    pip_value: Callable[[str], float] | None = None,
 ) -> RiskDecision:
-    """Apply every risk rule and return an auditable decision."""
+    """Apply every risk rule and return an auditable decision.
+
+    ``sizer`` and ``pip_value`` are the per-account hooks (M5).  A trading account
+    is sized from *its broker's* volume grid and pip value, not from the research
+    defaults; supplying them here keeps one gate, one set of checks and one audit
+    trail for paper research and live-adjacent execution alike.  Both default to
+    the deployment behaviour, so every existing caller is unchanged.
+    """
 
     cfg = config or settings
     checks: dict[str, bool] = {}
@@ -293,11 +304,20 @@ def evaluate_signal(
     # the round-trip commission, so they are budgeted before lots are chosen.
     costs_per_lot = 0.0
     if instrument_supported:
-        costs_per_lot = (
-            context.spread_pips * pip_value_per_lot(signal.symbol, cfg)
-            + 2.0 * cfg.backtest_commission_per_lot
+        per_pip = (
+            pip_value(signal.symbol)
+            if pip_value is not None
+            else pip_value_per_lot(signal.symbol, cfg)
         )
-    sizing = size_position(signal, context.equity, cfg, costs_per_lot=costs_per_lot)
+        costs_per_lot = (
+            context.spread_pips * per_pip + 2.0 * cfg.backtest_commission_per_lot
+        )
+    if sizer is None:
+        sizing = size_position(
+            signal, context.equity, cfg, costs_per_lot=costs_per_lot
+        )
+    else:
+        sizing = sizer(signal, context.equity, costs_per_lot)
     check(
         "POSITION_SIZE",
         sizing.valid,

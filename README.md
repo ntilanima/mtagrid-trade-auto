@@ -102,6 +102,15 @@ position reports a P&L.
   deterministic `client_order_id` before the adapter is called. A restart never
   re-arms trading: engines left running are reported `STOPPED`. Isolation is one
   thread per engine today; process-per-engine is M7 (see `docs/M4_PLAN.md`).
+* **Account risk (M5)** — `GET /api/accounts/{id}/risk-state` reports the account's
+  durable trading day (opening balance, equity high-water, realised P&L, streak),
+  the protective policies that fired, and its halt scopes;
+  `GET /api/accounts/{id}/exposure` measures open notional by symbol and currency
+  leg against the configured caps; `POST /api/accounts/{id}/risk-halt|risk-release`
+  halt and release that account alone. Orders are sized from the broker's own
+  volume grid and pip value, and seven policies (daily/weekly/monthly loss,
+  drawdown, consecutive losses, stale data, lost session) pause an engine and halt
+  its account without ever closing a position. See `docs/M5_PLAN.md`.
 * **Console** — Settings → *Account registry* and *Configuration centre*.
 
 Set the credential key before storing secrets:

@@ -349,6 +349,8 @@ function AccountDetail({ account, options, onChanged, notify }) {
 
       <EngineControlPanel account={account} notify={notify} onChanged={onChanged} />
 
+      <RiskPanel account={account} notify={notify} onChanged={onChanged} />
+
       <BrokerSessionPanel account={account} notify={notify} onChanged={onChanged} />
 
       <Card className="p-4 space-y-2">
@@ -532,6 +534,221 @@ function EngineControlPanel({ account, notify, onChanged }) {
       </p>
       <ErrorNote error={status.error} onRetry={status.refresh} />
     </Card>
+  );
+}
+
+
+/**
+ * Risk and exposure for one account.
+ *
+ * The trading day (opening balance, high-water equity, realised P&L, streak) is
+ * what the engine measures; the policies are the limits that pause it on their
+ * own. Exposure is fetched on demand because it opens a broker session — and its
+ * failures are shown, not hidden behind a zero.
+ */
+function RiskPanel({ account, notify, onChanged }) {
+  const risk = useApi(() => endpoints.riskState(account.id), [account.id], { pollMs: 15000 });
+  const [exposure, setExposure] = useState({ data: null, error: null, loading: false });
+  const [confirmName, setConfirmName] = useState('');
+  const [busy, setBusy] = useState(null);
+
+  const day = risk.data?.trading_day || null;
+  const policies = risk.data?.policies || {};
+  const control = risk.data?.control || {};
+  const currency = risk.data?.currency || account.currency || '';
+
+  const measure = async () => {
+    setExposure({ data: null, error: null, loading: true });
+    try {
+      const payload = await endpoints.exposure(account.id);
+      setExposure({ data: payload, error: null, loading: false });
+    } catch (error) {
+      setExposure({ data: null, error, loading: false });
+    }
+  };
+
+  const act = async (kind, action) => {
+    setBusy(kind);
+    try {
+      const payload = await action();
+      notify?.(`${kind} accepted`, 'success');
+      await risk.refresh();
+      await onChanged?.();
+      return payload;
+    } catch (error) {
+      notify?.(error.message || `The ${kind} request was refused`, 'error');
+      return null;
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <Card className="p-4 space-y-3">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div>
+          <h3 className="text-sm font-semibold">Risk and exposure</h3>
+          <p className="text-[11px] text-zinc-400">
+            Measured from this account's own broker facts. Realised P&L is the broker's deal history; the
+            opening balance and equity high-water mark are recorded by the engine.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Badge variant={control.blocked ? 'danger' : 'success'}>
+            {control.blocked ? 'ACCOUNT HALTED' : 'ORDERS ALLOWED'}
+          </Badge>
+          {risk.data?.engine?.state ? (
+            <Badge variant="neutral">ENGINE {risk.data.engine.state}</Badge>
+          ) : null}
+        </div>
+      </div>
+
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] font-mono">
+        <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">
+          open {day ? moneyOrDash(day.opening_balance, currency) : '—'}
+        </div>
+        <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">
+          high {day ? moneyOrDash(day.high_water_equity, currency) : '—'}
+        </div>
+        <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">
+          realised {day ? moneyOrDash(day.realised_pnl, currency) : '—'}
+        </div>
+        <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">
+          losses in a row {day ? day.consecutive_losses : '—'} · trades {day ? day.trades_closed : '—'}
+        </div>
+      </div>
+
+      {Object.keys(policies).length ? (
+        <div className="p-2.5 rounded border border-rose-900/40 bg-[#1A0F14] space-y-1">
+          <p className="text-[11px] font-semibold text-rose-300">Policies fired today</p>
+          {Object.entries(policies).map(([code, message]) => (
+            <p key={code} className="text-[11px] font-mono text-rose-200 break-words">
+              {code}: {message}
+            </p>
+          ))}
+        </div>
+      ) : (
+        <p className="text-[11px] text-zinc-500">
+          No protective policy has fired today. Daily, weekly and monthly loss limits, drawdown from the
+          high-water mark, the consecutive-loss limit, stale data and a lost session each pause the engine.
+        </p>
+      )}
+
+      <div className="flex flex-wrap items-center gap-2">
+        <Button
+          variant="secondary"
+          disabled={exposure.loading}
+          onClick={measure}
+        >
+          {exposure.loading ? 'Reading the broker…' : 'Measure exposure'}
+        </Button>
+        <Button
+          variant="ghost"
+          disabled={busy !== null || control.blocked}
+          onClick={() => act('halt', () => endpoints.riskHalt(account.id, 'operator risk halt'))}
+        >
+          Halt this account
+        </Button>
+        {control.blocked ? (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <input
+              className={`${inputClass} min-w-[12rem]`}
+              value={confirmName}
+              onChange={(event) => setConfirmName(event.target.value)}
+              placeholder={`type "${account.name}" to release`}
+            />
+            <Button
+              variant="ghost"
+              disabled={busy !== null || confirmName !== account.name}
+              onClick={async () => {
+                const payload = await act('release', () =>
+                  endpoints.riskRelease(account.id, confirmName)
+                );
+                if (payload) setConfirmName('');
+              }}
+            >
+              Release halt
+            </Button>
+          </div>
+        ) : null}
+      </div>
+      <p className="text-[11px] text-zinc-500">
+        A halt refuses this account's orders and pauses its engine. It never closes a position. Releasing
+        clears today's policy flags; if the loss that triggered them still stands, the engine pauses again on
+        its next tick.
+      </p>
+
+      {exposure.error ? <ErrorNote error={exposure.error} onRetry={measure} /> : null}
+      {exposure.data ? <ExposureTable payload={exposure.data} /> : null}
+      <ErrorNote error={risk.error} onRetry={risk.refresh} />
+    </Card>
+  );
+}
+
+
+function ExposureTable({ payload }) {
+  const report = payload.exposure || {};
+  const limits = payload.limits || {};
+  const currencies = Object.entries(limits.by_currency || {});
+  const symbols = Object.entries(limits.by_symbol || {});
+
+  return (
+    <div className="space-y-2">
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] font-mono">
+        <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">
+          gross {moneyOrDash(report.gross_notional, report.currency)}
+        </div>
+        <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">
+          net {moneyOrDash(report.net_notional, report.currency)}
+        </div>
+        <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">
+          gross × {report.gross_leverage ?? '—'} equity
+        </div>
+        <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">
+          cap {moneyOrDash(limits.gross?.limit, report.currency)}
+        </div>
+      </div>
+
+      {currencies.length ? (
+        <table className="w-full text-[11px] font-mono">
+          <thead className="text-zinc-500">
+            <tr>
+              <th className="text-left font-normal">leg</th>
+              <th className="text-right font-normal">notional</th>
+              <th className="text-right font-normal">cap</th>
+              <th className="text-right font-normal">used</th>
+            </tr>
+          </thead>
+          <tbody>
+            {currencies.map(([code, row]) => (
+              <tr key={code} className={row.ok ? '' : 'text-rose-300'}>
+                <td>{code}</td>
+                <td className="text-right">{moneyOrDash(row.used, report.currency)}</td>
+                <td className="text-right">{moneyOrDash(row.limit, report.currency)}</td>
+                <td className="text-right">{row.used_pct}%</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ) : null}
+
+      {symbols.length ? (
+        <p className="text-[11px] text-zinc-500 font-mono">
+          by symbol:{' '}
+          {symbols
+            .map(([symbol, row]) => `${symbol} ${moneyOrDash(row.used, report.currency)}`)
+            .join(' · ')}
+        </p>
+      ) : null}
+
+      {payload.unmeasured?.length ? (
+        <p className="text-[11px] text-amber-300">
+          Unmeasured: {payload.unmeasured.join(', ')} — not in the instrument table, so these positions are
+          excluded from the totals instead of being guessed.
+        </p>
+      ) : null}
+      <p className="text-[11px] text-zinc-500">{payload.spec_source}</p>
+    </div>
   );
 }
 
