@@ -516,6 +516,30 @@ and a locked scope shows no curve at all, because there is no session to observe
 Every tile on a locked scope is `—`, including *Closed trades*: zero rows in this
 ledger means "none recorded here", not "the live account never traded".
 
+### The header chip states readiness, not just "not halted"
+
+The automation chip used to be `not kill_switch.halted`, which reads as ready
+with no broker connected and the autotrade opt-in off. It is now resolved in
+`app/execution/readiness.py` and served as `/api/status.automation`:
+
+| State | Condition |
+| --- | --- |
+| `AUTOMATION READY` | not halted, an engine session exists, the autotrade opt-in is on, and at least one account scope is reachable **in its own environment**, permitted and routed |
+| `AUTOMATION IDLE` | not halted, but a prerequisite is missing — `reasons` names it (`NO_BROKER_SESSION`, `AUTOTRADE_DISABLED`, `NO_ROUTED_ACCOUNT`) |
+| `TRADING HALTED` | the kill switch is engaged; this outranks everything |
+
+The decision is taken over the five account scopes and **paper is excluded**:
+the paper ledger cannot place a broker order, so its availability says nothing
+about automation (`paper_included: false` is in the payload so the exclusion is
+visible rather than implied). Each broker scope is judged independently — a demo
+session never makes a live scope ready, and a live scope never borrows a demo
+one — and a scope that cannot be used reports the reason an operator can act on
+(`NOT_ROUTED`, `LIVE_TRADING_LOCKED`, `NO_SESSION`), never the word
+"PERMITTED" as a form of refusal.
+
+The chip's tooltip carries `detail`, so "idle" always says *what* is missing
+rather than just asserting a state.
+
 ## Lifecycle log and the Execution Centre
 
 `execution_records` answers *"what is the state of this order now?"*. It cannot

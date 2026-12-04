@@ -84,6 +84,30 @@ def reset_runtime() -> None:
         engine.disconnect_all()
 
 
+def engine_state() -> dict:
+    """Process-local session state, for other routers and the status payload.
+
+    Cheap and side-effect free: it reads the objects already in memory and never
+    opens a connection. ``environments`` is what tells a caller whether the
+    *demo* or the *live* scope of a broker is the reachable one.
+    """
+
+    engine = _RUNTIME.engine
+    if engine is None:
+        return {"connected": False, "environments": {}, "connected_at": None}
+    return {
+        "connected": True,
+        "environments": {
+            name: adapter.environment.value
+            for name, adapter in engine.adapters.items()
+            if adapter.is_connected
+        },
+        "connected_at": (
+            None if _RUNTIME.connected_at is None else _RUNTIME.connected_at.isoformat()
+        ),
+    }
+
+
 def _authorisation() -> ExecutionAuthorisation:
     return ExecutionAuthorisation.from_settings(settings)
 

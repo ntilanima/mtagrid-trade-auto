@@ -55,6 +55,12 @@ import Notifications from './pages/Notifications.jsx';
 import Logs from './pages/Logs.jsx';
 import Settings from './pages/Settings.jsx';
 
+const AUTOMATION_CHIP = {
+  ready: { label: 'AUTOMATION READY', variant: 'success' },
+  idle: { label: 'AUTOMATION IDLE', variant: 'neutral' },
+  halted: { label: 'TRADING HALTED', variant: 'danger' },
+};
+
 const NAV_ITEMS = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'intelligence', label: 'Market Intelligence', icon: LineChart },
@@ -101,6 +107,15 @@ export default function App() {
   const wallet = useMemo(() => status.data?.paper?.account || null, [status.data]);
   const halted = Boolean(status.data?.kill_switch?.halted);
   const liveAuthorised = Boolean(status.data?.live_trading?.authorised);
+  //: Readiness comes from /api/status.automation, which resolves it from the
+  //: broker account scopes. It is never inferred from the paper ledger, and a
+  //: released kill switch alone does not make it "ready".
+  const automation = status.data?.automation || null;
+  const automationState = AUTOMATION_CHIP[automation?.state]
+    ? automation.state
+    : halted
+      ? 'halted'
+      : 'idle';
 
   const applyKey = async () => {
     if (!keyDraft.trim()) return;
@@ -184,8 +199,11 @@ export default function App() {
             </div>
           </div>
           <div className="hidden md:flex items-center gap-1.5 ml-2">
-            <Badge variant={halted ? 'danger' : 'success'}>
-              {halted ? 'TRADING HALTED' : 'AUTOMATION READY'}
+            <Badge
+              variant={AUTOMATION_CHIP[automationState].variant}
+              title={automation?.detail || 'Automation state unavailable from /api/status.'}
+            >
+              {AUTOMATION_CHIP[automationState].label}
             </Badge>
             <Badge variant="warning">{liveAuthorised ? 'LIVE AUTHORISED' : 'LIVE LOCKED'}</Badge>
             <Badge variant="purple">{(status.data?.trading_mode || 'paper').toUpperCase()}</Badge>

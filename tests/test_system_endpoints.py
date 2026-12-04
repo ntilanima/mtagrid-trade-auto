@@ -67,3 +67,31 @@ def test_the_kill_switch_is_visible_in_status_after_halting(client):
     assert body["kill_switch"]["halted"] is True
     assert body["kill_switch"]["reason"] == "ops drill"
     assert client.get("/metrics").json()["gauges"]["kill_switch_halted"] == 1
+
+
+def test_status_reports_automation_from_the_account_scopes(client):
+    """The header chip reads this: not the kill switch alone, never paper."""
+
+    body = client.get("/api/status").json()
+    automation = body["automation"]
+
+    # Nothing is connected and the autotrade opt-in is off in this deployment,
+    # so a released kill switch must not read as readiness.
+    assert automation["state"] == "idle"
+    assert automation["label"] == "AUTOMATION IDLE"
+    assert "NO_BROKER_SESSION" in automation["reasons"]
+    assert automation["accounts"]["ready"] == []
+    assert automation["paper_included"] is False
+    assert "paper" not in automation["accounts"]["ready"]
+    # Paper is available in this deployment, and still does not make it ready.
+    assert body["paper"]["available"] is True
+
+
+def test_a_halt_outranks_readiness_in_the_status_payload(client):
+    client.post("/api/autotrader/halt", json={"reason": "ops drill"})
+
+    automation = client.get("/api/status").json()["automation"]
+
+    assert automation["state"] == "halted"
+    assert automation["label"] == "TRADING HALTED"
+    client.post("/api/autotrader/release", json={"confirmation": "RELEASE"})

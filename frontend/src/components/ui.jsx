@@ -20,12 +20,13 @@ const BADGE_STYLES = {
   warning: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
 };
 
-export function Badge({ children, variant = 'neutral', className = '' }) {
+export function Badge({ children, variant = 'neutral', className = '', ...rest }) {
   return (
     <span
       className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium border ${
         BADGE_STYLES[variant] || BADGE_STYLES.neutral
       } ${className}`}
+      {...rest}
     >
       {children}
     </span>

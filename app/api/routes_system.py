@@ -20,6 +20,7 @@ from app.config import settings
 from app.db.database import SessionLocal, engine, get_db
 from app.execution.authorisation import ExecutionAuthorisation
 from app.execution.control import DatabaseExecutionControl
+from app.execution.readiness import automation_readiness
 from app.market_data.service import MarketDataService
 from app.observability import metrics
 from app.observability.notifications import get_notifier
@@ -195,6 +196,22 @@ def status_summary(db: Session = Depends(get_db)) -> dict:
     except Exception as exc:  # pragma: no cover - schema not ready
         paper_summary = {"available": False, "detail": type(exc).__name__}
 
+    # Imported lazily: the autotrader router owns the process-local engine and
+    # imports this module's peers, so a module-level import would be circular.
+    from app.api.routes_autotrader import engine_state
+
+    session = engine_state()
+    #: ``authorisation`` above is the *payload* (a dict); readiness needs the
+    #: policy object, which answers permits_broker/routes_broker per scope.
+    policy = ExecutionAuthorisation.from_settings(settings)
+    automation = automation_readiness(
+        authorisation=policy,
+        halted=bool(control.get("halted")),
+        engine_connected=bool(session.get("connected")),
+        cycle_enabled=bool(settings.ctrader_demo_autotrade_enabled),
+        session_environments=session.get("environments") or {},
+    )
+
     return {
         "app": settings.app_name,
         "version": settings.app_version,
@@ -213,6 +230,7 @@ def status_summary(db: Session = Depends(get_db)) -> dict:
             ),
         },
         "execution": authorisation,
+        "automation": automation,
         "kill_switch": control,
         "market_data": market,
         "risk_policy": settings.risk_policy,
