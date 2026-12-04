@@ -18,6 +18,10 @@ M1_TABLES = (
     "trading_engine_records",
     "configuration_entries",
     "configuration_revisions",
+    # 0014: identity, so a phone does not have to hold the deployment key.
+    "users",
+    "device_registrations",
+    "auth_sessions",
 )
 
 
@@ -42,7 +46,7 @@ def test_alembic_upgrade_head_creates_the_m1_tables(tmp_path, monkeypatch):
             revision = connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
-        assert revision == "0013"
+        assert revision == "0014"
         columns = {col["name"] for col in inspect(engine).get_columns("trading_accounts")}
         assert {
             "owner_scope",

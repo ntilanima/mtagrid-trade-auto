@@ -163,7 +163,18 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
 
 
 class AuthenticationMiddleware(BaseHTTPMiddleware):
-    """Require the API key when authentication is configured."""
+    """Require the API key (or a user token) when authentication is configured.
+
+    Two credentials, deliberately different in reach:
+
+    * the **API key** is machine authority — it is what a server, a script or an
+      operator console on the same host uses, and it can do everything the API
+      exposes;
+    * a **user token** is an identity with a role, and a role below ``operator``
+      cannot change anything (no POST/PUT/PATCH/DELETE outside the auth surface).
+
+    Neither can enable live trading: that is not a permission this layer holds.
+    """
 
     async def dispatch(self, request: Request, call_next):  # noqa: ANN001
         config = settings
@@ -171,29 +182,89 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
         if _is_public(request.url.path, config, request.method):
             return await call_next(request)
+        # A client must be able to log in before it holds a token.
+        if request.url.path in config.auth_public_path_set:
+            return await call_next(request)
 
         supplied = request.headers.get(API_KEY_HEADER, "")
+        bearer = ""
         if not supplied:
             authorization = request.headers.get("authorization", "")
             scheme, _, credentials = authorization.partition(" ")
             if scheme.lower() == "bearer":
-                supplied = credentials.strip()
+                bearer = credentials.strip()
+                supplied = bearer
 
-        if not constant_time_match(supplied, config.api_keys):
+        if supplied and constant_time_match(supplied, config.api_keys):
+            # Machine authority, unchanged from before user accounts existed.
+            request.state.user = {"id": "api-key", "role": "admin", "kind": "api-key"}
+            return await call_next(request)
+
+        if bearer and config.user_login_available:
+            resolved = self._resolve_token(bearer)
+            if resolved is not None:
+                request.state.user = resolved
+                if not _role_permits(request.method, resolved.get("role", "")):
+                    logger.warning(
+                        "Role refused a write",
+                        extra={
+                            "event": "auth_role_refused",
+                            "user": resolved.get("id"),
+                            "role": resolved.get("role"),
+                            "path": request.url.path,
+                            "method": request.method,
+                        },
+                    )
+                    return JSONResponse(
+                        status_code=403,
+                        content={
+                            "detail": "this role may read but not change anything",
+                            "code": "ROLE_REQUIRED",
+                        },
+                    )
+                return await call_next(request)
+
+        logger.warning(
+            "Authentication failed",
+            extra={
+                "event": "auth_failed",
+                "path": request.url.path,
+                "method": request.method,
+                "reason": "missing_key" if not supplied else "invalid_key",
+            },
+        )
+        return _unauthorized(
+            "A valid API key or user token is required.",
+            "AUTH_REQUIRED" if not supplied else "AUTH_INVALID",
+        )
+
+    @staticmethod
+    def _resolve_token(token: str) -> dict | None:
+        """Verify a user token.  A failure here is a refusal, never a fallback."""
+
+        try:
+            from app.auth.service import AuthError, AuthService
+
+            return AuthService(settings).verify_access_token(token)
+        except Exception as exc:  # noqa: BLE001 - any failure is a refusal
+            code = str(getattr(exc, "code", "AUTH_INVALID"))
             logger.warning(
-                "Authentication failed",
-                extra={
-                    "event": "auth_failed",
-                    "path": request.url.path,
-                    "method": request.method,
-                    "reason": "missing_key" if not supplied else "invalid_key",
-                },
+                "User token refused",
+                extra={"event": "auth_token_refused", "code": code},
             )
-            return _unauthorized(
-                "A valid API key is required. Send it as the X-API-Key header.",
-                "AUTH_REQUIRED" if not supplied else "AUTH_INVALID",
-            )
-        return await call_next(request)
+            return None
+
+
+def _role_permits(method: str, role: str) -> bool:
+    """``viewer`` reads; ``operator``/``admin`` write.  Nothing else is implied."""
+
+    if method in SAFE_METHODS:
+        return True
+    if role == "admin":
+        return True
+    if role == "operator":
+        return True
+    return False
 
 
 class RateLimitMiddleware(BaseHTTPMiddleware):

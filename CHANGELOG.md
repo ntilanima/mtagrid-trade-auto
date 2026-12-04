@@ -5,6 +5,36 @@ where something is unproven it says so.
 
 ---
 
+## [Unreleased] — authentication (M1a)
+
+### Added
+- `app/auth/` — users, devices and refresh-token lineages, with **no new
+dependency**: scrypt password hashing and HS256 JWTs are stdlib-only.
+- `users`, `device_registrations`, `auth_sessions` (migration `0014`, additive).
+- `/api/auth/{login,refresh,logout,me,devices,users}` (7 paths).
+- Roles `viewer`/`operator`/`admin`: a viewer may read but a write answers
+  `403 ROLE_REQUIRED`; a role change invalidates an existing token immediately.
+- Refresh rotation with replay detection: reusing a rotated token revokes the
+  whole lineage. Revoking a device kills its sessions in the same transaction and
+  a revoked fingerprint cannot re-register.
+- `scripts/create_user.py` (no default credentials anywhere), `docs/AUTH.md`.
+- Tests: 44 new (12 primitives, 16 service, 16 HTTP), suite 1,094 → 1,138.
+
+### Decisions
+- Users are **off by default** and refuse to boot when enabled without
+  `AUTH_JWT_SECRET` or without `API_AUTH_ENABLED`. The API key keeps machine
+  authority, so nothing that worked before needs changing.
+- JWT `alg` is never read from the token, `exp` is mandatory, and `iat` may not be
+  in the future: the three classic JWT bypasses are refusals, not warnings.
+
+### Fixed while building it
+- SQLite returns naive datetimes for `DateTime(timezone=True)` columns while
+  PostgreSQL returns aware ones, so comparing a stored timestamp with ``now``
+  raised on SQLite only. All stored timestamps are now normalised to UTC before
+  comparison.
+
+---
+
 ## [Unreleased] — deployment readiness (M3a)
 
 ### Added

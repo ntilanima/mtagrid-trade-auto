@@ -834,3 +834,114 @@ class ConfigurationRevision(Base):
         DateTime(timezone=True), default=_utc_now, index=True
     )
 
+
+class User(Base):
+    """One operator of this deployment.
+
+    A user is *identity*, not authority: the platform's trading restrictions come
+    from the process environment, and no role here can enable live trading. The
+    role only decides who may change configuration and start engines.
+
+    ``password_hash`` is a self-describing scrypt string (see
+    ``app/auth/passwords.py``); it is never returned by an API response and never
+    written to a log.
+    """
+
+    __tablename__ = "users"
+    __table_args__ = (
+        UniqueConstraint("owner_scope", "email", name="uq_user_email"),
+        Index("ix_user_scope", "owner_scope", "is_active"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    owner_scope: Mapped[str] = mapped_column(String(64), default="default", index=True)
+    email: Mapped[str] = mapped_column(String(190), index=True)
+    display_name: Mapped[str] = mapped_column(String(80), default="")
+    #: viewer | operator | admin. Authority is enforced by the auth middleware.
+    role: Mapped[str] = mapped_column(String(16), default="viewer")
+    password_hash: Mapped[str] = mapped_column(Text, default="")
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    failed_logins: Mapped[int] = mapped_column(Integer, default=0)
+    locked_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_login_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, onupdate=_utc_now
+    )
+
+
+class DeviceRegistration(Base):
+    """One phone/tablet browser/app registration, revocable on its own.
+
+    A lost phone must be one row to revoke, not a password change that logs the
+    operator out everywhere. ``fingerprint`` is a client-supplied, non-secret
+    label (a device id), unique per user so a reinstall does not multiply rows.
+    """
+
+    __tablename__ = "device_registrations"
+    __table_args__ = (
+        UniqueConstraint("user_id", "fingerprint", name="uq_device_fingerprint"),
+        Index("ix_device_user", "user_id", "is_revoked"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    name: Mapped[str] = mapped_column(String(80), default="")
+    #: android | ios | web | cli | server
+    platform: Mapped[str] = mapped_column(String(16), default="web")
+    fingerprint: Mapped[str] = mapped_column(String(120))
+    is_revoked: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    last_seen_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now
+    )
+
+
+class AuthSession(Base):
+    """A refresh-token lineage. Only the hash is stored.
+
+    Rotation writes a new row and stamps ``rotated_at`` on the old one, so a
+    replayed refresh token is detectable rather than silently accepted: if a
+    rotated row is presented again, every session in its lineage is revoked.
+    """
+
+    __tablename__ = "auth_sessions"
+    __table_args__ = (
+        Index("ix_auth_session_user", "user_id", "revoked_at"),
+        Index("ix_auth_session_expiry", "expires_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    device_id: Mapped[str | None] = mapped_column(
+        ForeignKey("device_registrations.id", ondelete="SET NULL"), nullable=True
+    )
+    #: SHA-256 of the opaque refresh token. The token itself is never stored.
+    refresh_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    issued_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    rotated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    #: ``login`` | ``refresh`` | ``operator`` — how the lineage started.
+    origin: Mapped[str] = mapped_column(String(24), default="login")

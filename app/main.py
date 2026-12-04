@@ -15,6 +15,7 @@ from sqlalchemy import text
 from app.api import (
     routes_accounts,
     routes_ai,
+    routes_auth,
     routes_autotrader,
     routes_config_registry,
     routes_connections,
@@ -189,6 +190,7 @@ def create_app() -> FastAPI:
     application.include_router(routes_system.router)
     application.include_router(routes_settings.router)
     application.include_router(routes_accounts.router)
+    application.include_router(routes_auth.router)
     application.include_router(routes_connections.router)
     application.include_router(routes_config_registry.router)
     application.include_router(routes_market.router)

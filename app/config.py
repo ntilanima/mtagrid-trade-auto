@@ -63,6 +63,24 @@ class Settings(BaseSettings):
     #: Paths that never require the API key.  Health and readiness probes are
     #: deliberately public: they expose booleans only, never account data.
     api_auth_public_paths: str = "/,/dashboard,/console,/health,/healthz,/livez,/ready,/favicon.ico"
+
+    # --- user accounts (M1a) ------------------------------------------
+    # Off by default: a missing value means "no user login exists", never "an
+    # open login exists". The API key above keeps working either way, so turning
+    # this on adds a second, narrower credential rather than replacing one.
+    auth_users_enabled: bool = False
+    #: HS256 signing secret for access tokens.  Required when users are enabled;
+    #: the application refuses to boot without it.
+    auth_jwt_secret: SecretStr = SecretStr("")
+    #: Short, because this token is what an app carries around; refresh rotates.
+    auth_access_token_seconds: int = 1800
+    auth_refresh_token_days: int = 14
+    #: Failed logins before the account locks, and for how long.
+    auth_max_failed_logins: int = 8
+    auth_lockout_minutes: int = 15
+    #: Public half of the auth surface: a client must be able to log in before it
+    #: can present a token.
+    auth_public_paths: str = "/api/auth/login,/api/auth/refresh"
     #: Per-client fixed-window rate limit.  ``0`` disables it (development);
     #: staging and production refuse to boot with it disabled.
     rate_limit_enabled: bool = True
@@ -571,6 +589,17 @@ class Settings(BaseSettings):
             raise ValueError("mt5_magic must be a positive integer")
         return value
 
+    @field_validator("auth_jwt_secret")
+    @classmethod
+    def _auth_secret_shape(cls, value: SecretStr) -> SecretStr:
+        text = value.get_secret_value().strip()
+        if text and len(text) < 32:
+            raise ValueError(
+                "AUTH_JWT_SECRET must be at least 32 characters; generate one with "
+                "python -c 'import secrets; print(secrets.token_urlsafe(48))'"
+            )
+        return value
+
     @field_validator("mt5_connection_timeout")
     @classmethod
     def _mt5_connection_timeout_range(cls, value: float) -> float:
@@ -601,6 +630,22 @@ class Settings(BaseSettings):
                 "live MT5 execution path. The connector is demo-only."
             )
         return value
+
+    @model_validator(mode="after")
+    def _auth_guard(self) -> "Settings":
+        """User login must fail closed: no secret means no login, not no signing."""
+
+        if self.auth_users_enabled and not self.auth_jwt_secret.get_secret_value().strip():
+            raise ValueError(
+                "AUTH_USERS_ENABLED requires AUTH_JWT_SECRET: a login without a "
+                "signing secret would issue tokens nobody can verify"
+            )
+        if self.auth_users_enabled and not self.api_auth_enabled:
+            raise ValueError(
+                "AUTH_USERS_ENABLED requires API_AUTH_ENABLED: user tokens are an "
+                "additional gate, not a replacement for the deployment key"
+            )
+        return self
 
     @model_validator(mode="after")
     def _execution_guard(self) -> "Settings":
@@ -828,6 +873,23 @@ class Settings(BaseSettings):
     def mt5_credentials_present(self) -> bool:
         return bool(
             self.mt5_login and self.mt5_password.get_secret_value() and self.mt5_server
+        )
+
+    @property
+    def auth_public_path_set(self) -> frozenset[str]:
+        """The auth endpoints a client may call before it holds a token."""
+
+        return frozenset(
+            item.strip() for item in self.auth_public_paths.split(",") if item.strip()
+        )
+
+    @property
+    def user_login_available(self) -> bool:
+        """True only when users are enabled *and* a signing secret exists."""
+
+        return bool(
+            self.auth_users_enabled
+            and self.auth_jwt_secret.get_secret_value().strip()
         )
 
     @property
