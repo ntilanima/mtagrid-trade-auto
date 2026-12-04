@@ -315,3 +315,71 @@ def test_the_status_payload_advertises_the_cycle_only_when_enabled(client, monke
     body = client.get("/api/autotrader").json()
     assert body["controls"]["cycle"] is False
     assert body["controls"]["open_position"] is False
+
+
+def test_performance_reports_each_broker_without_connecting(client):
+    """The ledger outlives the session, so this answers while disconnected."""
+
+    body = client.get("/api/autotrader/performance").json()
+
+    assert set(body["brokers"]) == {"mt5", "ctrader"}
+    for name, broker in body["brokers"].items():
+        assert broker["broker"] == name
+        assert broker["connected"] is False
+        assert broker["account"] is None
+        # No session, no positions to price: unknown, not a confident zero.
+        assert broker["open_risk"] is None
+        assert broker["ledger_available"] is True
+        realised = broker["realised"]
+        assert realised["closed_positions"] == 0
+        # Nothing measured means no ratio, which the console renders as an
+        # em dash. 0.0 here would read as a measured 0.00% win rate.
+        assert realised["win_rate_pct"] is None
+        assert realised["profit_factor"] is None
+        assert realised["net_realised"] is None
+        assert realised["note"]
+
+
+def test_performance_never_fabricates_a_portfolio_total(client):
+    body = client.get("/api/autotrader/performance").json()
+
+    assert "total" not in body
+    assert body["paper_source"] == "/api/paper/performance"
+    assert "never combined" in body["note"]
+
+
+def test_performance_sums_a_closed_reservation_from_the_ledger(client):
+    """A closed row's broker-reported money appears in that broker's summary."""
+
+    from dataclasses import replace
+
+    from app.execution.state import DatabaseExecutionStore, LedgerEntry
+
+    store = DatabaseExecutionStore()
+    row = LedgerEntry(
+        client_order_id="sg-performance",
+        broker="mt5",
+        symbol="EURUSD",
+        status="filled",
+        side="BUY",
+        volume=0.1,
+    )
+    store.reserve(row)
+    store.update(
+        replace(
+            row,
+            status="closed",
+            profit=25.0,
+            commission=-2.0,
+            swap=-1.0,
+        )
+    )
+
+    body = client.get("/api/autotrader/performance").json()
+    realised = body["brokers"]["mt5"]["realised"]
+
+    assert realised["closed_positions"] == 1
+    assert realised["net_realised"] == 22.0
+    assert realised["win_rate_pct"] == 100.0
+    # Only the broker that closed it reports the money.
+    assert body["brokers"]["ctrader"]["realised"]["closed_positions"] == 0

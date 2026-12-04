@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+from collections.abc import Sequence
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, HTTPException, Request
@@ -36,7 +37,7 @@ from app.broker.errors import (
     ExecutionDisabled,
     LiveTradingRefused,
 )
-from app.broker.models import Environment, ExecutionMode
+from app.broker.models import Environment, ExecutionMode, Position
 from app.broker.mt5 import MT5Adapter
 from app.config import Settings, settings
 from app.execution.authorisation import ExecutionAuthorisation
@@ -44,12 +45,15 @@ from app.execution.autotrade import close_demo_position, run_cycle, submit_ticke
 from app.execution.control import DatabaseExecutionControl
 from app.execution.engine import ExecutionEngine, ManagementRules
 from app.db.database import SessionLocal
+from app.execution.performance import summarise_realised
 from app.execution.state import DatabaseExecutionStore
 from app.execution.tracker import PositionTracker
 from app.execution.validation import compare_paper_and_broker
+from app.market_data.instruments import get_instrument
 from app.observability import metrics
 from app.observability.notifications import notify
 from app.risk.readout import broker_risk, panel_risk
+from app.risk.sizing import pip_value_per_lot
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +94,43 @@ def _mode(authorisation: ExecutionAuthorisation) -> ExecutionMode:
     if authorisation.demo_allowed:
         return ExecutionMode.DEMO
     return ExecutionMode.PAPER
+
+
+def _broker_open_risk(positions: Sequence[Position]) -> dict:
+    """Worst-case loss if every broker-side stop is hit.
+
+    Derived from the stop the broker actually holds, converted with the same
+    ``pip_value_per_lot`` the sizer uses, so the panel and the risk gate agree.
+    A position without a stop, or with a symbol the instrument table does not
+    know, is reported as *unpriced* rather than silently contributing zero.
+    """
+
+    total = 0.0
+    unpriced: list[str] = []
+    unprotected: list[str] = []
+    for position in positions:
+        distance = position.risk_distance
+        if distance is None or distance <= 0:
+            unprotected.append(position.position_id)
+            continue
+        try:
+            spec = get_instrument(position.symbol)
+            per_lot = pip_value_per_lot(position.symbol, settings)
+        except Exception:  # pragma: no cover - unknown symbol in the terminal
+            unpriced.append(position.position_id)
+            continue
+        if not spec.pip_size:
+            unpriced.append(position.position_id)
+            continue
+        total += (distance / spec.pip_size) * per_lot * float(position.volume)
+    return {
+        # A zero here means "no open position has a stop that can lose money",
+        # not "risk is unknown"; the caller only reports it when connected.
+        "amount": round(total, 2),
+        "unpriced": unpriced,
+        "unprotected": unprotected,
+        "complete": not unpriced and not unprotected,
+    }
 
 
 def _configured_brokers(config: Settings) -> list[str]:
@@ -803,6 +844,95 @@ def brokers_health() -> dict:
         "layer_enabled": authorisation.layer_enabled,
         "live_allowed": authorisation.live_allowed,
         "brokers": brokers,
+    }
+
+
+@router.get("/performance")
+def broker_performance() -> dict:
+    """Realised performance per broker account, from the durable ledger.
+
+    Read-only, and deliberately **not** a portfolio total: a paper balance and a
+    broker balance are different money and adding them would be a fiction. The
+    console uses this to show paper, MT5 and cTrader side by side.
+
+    Money comes from ``execution_records`` — positions this application closed
+    and the amounts the broker reported — never from a reconstructed equity
+    curve. A broker that was never connected still answers, because the ledger
+    outlives the session.
+    """
+
+    authorisation = _authorisation()
+    engine = _RUNTIME.engine
+    accounts = engine.accounts() if engine is not None else {}
+    positions = engine.positions() if engine is not None else []
+    daily = engine.daily_state() if engine is not None else {}
+
+    brokers: dict[str, dict] = {}
+    for name in ("mt5", "ctrader"):
+        account = accounts.get(name)
+        day = daily.get(name) or {}
+        adapter = engine.adapters.get(name) if engine is not None else None
+        try:
+            entries = _RUNTIME.store.closed_entries(name, limit=500)
+            ledger_available = True
+        except Exception as exc:  # pragma: no cover - the table may not exist yet
+            logger.warning(
+                "Execution ledger unavailable for performance",
+                extra={
+                    "event": "performance_ledger_unavailable",
+                    "broker": name,
+                    "reason": type(exc).__name__,
+                },
+            )
+            entries = []
+            ledger_available = False
+
+        realised = summarise_realised(
+            entries,
+            currency=(account or {}).get("currency"),
+            opening_balance=day.get("opening_balance"),
+        )
+        open_positions = [
+            position.to_dict() for position in positions if position.broker == name
+        ]
+        broker_positions = [
+            position for position in positions if position.broker == name
+        ]
+        connected = bool(adapter is not None and adapter.is_connected)
+        brokers[name] = {
+            "broker": name,
+            "connected": connected,
+            "environment": adapter.environment.value if connected else None,
+            "account": account,
+            "routed": authorisation.routes_broker(name),
+            "permitted": authorisation.permits_broker(name),
+            "deny_reason": authorisation.deny_reason(name),
+            "ledger_available": ledger_available,
+            "risk": broker_risk(
+                name,
+                account=account,
+                daily=day,
+                limit_pct=settings.daily_loss_limit_pct,
+            ),
+            "open_positions": open_positions,
+            #: No broker session means no positions to price, which is "unknown"
+            #: rather than a confident zero.
+            "open_risk": _broker_open_risk(broker_positions) if connected else None,
+            "realised": realised,
+        }
+
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "environment": authorisation.environment.value,
+        "live_allowed": authorisation.live_allowed,
+        "kill_switch": _kill_switch_snapshot(),
+        "brokers": brokers,
+        "paper_source": "/api/paper/performance",
+        "note": (
+            "Broker figures come from the execution ledger and the adapter's own "
+            "account snapshot. Paper performance is served separately and is "
+            "never combined with a broker total."
+        ),
     }
 
 

@@ -441,6 +441,43 @@ actually take an order (`ARMED · MT5+CTRADER`), or says `NO BROKER ROUTED` when
 the layer is enabled but routing, an approval or an adapter state leaves none —
 an enabled layer alone is not the same as a usable order path.
 
+### Performance is per account, never blended
+
+Below the matrix sits one **Account** block with a tab per account — Paper,
+MetaTrader 5, cTrader — and no "all accounts" tab. There is deliberately no
+combined figure: a paper balance is an internal ledger entry and a broker
+balance is broker money, so a total would be a number that exists nowhere.
+
+| Tab | Source | What it can honestly show |
+| --- | --- | --- |
+| Paper | `/api/paper/account`, `/api/paper/positions`, `/api/paper/performance` | balance, equity, open risk, per-trade budget, win rate, profit factor, drawdown, equity curve |
+| MT5 | `GET /api/autotrader/performance` + the adapter's account snapshot | balance, equity, free margin, open risk, realised today, closed trades, win rate, profit factor, realised drawdown, open positions |
+| cTrader | the same endpoint, independently | the same questions, independently answered |
+
+`GET /api/autotrader/performance` reads `execution_records` for rows the engine
+marked `closed` and sums the money the broker reported for them
+(`profit + commission + swap`). Four consequences are visible in the UI:
+
+1. **No reconstructed equity curve.** Deposits, withdrawals, deals placed in the
+   terminal by hand and corporate actions move a broker balance without leaving
+   a row here, so the *Cumulative realised P&L* chart is labelled as ledger
+   records and explicitly not an account equity curve.
+2. **An unreported result is excluded, not zeroed.** A closed row whose
+   `profit` is `NULL` is counted in `closed_positions` but in no money or ratio;
+   the panel says how many were excluded (`unreported_positions`). The
+   development ledger holds exactly such a row, which is why the cTrader tab
+   reads `CLOSED TRADES 1` with `WIN RATE —`.
+3. **A missing cost is flagged.** If `commission` or `swap` is `NULL` the net is
+   profit-only and `costs_incomplete` says so.
+4. **No session means unknown.** Balance, equity, margin and open risk render
+   `—` when the adapter is not connected; open risk is the worst case if every
+   broker-side stop is hit, computed with the same `pip_value_per_lot` the sizer
+   uses, and a position without a stop is flagged rather than counted as safe.
+
+Live accounts are shown as a locked scope in both the matrix and each broker
+panel (`LIVE LOCKED`): this build has no live execution path, so there is no
+live balance or live performance to display.
+
 ## Lifecycle log and the Execution Centre
 
 `execution_records` answers *"what is the state of this order now?"*. It cannot

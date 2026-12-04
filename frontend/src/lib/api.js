@@ -142,6 +142,7 @@ export const endpoints = {
   autotraderProtect: (broker) => api.post('/api/autotrader/protect', broker ? { broker } : {}),
   autotraderReconcile: (broker) => api.post('/api/autotrader/reconcile', broker ? { broker } : {}),
   brokerHealth: () => api.get('/api/autotrader/brokers/health'),
+  autotraderPerformance: () => api.get('/api/autotrader/performance'),
   executions: (params) => {
     const query = new URLSearchParams();
     if (params?.broker) query.set('broker', params.broker);

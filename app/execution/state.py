@@ -43,6 +43,12 @@ __all__ = [
 #: cancellation or a rejection removes a key from the open set.
 OPEN_STATUSES = ("reserved", "submitted", "partial", "filled", "unknown")
 
+#: A reservation the engine marked closed: the position is flat at the broker,
+#: so whatever money the broker reported for it is realised.  Cancellations and
+#: rejections are terminal too, but they never traded and are excluded by design
+#: — counting them as losses would invent a loss.
+CLOSED_STATUSES = ("closed",)
+
 
 @dataclass(frozen=True)
 class LedgerKey:
@@ -213,6 +219,12 @@ class ExecutionStore(ABC):
     @abstractmethod
     def recent(self, limit: int = 50) -> list[LedgerEntry]: ...
 
+    @abstractmethod
+    def closed_entries(
+        self, broker: str | None = None, limit: int = 500
+    ) -> list[LedgerEntry]:
+        """Closed reservations, newest first: the realised-trade history."""
+
 
 class _MemoryState:
     def __init__(self) -> None:
@@ -262,6 +274,19 @@ class InMemoryExecutionStore(ExecutionStore):
                 key=lambda entry: entry.updated_at,
                 reverse=True,
             )
+        return entries[: max(1, limit)]
+
+    def closed_entries(
+        self, broker: str | None = None, limit: int = 500
+    ) -> list[LedgerEntry]:
+        with self._state.lock:
+            entries = [
+                entry
+                for entry in self._state.entries.values()
+                if entry.status in CLOSED_STATUSES
+                and (broker is None or entry.broker == broker)
+            ]
+        entries.sort(key=lambda entry: entry.updated_at, reverse=True)
         return entries[: max(1, limit)]
 
 
@@ -416,6 +441,25 @@ class DatabaseExecutionStore(ExecutionStore):
                 select(ExecutionRecord)
                 .order_by(ExecutionRecord.updated_at.desc())
                 .limit(max(1, limit))
+            ).scalars()
+            return [_to_entry(record) for record in records]
+        finally:
+            session.close()
+
+    def closed_entries(
+        self, broker: str | None = None, limit: int = 500
+    ) -> list[LedgerEntry]:
+        session = self._session()
+        try:
+            statement = select(ExecutionRecord).where(
+                ExecutionRecord.status.in_(CLOSED_STATUSES)
+            )
+            if broker is not None:
+                statement = statement.where(ExecutionRecord.broker == broker)
+            records = session.execute(
+                statement.order_by(ExecutionRecord.updated_at.desc()).limit(
+                    max(1, limit)
+                )
             ).scalars()
             return [_to_entry(record) for record in records]
         finally:

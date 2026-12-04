@@ -1,0 +1,558 @@
+/**
+ * Account-scoped performance.
+ *
+ * One switcher, one panel per account: the internal paper ledger, the MT5
+ * account and the cTrader account. The panels are separate on purpose — a
+ * paper balance and a broker balance are different money, and a single blended
+ * "portfolio" figure would be a number that exists nowhere.
+ *
+ * Broker money is never reconstructed: it is what the adapter reported, or
+ * what the ledger recorded for a position this application closed. An account
+ * with no session shows em dashes, and a ratio with no sample shows one too.
+ */
+import { useMemo, useState } from 'react';
+import { Lock, RefreshCw, ShieldCheck } from 'lucide-react';
+import { EquityArea, SignedBars } from './charts.jsx';
+import { Badge, Button, Callout, Card, ErrorNote, Loading, StatTile } from './ui.jsx';
+import { endpoints } from '../lib/api.js';
+import { BROKER_DISPLAY_NAMES, brokerStateLabel, brokerStateTone } from '../lib/brokers.js';
+import { useApi } from '../lib/hooks.js';
+import { money, pct, ratioMetric, signedMoney } from '../lib/format.js';
+
+const SCOPES = [
+  { id: 'paper', label: 'Paper', kind: 'paper' },
+  { id: 'mt5', label: BROKER_DISPLAY_NAMES.mt5, kind: 'broker', broker: 'mt5' },
+  { id: 'ctrader', label: BROKER_DISPLAY_NAMES.ctrader, kind: 'broker', broker: 'ctrader' },
+];
+
+const LIVE_NOTE =
+  'A live account is not reachable from this build: the execution layer is demo-only and every adapter refuses a live account, so there is no live balance or live performance to show.';
+
+function PanelHeader({ title, subtitle, badges, right }) {
+  return (
+    <div className="flex flex-wrap items-start justify-between gap-2">
+      <div>
+        <h2 className="text-sm font-semibold">{title}</h2>
+        <p className="text-xs text-zinc-400 max-w-2xl">{subtitle}</p>
+      </div>
+      <div className="flex flex-wrap items-center gap-1.5">
+        {badges}
+        {right}
+      </div>
+    </div>
+  );
+}
+
+function PaperPanel({ status, navigate }) {
+  const account = useApi(() => endpoints.paperAccount(), [], { pollMs: 20000 });
+  const positions = useApi(() => endpoints.paperPositions(), [], { pollMs: 20000 });
+  const trades = useApi(() => endpoints.paperTrades(250), [], { pollMs: 20000 });
+  const performance = useApi(() => endpoints.paperPerformance(), [], { pollMs: 20000 });
+
+  const paper = account.data;
+  const metrics = performance.data?.metrics || {};
+  const closed = trades.data?.trades || [];
+
+  //: Ratios need trades before they mean anything: compute_metrics() answers
+  //: 0.0 for win rate and drawdown on an empty ledger.
+  const totalTrades = Number(metrics.total_trades ?? closed.length ?? 0);
+  const winRate = ratioMetric(metrics.win_rate_pct, totalTrades);
+  const profitFactor = ratioMetric(metrics.profit_factor, totalTrades);
+  const maxDrawdown = ratioMetric(metrics.max_drawdown_pct, totalTrades);
+
+  const equitySeries = useMemo(() => {
+    if (!paper) return [];
+    const start = Number(paper.starting_balance) || 0;
+    const ordered = [...closed].sort((a, b) => new Date(a.closed_at) - new Date(b.closed_at));
+    let running = start;
+    const points = [{ label: 'start', equity: Number(start.toFixed(2)) }];
+    ordered.forEach((trade) => {
+      running += Number(trade.pnl) || 0;
+      points.push({
+        label: new Date(trade.closed_at).toISOString().slice(5, 10),
+        equity: Number(running.toFixed(2)),
+      });
+    });
+    points.push({ label: 'now', equity: Number(Number(paper.equity).toFixed(2)) });
+    return points;
+  }, [closed, paper]);
+
+  const dailyPnl = useMemo(() => {
+    const buckets = new Map();
+    closed.forEach((trade) => {
+      const key = new Date(trade.closed_at).toISOString().slice(0, 10);
+      buckets.set(key, (buckets.get(key) || 0) + Number(trade.pnl || 0));
+    });
+    return [...buckets.entries()]
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .slice(-8)
+      .map(([label, value]) => ({ label: label.slice(5), value: Number(value.toFixed(2)) }));
+  }, [closed]);
+
+  const openPositions = positions.data?.open_positions || [];
+
+  if (account.loading && !paper) return <Loading />;
+
+  return (
+    <div className="space-y-4">
+      <PanelHeader
+        title="Paper account"
+        subtitle={`Simulated fills in ${paper?.currency || 'USD'}, settled by the internal ledger. No broker balance is mixed in and nothing here is a broker figure.`}
+        badges={<Badge variant="warning">SIMULATED · NOT A BROKER ACCOUNT</Badge>}
+      />
+      <ErrorNote error={account.error || positions.error || trades.error || performance.error} />
+
+      {paper ? (
+        <div className="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-8 gap-2.5">
+          <StatTile label="Paper balance" value={money(paper.balance, paper.currency)} sub={paper.currency} />
+          <StatTile label="Paper equity" value={money(paper.equity, paper.currency)} tone="accent" />
+          <StatTile label="Open risk" value={money(paper.open_risk, paper.currency)} sub={`${paper.open_positions} position(s)`} />
+          <StatTile
+            label="Risk / trade"
+            value={money(paper.risk_budget_per_trade, paper.currency)}
+            sub={`${paper.risk_per_trade_pct ?? status?.risk_policy?.risk_per_trade_pct ?? '—'}% of equity`}
+          />
+          <StatTile label="Closed trades" value={metrics.total_trades ?? closed.length} />
+          <StatTile
+            label="Win rate"
+            value={winRate != null ? pct(winRate) : '—'}
+            sub={winRate == null ? 'no closed trades' : undefined}
+            tone={winRate == null ? 'neutral' : 'accent'}
+          />
+          <StatTile
+            label="Profit factor"
+            value={profitFactor != null ? profitFactor : '—'}
+            sub={profitFactor == null ? 'no closed trades' : undefined}
+            tone={profitFactor == null ? 'neutral' : profitFactor >= 1 ? 'positive' : 'negative'}
+          />
+          <StatTile
+            label="Max drawdown"
+            value={maxDrawdown != null ? pct(maxDrawdown) : '—'}
+            sub={maxDrawdown == null ? 'no closed trades' : undefined}
+            tone={maxDrawdown == null ? 'neutral' : 'warning'}
+          />
+        </div>
+      ) : (
+        <Callout tone="warning" title="Paper account unavailable">
+          The API did not return an account summary. Nothing is being shown as zero.
+        </Callout>
+      )}
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <Card className="lg:col-span-6 p-4">
+          <div className="flex items-center justify-between mb-2">
+            <div>
+              <h2 className="text-sm font-semibold">Paper equity curve</h2>
+              <p className="text-xs text-zinc-400">Reconstructed from closed paper trades — not a backtest.</p>
+            </div>
+            <Badge variant="purple">PAPER</Badge>
+          </div>
+          <EquityArea data={equitySeries} height={210} />
+        </Card>
+
+        <Card className="lg:col-span-3 p-4">
+          <h2 className="text-sm font-semibold mb-1">Daily realised P&amp;L</h2>
+          <p className="text-xs text-zinc-400 mb-2">Grouped by close date (UTC).</p>
+          <SignedBars data={dailyPnl} height={200} />
+        </Card>
+
+        <Card className="lg:col-span-3 p-4 flex flex-col justify-between">
+          <div>
+            <h2 className="text-sm font-semibold mb-2">Risk consumption</h2>
+            <div className="space-y-3 text-xs">
+              <div>
+                <div className="flex justify-between mb-1">
+                  <span className="text-zinc-400">Open risk / budget</span>
+                  <span className="font-mono">
+                    {money(paper?.open_risk, paper?.currency)} / {money((paper?.equity || 0) * 0.01, paper?.currency)}
+                  </span>
+                </div>
+                <div className="h-2 bg-[#0B0D12] rounded-full overflow-hidden border border-[#1E2230]">
+                  <div
+                    className="h-full bg-amber-400"
+                    style={{
+                      width: `${Math.min(100, Math.max(2, (Number(paper?.open_risk || 0) / Math.max(1, Number(paper?.equity || 0) * 0.01)) * 100))}%`,
+                    }}
+                  />
+                </div>
+                <p className="text-[11px] text-zinc-500 mt-1">Bar compares open risk with the 1% open-risk ceiling.</p>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-zinc-400">Kill switch</span>
+                <Badge variant={status?.kill_switch?.halted ? 'danger' : 'success'}>
+                  {status?.kill_switch?.halted ? 'ENGAGED' : 'RELEASED'}
+                </Badge>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-zinc-400">Week realised</span>
+                <span className="font-mono">{signedMoney(status?.paper?.week_realised_pnl ?? 0, paper?.currency)}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-zinc-400">Loss streak</span>
+                <span className="font-mono">{status?.paper?.consecutive_losses ?? '—'}</span>
+              </div>
+            </div>
+          </div>
+          <Button variant="secondary" className="mt-3" onClick={() => navigate('risk')}>
+            <ShieldCheck className="w-3.5 h-3.5" /> Open risk centre
+          </Button>
+        </Card>
+      </div>
+
+      <Card className="p-4">
+        <div className="flex items-center justify-between mb-3">
+          <div>
+            <h2 className="text-sm font-semibold">Open paper positions</h2>
+            <p className="text-xs text-zinc-400">Simulated fills only; no broker order exists for them.</p>
+          </div>
+          <Button variant="secondary" onClick={() => navigate('terminal')}>Open terminal</Button>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs text-left">
+            <thead className="text-[11px] uppercase text-zinc-400 border-b border-[#1E2230]">
+              <tr>
+                <th className="py-2 pr-3">Symbol</th>
+                <th className="py-2 px-2">Side</th>
+                <th className="py-2 px-2">Lots</th>
+                <th className="py-2 px-2">Entry</th>
+                <th className="py-2 px-2">Mark</th>
+                <th className="py-2 px-2">Unrealised</th>
+                <th className="py-2 pl-2 text-right">Risk</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#181C28] font-mono">
+              {openPositions.map((position) => (
+                <tr key={position.id} className="hover:bg-[#151822]">
+                  <td className="py-2 pr-3 font-sans font-semibold">{position.symbol}</td>
+                  <td className={`py-2 px-2 ${position.direction === 'BUY' ? 'text-emerald-400' : 'text-rose-400'}`}>{position.direction}</td>
+                  <td className="py-2 px-2">{position.lots}</td>
+                  <td className="py-2 px-2">{position.entry_price}</td>
+                  <td className="py-2 px-2">{position.mark_price ?? '—'}</td>
+                  <td className={`py-2 px-2 ${position.unrealised_pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                    {signedMoney(position.unrealised_pnl, paper?.currency)}
+                  </td>
+                  <td className="py-2 pl-2 text-right">{money(position.risk_amount, paper?.currency)}</td>
+                </tr>
+              ))}
+              {!openPositions.length ? (
+                <tr>
+                  <td colSpan="7" className="py-6 text-center text-zinc-500 font-sans">
+                    No open paper positions.
+                  </td>
+                </tr>
+              ) : null}
+            </tbody>
+          </table>
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+
+/**
+ * One broker account.
+ *
+ * ``payload`` is ``/api/autotrader/performance`` for this broker: the adapter's
+ * own account snapshot plus the ledger's realised history. Neither is
+ * reconstructed, and when there is no session the money columns say so instead
+ * of showing the last number seen.
+ */
+function BrokerPanel({ name, payload, health, status }) {
+  const account = payload?.account || null;
+  const realised = payload?.realised || {};
+  const risk = payload?.risk || {};
+  const daily = risk.daily || {};
+  const drawdown = risk.drawdown || {};
+  const connected = Boolean(payload?.connected);
+  const currency = account?.currency;
+  const openPositions = payload?.open_positions || [];
+  const openRisk = payload?.open_risk;
+  const sample = Number(realised.reported_positions || 0);
+
+  const winRate = ratioMetric(realised.win_rate_pct, sample);
+  const profitFactor = ratioMetric(realised.profit_factor, sample);
+  const maxDrawdown = ratioMetric(realised.max_drawdown, sample);
+  const maxDrawdownPct = ratioMetric(realised.max_drawdown_pct, sample);
+  const curve = (realised.curve || []).map((point) => ({
+    label: point.label,
+    equity: point.value,
+  }));
+  const dailyBars = (realised.daily || []).map((row) => ({
+    label: row.label,
+    value: row.value,
+  }));
+
+  const noSession = connected ? undefined : 'adapter not connected';
+  const state = health?.state || (payload ? 'disconnected' : 'unknown');
+
+  return (
+    <div className="space-y-4">
+      <PanelHeader
+        title={`${BROKER_DISPLAY_NAMES[name]} account`}
+        subtitle={
+          connected
+            ? 'Balance, equity and positions come from the adapter. Realised money comes from the execution ledger, using the amounts the broker reported for positions this application closed.'
+            : 'No broker session is open, so balance, equity and positions are unknown. The realised history below is still real: it is read from the ledger, which outlives the session.'
+        }
+        badges={
+          <>
+            <Badge variant={brokerStateTone(state)}>{brokerStateLabel(state)}</Badge>
+            <Badge variant={payload?.environment === 'live' ? 'danger' : 'neutral'}>
+              {String(payload?.environment || account?.environment || 'demo').toUpperCase()}
+            </Badge>
+            <Badge variant={payload?.routed ? 'warning' : 'neutral'}>
+              {payload?.routed ? 'ROUTED' : 'NOT ROUTED'}
+            </Badge>
+            <Badge variant="danger">
+              <Lock className="w-3 h-3" /> LIVE LOCKED
+            </Badge>
+          </>
+        }
+      />
+
+      {health?.detail ? <p className="text-[11px] text-zinc-400">{health.detail}</p> : null}
+
+      <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-9 gap-2.5">
+        <StatTile
+          label="Balance"
+          value={account ? money(account.balance, currency) : '—'}
+          sub={account ? currency : noSession}
+        />
+        <StatTile
+          label="Equity"
+          value={account ? money(account.equity, currency) : '—'}
+          sub={account ? currency : noSession}
+          tone="accent"
+        />
+        <StatTile
+          label="Free margin"
+          value={account ? money(account.margin_available, currency) : '—'}
+          sub={account ? undefined : noSession}
+        />
+        <StatTile
+          label="Open risk"
+          value={connected && openRisk ? money(openRisk.amount, currency) : '—'}
+          sub={`${openPositions.length} position(s)`}
+        />
+        <StatTile
+          label="Realised today"
+          value={daily.known ? money(daily.realised_pnl, currency) : '—'}
+          sub={daily.known ? `limit ${money(daily.limit, currency)}` : 'no reconciled baseline'}
+          tone={daily.known && daily.realised_pnl < 0 ? 'negative' : 'neutral'}
+        />
+        <StatTile label="Closed trades" value={realised.closed_positions ?? 0} />
+        <StatTile
+          label="Win rate"
+          value={winRate != null ? pct(winRate) : '—'}
+          sub={winRate == null ? 'nothing reported yet' : undefined}
+          tone={winRate == null ? 'neutral' : 'accent'}
+        />
+        <StatTile
+          label="Profit factor"
+          value={profitFactor != null ? profitFactor : '—'}
+          sub={profitFactor == null ? 'no realised loss' : undefined}
+          tone={profitFactor == null ? 'neutral' : profitFactor >= 1 ? 'positive' : 'negative'}
+        />
+        <StatTile
+          label="Max drawdown"
+          value={maxDrawdown != null ? money(maxDrawdown, currency) : '—'}
+          sub={maxDrawdownPct != null ? `${pct(maxDrawdownPct)} of opening balance` : 'realised peak-to-trough'}
+          tone={maxDrawdown == null ? 'neutral' : 'warning'}
+        />
+      </div>
+
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <Card className="lg:col-span-7 p-4">
+          <div className="flex items-center justify-between mb-2">
+            <div>
+              <h2 className="text-sm font-semibold">Cumulative realised P&amp;L</h2>
+              <p className="text-xs text-zinc-400">
+                Ledger records only, in close order. This is not an account equity curve: deposits,
+                withdrawals and deals placed outside this application are not in it.
+              </p>
+            </div>
+            <Badge variant="neutral">{String(name).toUpperCase()}</Badge>
+          </div>
+          <EquityArea data={curve} height={210} colour="#38BDF8" />
+        </Card>
+
+        <Card className="lg:col-span-5 p-4">
+          <h2 className="text-sm font-semibold mb-1">Realised P&amp;L by close date</h2>
+          <p className="text-xs text-zinc-400 mb-2">Grouped by close date (UTC), from the ledger.</p>
+          <SignedBars data={dailyBars} height={200} />
+        </Card>
+      </div>
+
+      <Card className="p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+          <div>
+            <h2 className="text-sm font-semibold">Open positions at the broker</h2>
+            <p className="text-xs text-zinc-400">
+              As the adapter reports them. A position without a stop is flagged, not assumed safe.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {drawdown.known ? (
+              <Badge variant={drawdown.pct >= (status?.risk_policy?.max_drawdown_pct || 100) ? 'danger' : 'neutral'}>
+                EQUITY DRAWDOWN {pct(drawdown.pct)}
+              </Badge>
+            ) : (
+              <Badge variant="neutral">DRAWDOWN UNKNOWN</Badge>
+            )}
+            {openRisk && !openRisk.complete ? (
+              <Badge variant="danger">
+                {openRisk.unprotected.length + openRisk.unpriced.length} UNPRICED/UNPROTECTED
+              </Badge>
+            ) : null}
+          </div>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs text-left">
+            <thead className="text-[11px] uppercase text-zinc-400 border-b border-[#1E2230]">
+              <tr>
+                <th className="py-2 pr-3">Symbol</th>
+                <th className="py-2 px-2">Side</th>
+                <th className="py-2 px-2">Lots</th>
+                <th className="py-2 px-2">Entry</th>
+                <th className="py-2 px-2">Stop</th>
+                <th className="py-2 px-2">Target</th>
+                <th className="py-2 pl-2 text-right">Unrealised</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#181C28] font-mono">
+              {openPositions.map((position) => (
+                <tr key={position.position_id} className="hover:bg-[#151822]">
+                  <td className="py-2 pr-3 font-sans font-semibold">{position.symbol}</td>
+                  <td className={`py-2 px-2 ${position.side === 'BUY' ? 'text-emerald-400' : 'text-rose-400'}`}>{position.side}</td>
+                  <td className="py-2 px-2">{position.volume}</td>
+                  <td className="py-2 px-2">{position.entry_price}</td>
+                  <td className={`py-2 px-2 ${position.protected ? '' : 'text-rose-400 font-semibold'}`}>
+                    {position.stop_price ?? 'NONE'}
+                  </td>
+                  <td className="py-2 px-2">{position.target_price ?? '—'}</td>
+                  <td className={`py-2 pl-2 text-right ${position.unrealised_pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                    {signedMoney(position.unrealised_pnl, currency)}
+                  </td>
+                </tr>
+              ))}
+              {!openPositions.length ? (
+                <tr>
+                  <td colSpan="7" className="py-6 text-center text-zinc-500 font-sans">
+                    {connected ? 'No open positions at this broker.' : 'No broker session, so no positions can be read.'}
+                  </td>
+                </tr>
+              ) : null}
+            </tbody>
+          </table>
+        </div>
+      </Card>
+
+      <div className="space-y-1.5">
+        {realised.note ? <p className="text-[11px] text-zinc-500">{realised.note}</p> : null}
+        {Number(realised.unreported_positions || 0) > 0 ? (
+          <p className="text-[11px] text-amber-200/85">
+            {realised.unreported_positions} closed position
+            {realised.unreported_positions === 1 ? '' : 's'} have no broker-reported result. They are
+            excluded from every figure above rather than counted as zero.
+          </p>
+        ) : null}
+        {Number(realised.costs_incomplete || 0) > 0 ? (
+          <p className="text-[11px] text-amber-200/85">
+            {realised.costs_incomplete} position{realised.costs_incomplete === 1 ? ' is' : 's are'} missing a
+            reported commission or swap, so {realised.costs_incomplete === 1 ? 'its' : 'their'} net is profit only.
+          </p>
+        ) : null}
+        {!connected ? <p className="text-[11px] text-zinc-500">{LIVE_NOTE}</p> : null}
+      </div>
+    </div>
+  );
+}
+
+
+/**
+ * The account switcher.
+ *
+ * Only one account is shown at a time and there is no "all accounts" tab: a
+ * paper balance and a broker balance are not the same currency of truth, so a
+ * combined figure would be a number that exists nowhere.
+ */
+export default function AccountPerformance({ status, navigate }) {
+  const [scope, setScope] = useState('paper');
+  const [tick, setTick] = useState(0);
+  const brokerPerformance = useApi(() => endpoints.autotraderPerformance(), [], {
+    pollMs: 20000,
+  });
+  const health = useApi(() => endpoints.brokerHealth(), [], { pollMs: 30000 });
+
+  const active = SCOPES.find((item) => item.id === scope) || SCOPES[0];
+
+  const refreshAll = () => {
+    brokerPerformance.refresh();
+    health.refresh();
+    // Remounting the paper panel re-reads the paper endpoints it owns.
+    setTick((value) => value + 1);
+  };
+
+  let panel;
+  if (active.kind === 'paper') {
+    panel = <PaperPanel key={`paper-${tick}`} status={status} navigate={navigate} />;
+  } else if (brokerPerformance.error && !brokerPerformance.data) {
+    panel = <ErrorNote error={brokerPerformance.error} onRetry={refreshAll} />;
+  } else if (brokerPerformance.loading && !brokerPerformance.data) {
+    panel = <Loading />;
+  } else {
+    panel = (
+      <BrokerPanel
+        name={active.broker}
+        payload={brokerPerformance.data?.brokers?.[active.broker]}
+        health={health.data?.brokers?.[active.broker]}
+        status={status}
+      />
+    );
+  }
+
+  return (
+    <div className="space-y-4">
+      <Card className="p-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[11px] uppercase tracking-wider text-zinc-400 mr-1">Account</span>
+            {SCOPES.map((item) => {
+              const selected = item.id === active.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setScope(item.id)}
+                  aria-pressed={selected}
+                  className={`px-2.5 py-1 rounded-md text-xs border transition-colors ${
+                    selected
+                      ? 'bg-violet-500/15 text-violet-200 border-violet-500/40'
+                      : 'bg-[#0B0D12] text-zinc-400 border-[#24293B] hover:text-zinc-200'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              );
+            })}
+          </div>
+          <div className="flex items-center gap-1.5">
+            <Badge variant="neutral">ONE ACCOUNT AT A TIME</Badge>
+            <Button variant="secondary" onClick={refreshAll} disabled={brokerPerformance.loading}>
+              <RefreshCw className={`w-3 h-3 ${brokerPerformance.loading ? 'animate-spin' : ''}`} /> Refresh
+            </Button>
+          </div>
+        </div>
+        <p className="text-[11px] text-zinc-500 mt-1.5">
+          Each tab is one account, and no figure is added across them. Live accounts are locked in this
+          build, so they are reported as refusals rather than numbers.
+        </p>
+      </Card>
+
+      {panel}
+    </div>
+  );
+}
+
