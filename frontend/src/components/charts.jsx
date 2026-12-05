@@ -17,6 +17,19 @@ import {
 } from 'recharts';
 import { price as fmtPrice, shortTime } from '../lib/format.js';
 
+/**
+ * Props that give a recharts chart an accessible identity.
+ *
+ * Recharts makes its SVG focusable and announces it as an "application" when the
+ * accessibility layer is on, which leaves a keyboard user on an unnamed element
+ * with no way to know what it is. These charts are a visual restatement of
+ * figures that are also on screen as text, so they are labelled images rather
+ * than interactive applications: named for a screen reader, not a tab stop.
+ */
+function chartA11y(label) {
+  return { role: 'img', 'aria-label': label, accessibilityLayer: false };
+}
+
 const TOOLTIP_STYLE = {
   backgroundColor: '#12151E',
   borderColor: '#272C3F',
@@ -82,7 +95,7 @@ export function CandlestickChart({
 
   if (!data.length || !bounds) {
     return (
-      <div className="h-56 grid place-items-center text-xs text-zinc-500 border border-dashed border-[#252A3C] rounded-lg">
+      <div className="h-56 grid place-items-center text-xs text-muted border border-dashed border-[#252A3C] rounded-lg">
         No candles available for this selection.
       </div>
     );
@@ -120,7 +133,10 @@ export function CandlestickChart({
         <span className="text-zinc-400">H <strong className="text-emerald-400">{fmtPrice(active.high, digits)}</strong></span>
         <span className="text-zinc-400">L <strong className="text-rose-400">{fmtPrice(active.low, digits)}</strong></span>
         <span className="text-zinc-400">C <strong className="text-violet-300">{fmtPrice(active.close, digits)}</strong></span>
-        <span className="text-zinc-500">hover the bars to inspect</span>
+        {/* One string, true on every device: a breakpoint cannot tell a phone from
+            a touch tablet, and guessing "hover" at 768px is advice that device
+            cannot take. */}
+        <span className="text-muted">hover or tap a bar to inspect</span>
       </div>
 
       <div className="w-full overflow-x-auto bg-[#0B0D12] border border-[#1C202E] rounded-lg p-2">
@@ -206,7 +222,7 @@ export function CandlestickChart({
         </svg>
       </div>
 
-      <div className="flex flex-wrap gap-3 text-[10px] text-zinc-500 font-mono">
+      <div className="flex flex-wrap gap-3 text-[10px] text-muted font-mono">
         <span className="text-violet-400">— EMA20</span>
         <span className="text-sky-400">— EMA50</span>
         <span className="text-amber-400">-- EMA200</span>
@@ -216,14 +232,20 @@ export function CandlestickChart({
   );
 }
 
-export function EquityArea({ data, dataKey = 'equity', colour = '#8B5CF6', height = 200 }) {
+export function EquityArea({
+  data,
+  dataKey = 'equity',
+  colour = '#8B5CF6',
+  height = 200,
+  label = 'Equity curve',
+}) {
   if (!data?.length) {
-    return <div className="h-48 grid place-items-center text-xs text-zinc-500">No equity history yet.</div>;
+    return <div className="h-48 grid place-items-center text-xs text-muted">No equity history yet.</div>;
   }
   return (
     <div style={{ height }} className="w-full">
       <ResponsiveContainer width="100%" height="100%">
-        <AreaChart data={data}>
+        <AreaChart data={data} {...chartA11y(label)}>
           <defs>
             <linearGradient id={`grad-${dataKey}`} x1="0" y1="0" x2="0" y2="1">
               <stop offset="5%" stopColor={colour} stopOpacity={0.35} />
@@ -241,14 +263,21 @@ export function EquityArea({ data, dataKey = 'equity', colour = '#8B5CF6', heigh
   );
 }
 
-export function SignedBars({ data, dataKey = 'value', labelKey = 'label', height = 200 }) {
+export function SignedBars({
+  data,
+  dataKey = 'value',
+  labelKey = 'label',
+  height = 200,
+  label = 'Signed value per period',
+  emptyLabel = 'No daily P&L yet.',
+}) {
   if (!data?.length) {
-    return <div className="h-48 grid place-items-center text-xs text-zinc-500">No daily P&amp;L yet.</div>;
+    return <div className="h-48 grid place-items-center text-xs text-muted">{emptyLabel}</div>;
   }
   return (
     <div style={{ height }} className="w-full">
       <ResponsiveContainer width="100%" height="100%">
-        <BarChart data={data}>
+        <BarChart data={data} {...chartA11y(label)}>
           <CartesianGrid strokeDasharray="3 3" stroke="#1C202E" />
           <XAxis dataKey={labelKey} stroke="#71717A" fontSize={10} />
           <YAxis stroke="#71717A" fontSize={10} width={56} />
@@ -265,14 +294,21 @@ export function SignedBars({ data, dataKey = 'value', labelKey = 'label', height
   );
 }
 
-export function SimpleLine({ data, dataKey, labelKey = 'label', colour = '#38BDF8', height = 200 }) {
+export function SimpleLine({
+  data,
+  dataKey,
+  labelKey = 'label',
+  colour = '#38BDF8',
+  height = 200,
+  label = 'Line series over time',
+}) {
   if (!data?.length) {
-    return <div className="h-48 grid place-items-center text-xs text-zinc-500">No series to plot.</div>;
+    return <div className="h-48 grid place-items-center text-xs text-muted">No series to plot.</div>;
   }
   return (
     <div style={{ height }} className="w-full">
       <ResponsiveContainer width="100%" height="100%">
-        <LineChart data={data}>
+        <LineChart data={data} {...chartA11y(label)}>
           <CartesianGrid strokeDasharray="3 3" stroke="#1C202E" />
           <XAxis dataKey={labelKey} stroke="#71717A" fontSize={10} />
           <YAxis stroke="#71717A" fontSize={10} width={56} domain={['auto', 'auto']} />

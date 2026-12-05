@@ -65,9 +65,12 @@ export default function SafetyPanel({ status, error, loading, onRefresh }) {
           </div>
           <div>
             <div className="flex items-center gap-2 flex-wrap">
-              <span className="text-xs font-semibold uppercase tracking-wider text-zinc-200">
+              {/* A heading, not a span: this is the first labelled section of
+                  every page, and an outline that starts at the page title hides
+                  it from anyone navigating by headings. */}
+              <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-200">
                 Execution safety &amp; architecture boundary
-              </span>
+              </h2>
               <Badge variant="purple">server-enforced</Badge>
             </div>
             <p className="text-[11px] text-zinc-400 mt-0.5 max-w-xl">
@@ -108,20 +111,20 @@ export default function SafetyPanel({ status, error, loading, onRefresh }) {
           <span className={authDisabled ? 'text-amber-300' : 'text-zinc-400'}>
             API AUTH: {security ? (security.api_auth_enabled ? 'REQUIRED' : 'DISABLED (LOCAL DEV)') : 'UNKNOWN'}
           </span>
-          <span className="text-zinc-600">|</span>
+          <span className="text-muted">|</span>
           <span className={stale ? 'text-rose-400 font-semibold' : 'text-zinc-400'}>
             DATA: {market?.provider?.name || 'unknown'}
             {market?.synthetic ? ' · SIMULATED' : ''}
             {market?.latest_bar ? ` · newest ${market.timeframe} bar ${relativeAge(market.age_minutes)} old` : ''}
             {stale ? ' — STALE, ENTRIES BLOCKED' : ''}
           </span>
-          <span className="text-zinc-600">|</span>
+          <span className="text-muted">|</span>
           <span className={routing === 'hybrid' ? 'text-violet-300' : 'text-zinc-400'}>
             ROUTING: {routingLabel(routing).toUpperCase()} · DUAL {execution?.dual_execution ? 'ON' : 'OFF'}
           </span>
-          <span className="text-zinc-600">|</span>
+          <span className="text-muted">|</span>
           <span
-            className="text-zinc-500"
+            className="text-muted"
             title={status?.risk_policy ? `${status.risk_policy.risk_per_trade_pct}% per trade, ${status.risk_policy.daily_loss_limit_pct}% daily loss limit, ${status.risk_policy.max_drawdown_pct}% maximum drawdown` : 'risk policy unavailable'}
           >
             RISK {status?.risk_policy ? `${status.risk_policy.risk_per_trade_pct} / ${status.risk_policy.daily_loss_limit_pct} / ${status.risk_policy.max_drawdown_pct}%` : '—'}

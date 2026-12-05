@@ -111,13 +111,13 @@ export default function SectionForm({ section, document, onSaved, notify, extra,
               {reconnectPending ? <Badge variant="warning">reconnect required</Badge> : null}
               {isDirty ? <Badge variant="purple">unsaved changes</Badge> : null}
             </div>
-            <p className="text-[11px] text-zinc-500 mt-0.5">
+            <p className="text-[11px] text-muted mt-0.5">
               Values are validated by the server; the console cannot store an unsafe one.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <div className="relative">
-              <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-2 top-1/2 -translate-y-1/2" />
+              <Search className="w-3.5 h-3.5 text-muted absolute left-2 top-1/2 -translate-y-1/2" />
               <input
                 value={search}
                 onChange={(event) => setSearch(event.target.value)}
@@ -151,14 +151,14 @@ export default function SectionForm({ section, document, onSaved, notify, extra,
           />
         ))}
         {!visible.length ? (
-          <div className="col-span-full py-6 text-center text-xs text-zinc-500">No field matches that search.</div>
+          <div className="col-span-full py-6 text-center text-xs text-muted">No field matches that search.</div>
         ) : null}
       </div>
 
       {extra}
 
       <Card className="p-3.5 flex flex-wrap items-center justify-between gap-2 sticky bottom-3">
-        <div className="text-[11px] text-zinc-500">
+        <div className="text-[11px] text-muted">
           {isDirty ? `${dirtyKeys.length} field(s) changed` : 'No pending changes'}
         </div>
         <div className="flex items-center gap-2">

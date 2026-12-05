@@ -5,7 +5,7 @@
  * prompt live here. No page can act on the broker unless the server says the
  * control is enabled, and the shell re-reads that verdict every 15 seconds.
  */
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Bell,
@@ -106,8 +106,8 @@ function accountsSummary(automation) {
 }
 
 const NAV_ITEMS = [
-  { id: 'command-centre', label: 'Command Centre', icon: Radar },
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+  { id: 'command-centre', label: 'Command Centre', icon: Radar },
   { id: 'intelligence', label: 'Market Intelligence', icon: LineChart },
   { id: 'live-market', label: 'Live Market', icon: Activity },
   { id: 'signals', label: 'Trading Signals', icon: Radio },
@@ -126,17 +126,93 @@ const NAV_ITEMS = [
   { id: 'settings', label: 'Settings', icon: SettingsIcon },
 ];
 
+//: The first nav item is the home page. Overview answers "where do I stand?"
+//: before any page answers "what is every knob set to?".
+const DEFAULT_PAGE = NAV_ITEMS[0].id;
+const PAGE_IDS = new Set(NAV_ITEMS.map((item) => item.id));
+
+/**
+ * The page named by the URL hash, or the home page.
+ *
+ * There is no router: the hash is the only navigation state that survives a
+ * reload, and the installed PWA's shortcuts (`/app/#risk`) are exactly such a
+ * URL. An unknown or empty hash opens the home page rather than a blank panel.
+ */
+function pageFromHash() {
+  const id = window.location.hash.replace(/^#\/?/, '').toLowerCase();
+  return PAGE_IDS.has(id) ? id : DEFAULT_PAGE;
+}
+
 export default function App() {
-  const [page, setPage] = useState('command-centre');
+  //: The console opens on Overview, or on whatever page the URL names — an
+  //: installed shortcut (`/app/#risk`) and a reload both land where the operator
+  //: expects instead of silently resetting to home.
+  const [page, setPage] = useState(pageFromHash);
   //: Cross-page handoff ("open these signals for EURUSD H1"). Kept in one place
   //: so a page can preselect, and cleared when navigation carries no context.
   const [focus, setFocus] = useState(null);
   const navigate = useCallback((next, params) => {
     setFocus(params || null);
     setPage(next);
+    // Assigning the hash pushes a history entry, so the browser's Back button
+    // returns to the previous page. Navigating to the page already shown must not
+    // push a second identical entry.
+    const target = `#${next}`;
+    if (window.location.hash !== target) window.location.hash = target;
   }, []);
+
+  //: The URL and the page follow each other in both directions: a shortcut or the
+  //: browser's Back button changes the page, and the address bar never claims a
+  //: page that is not on screen.
+  useEffect(() => {
+    const onHashChange = () => {
+      setFocus(null);
+      setPage(pageFromHash());
+    };
+    window.addEventListener('hashchange', onHashChange);
+    const home = pageFromHash();
+    if (window.location.hash !== `#${home}`) {
+      window.history.replaceState(null, '', `#${home}`);
+    }
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
+  const drawerRef = useRef(null);
+  const drawerCloseRef = useRef(null);
+
+  //: A drawer covering the page must be dismissable from the keyboard, and must
+  //: take focus while it is open: otherwise Tab walks the header the drawer is
+  //: covering, and Escape does nothing on a phone with a keyboard attached.
+  useEffect(() => {
+    if (!mobileOpen) return undefined;
+    drawerCloseRef.current?.focus();
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') {
+        setMobileOpen(false);
+        return;
+      }
+      if (event.key !== 'Tab' || !drawerRef.current) return;
+      //: Keep Tab inside the open drawer rather than letting it reach the page
+      //: underneath, which the operator cannot see.
+      const focusable = drawerRef.current.querySelectorAll(
+        'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
+      );
+      if (!focusable.length) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [mobileOpen]);
   const [toast, setToast] = useState(null);
   const [keyDialog, setKeyDialog] = useState(false);
   const [keyDraft, setKeyDraft] = useState('');
@@ -242,15 +318,23 @@ export default function App() {
             onClick={() => setMobileOpen((v) => !v)}
             className="lg:hidden p-1.5 rounded-lg bg-[#151822] text-zinc-300 border border-[#24293B]"
             aria-label="Toggle navigation"
+            aria-expanded={mobileOpen}
+            aria-controls="console-nav"
           >
             {mobileOpen ? <X className="w-4 h-4" /> : <Menu className="w-4 h-4" />}
           </button>
-          <div className="w-7 h-7 rounded-lg bg-violet-600/20 border border-violet-500/40 grid place-items-center text-violet-300 font-bold text-xs font-mono">
+          <button
+            type="button"
+            onClick={() => navigate(DEFAULT_PAGE)}
+            title={`${NAV_ITEMS[0].label} (home)`}
+            aria-label={`Go to ${NAV_ITEMS[0].label}`}
+            className="w-7 h-7 rounded-lg bg-violet-600/20 border border-violet-500/40 grid place-items-center text-violet-300 font-bold text-xs font-mono hover:bg-violet-600/30"
+          >
             MG
-          </div>
+          </button>
           <div className="min-w-0">
             <div className="text-sm font-semibold leading-none truncate">MtaaGrid Auto</div>
-            <div className="text-[10px] text-zinc-500 font-mono mt-0.5 hidden sm:block">
+            <div className="text-[10px] text-muted font-mono mt-0.5 hidden sm:block">
               {meta.data?.version ? `v${meta.data.version}` : 'operator console'} ·{' '}
               {routingLabel(status.data?.execution?.routing)}
             </div>
@@ -275,6 +359,17 @@ ${accountsSummary(automation)}`}
             >
               {orderPathLabel(readyScopes).trim()}
             </Badge>
+            {status.data?.restrictions?.paused ? (
+              <Badge
+                variant="danger"
+                title={
+                  status.data.restrictions.note ||
+                  'Order submission is paused by the runtime settings (EXECUTION_PAUSED).'
+                }
+              >
+                ORDERS PAUSED
+              </Badge>
+            ) : null}
             <Badge variant="warning">{liveAuthorised ? 'LIVE AUTHORISED' : 'LIVE LOCKED'}</Badge>
           </div>
         </div>
@@ -319,7 +414,7 @@ ${accountsSummary(automation)}`}
           </div>
           <button
             type="button"
-            onClick={() => setPage('notifications')}
+            onClick={() => navigate('notifications')}
             className="relative p-2 rounded-lg bg-[#131620] hover:bg-[#1B1F2D] border border-[#252A3C] text-zinc-300"
             aria-label="Notifications"
           >
@@ -330,7 +425,7 @@ ${accountsSummary(automation)}`}
           </button>
           <button
             type="button"
-            onClick={() => setPage('settings')}
+            onClick={() => navigate('settings')}
             className="p-2 rounded-lg bg-[#131620] hover:bg-[#1B1F2D] border border-[#252A3C] text-zinc-300"
             aria-label="Settings"
           >
@@ -378,10 +473,28 @@ ${accountsSummary(automation)}`}
 
         {mobileOpen ? (
           <div className="lg:hidden fixed inset-0 z-40 flex">
-            <div className="w-64 bg-[#0B0D13] border-r border-[#1E2230] p-3 space-y-1 overflow-y-auto">
+            <div
+              //: A drawer that covers the page is a modal, and a modal that does
+              //: not say so leaves a screen-reader user reading the page behind
+              //: it. Escape closes it, and focus moves to the close button so the
+              //: next Tab stays inside the drawer instead of walking the hidden
+              //: header behind it.
+              ref={drawerRef}
+              id="console-nav"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Navigation"
+              className="w-64 bg-[#0B0D13] border-r border-[#1E2230] p-3 space-y-1 overflow-y-auto"
+            >
               <div className="flex items-center justify-between pb-2 mb-2 border-b border-[#1E2230]">
-                <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">Navigation</span>
-                <button type="button" onClick={() => setMobileOpen(false)} className="text-zinc-400" aria-label="Close navigation">
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">Navigation</h2>
+                <button
+                  ref={drawerCloseRef}
+                  type="button"
+                  onClick={() => setMobileOpen(false)}
+                  className="text-zinc-400"
+                  aria-label="Close navigation"
+                >
                   <X className="w-4 h-4" />
                 </button>
               </div>
@@ -392,7 +505,7 @@ ${accountsSummary(automation)}`}
                     key={item.id}
                     type="button"
                     onClick={() => {
-                      setPage(item.id);
+                      navigate(item.id);
                       setMobileOpen(false);
                     }}
                     className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium ${
@@ -417,7 +530,7 @@ ${accountsSummary(automation)}`}
             onRefresh={status.refresh}
           />
           {renderPage()}
-          <footer className="pt-4 border-t border-[#181C28] flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] text-zinc-500">
+          <footer className="pt-4 border-t border-[#181C28] flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] text-muted">
             <span>
               MtaaGrid Auto · research and paper trading. Every figure is served by the API; live execution is locked
               server-side.
@@ -431,7 +544,13 @@ ${accountsSummary(automation)}`}
       </div>
 
       {toast ? (
-        <div className="fixed bottom-4 right-4 z-50 px-3.5 py-2.5 rounded-xl bg-[#151924] border border-violet-500/40 shadow-xl text-xs text-zinc-100 flex items-center gap-2 max-w-sm">
+        <div
+          //: Announced rather than only drawn: the toast is the sole confirmation
+          //: that a click did something, so a screen-reader user must hear it.
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-4 right-4 z-50 px-3.5 py-2.5 rounded-xl bg-[#151924] border border-violet-500/40 shadow-xl text-xs text-zinc-100 flex items-center gap-2 max-w-sm"
+        >
           <span className={`w-2 h-2 rounded-full ${toast.tone === 'warning' ? 'bg-amber-400' : toast.tone === 'error' ? 'bg-rose-400' : 'bg-violet-400'}`} />
           <span>{toast.message}</span>
         </div>
@@ -472,7 +591,7 @@ ${accountsSummary(automation)}`}
               Use key
             </Button>
           </div>
-          <p className="text-[11px] text-zinc-500">
+          <p className="text-[11px] text-muted">
             Health and readiness probes stay public; every <span className="font-mono">/api</span> route does not.
           </p>
         </div>

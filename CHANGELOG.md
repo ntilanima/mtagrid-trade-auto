@@ -5,6 +5,1327 @@ where something is unproven it says so.
 
 ---
 
+## [Unreleased] — Activity & Audit: the page said it was not the audit trail, and it was hiding a pause
+
+The page showed process counters and a browser-session list, and stated in a callout that it was
+"a convenience view, not the audit trail". The audit trails existed — `/api/settings/audit` (36
+configuration changes) and `/api/command-centre/activity` (the lifecycle store) — and **no page in
+the console showed either**.
+
+### Added — three records, kept separate
+Tabs with live counts: **Execution activity** (the append-only lifecycle feed — stage, broker,
+outcome, code, message), **Configuration audit** (every accepted *and rejected* settings change,
+with actor, source, version and the fields that actually differed, e.g.
+`paused: false → true`), and **This browser session** (unchanged, still labelled local-only).
+
+The change diff was checked against the payload rather than assumed: entries that report
+"no field differs" really do carry identical old and new values — a reset that landed on the same
+values, not a broken comparison.
+
+### Fixed — a runtime pause that blocks every order was invisible
+The audit line led to it. `restrictions.paused` was **true**, and `ExecutionEngine.submit` refuses
+with `EXECUTION_PAUSED` while it is set — so every broker order in this deployment would be
+refused. Nothing in the console said so: `/api/status` did not carry it, the shell showed no chip,
+and Automated Trading would still offer Cycle and Ticket.
+
+Now:
+* `/api/status.restrictions` reports `paused` plus a note naming `EXECUTION_PAUSED`, and fails
+  **closed** (reports paused) if the settings store cannot be read;
+* the shell shows an **`ORDERS PAUSED`** chip on every page;
+* Cycle and Ticket are withdrawn with the reason "order submission is paused by the runtime
+  settings (EXECUTION_PAUSED); clear it in Settings → Restrictions" — *after* the connection
+  prerequisite, because "press Connect first" is the step that comes first.
+
+### Verification
+* `tests/test_api.py` (+1): `restrictions` is present, matches `runtime.execution_paused()`, and
+  its note names the code.
+* `tests/test_autotrader_api.py` (+1): with a connected adapter and a paused runtime, Cycle and
+  Ticket are off and the reason names `EXECUTION_PAUSED`.
+* Browser (CDP, clicking the sidebar) at 1440 and 390: tabs `Execution activity 8 ·
+  Configuration audit 36 · This browser session 0`, the audit rows with real diffs, the
+  `ORDERS PAUSED` chip, **no horizontal scroll and no clipping** at either width.
+
+### Left for you
+The pause is **still engaged**. Clearing it is a settings change with consequences, so it is your
+call: Settings → Restrictions, `paused: false`.
+
+---
+
+
+The page offered a **browser-local inbox** — "Add test" appended a row to React state, persisted
+nothing, sent nothing — while the backend had a durable event log the whole time:
+`/api/notifications/events`, **369 rows**, each with severity, category, account, engine and a
+delivery record. A list that lives in one tab looks like history, which is why it had to go.
+
+### Added — the recorded events
+Newest first, filterable by severity, category and delivery outcome, with a 25/50/100 window.
+Every row shows its **delivery status and the error when there was one**, because an event that
+failed to send is still the audit trail. Live: `CHANNEL none · SENT 0 · SUPPRESSED 0 · FAILURES
+0 · EVENTS DEFINED 26`, and "No channel is configured, so every event is recorded and delivery
+is skipped — the log is the audit trail, not the message."
+
+### Added — message preview
+`POST /api/notifications/preview` renders a message exactly as the notifier would, using the
+same template, without sending. Verified live: `[MtaaGrid Auto] risk_rejected / Signal refused
+by the risk gate`, under a badge reading `NOTHING IS SENT`.
+
+### Fixed — the "test notifications" button wrote CRITICAL exceptions
+The event log made it visible: five `system_exception` rows at severity **critical** whose
+message was *"Settings test message: notifications are configured correctly."* The Settings
+button reused `system_exception`, which `classify()` maps to `("critical", "system")` — so
+every connectivity check wrote a fake alarm into the durable log, and would page somebody once
+a channel existed.
+
+A dedicated **`notification_test`** event now carries it, classified `info`/`system` and added to
+the delivery policy list so a real channel still renders it. Verified live: the newest event is
+`378 notification_test · info · system`.
+
+The five historical rows are **left in place**: deleting audit records to tidy a report is worse
+than the report showing what happened.
+
+### Removed — the local inbox
+Gone, with the reason stated in the page's own header comment. `tests/test_notifications_console.py`
+(4) fails if `setInbox`, a local inbox heading or the add-a-row button returns, and asserts the
+page still reads both server endpoints and still says it has no command channel.
+
+### Verification
+* `tests/test_notifications_console.py` (4 new) plus the existing notification suites: green.
+* `tests/test_settings_api.py` (+1): a connectivity test is recorded as `notification_test` /
+  `info` / `system`, never as a critical exception.
+* Browser (CDP, clicking the sidebar) at 1440 and 390: channel card (26 events defined), preview
+  panel rendering a real template, event list with severity and delivery badges, filters
+  populated from the response (`info/warning/error/critical`, seven categories), **no
+  horizontal scroll and no clipping at either width**.
+
+---
+
+## [Unreleased] — Economic Calendar: five invented rows replaced by the session policy nobody could see
+
+The page listed five rows marked "sample placeholder" and said `SAMPLE DATA`. It was honest, and
+it was still the wrong page: a populated-looking calendar gets read, and the thing an operator
+actually needs — **is trading allowed right now, and by which rules?** — was not on any page.
+
+### Added — `session` on `/api/status`, and the page reports it
+`session_view()` calls the same `session_allows()` the risk gate calls, so the console cannot
+disagree with the engine. It reports: whether the filter is **enforced**, the verdict and its
+reason, the weekday and whether it is currently a weekend, the enabled session windows with
+which are open now, the trading days, the daily window, and `next_open` — found by asking the
+policy, not by re-deriving the rules in JavaScript.
+
+Measured live, and it is the finding: on a Saturday, with the filter **disabled**, the verdict
+is `ENTRY ALLOWED NOW: yes — session filter disabled`, `WEEKEND NOW: yes`, and
+`BLOCK WEEKEND ENTRIES: ON — NOT IN FORCE`. A configured weekend block that is not in force
+looks identical to an active one unless a page says so; none did.
+
+### Removed — the fabricated rows
+The five placeholder events are gone, with the reason stated on the page: no provider is
+configured, so no events are shown, and adding them needs a calendar API plus a store.
+
+### Verification
+* `tests/test_api.py` (+2, 32 total): `/api/status.session` carries every field the page
+  renders, four sessions with boolean `open_now` and UTC windows, and — when the filter ships
+  disabled — `allowed: true`, a `disabled` note and `next_open: null`; and with an enforced
+  policy on a Saturday, `allowed: false`, `reason: "weekend"`, and `next_open` resolving to a
+  **Monday**.
+* Browser (CDP, clicking the sidebar) at 1440 and 390: `FILTER DISABLED`, the reason, weekend
+  flag, four session windows (`london` and `new_york` open at 14:13 UTC), the policy tiles, and
+  no event table. **No horizontal scroll at 1440**; at 390 the sessions table scrolls inside
+  its own container.
+
+---
+
+## [Unreleased] — Portfolio Analytics: an empty paper ledger, while the broker curves sat unused
+
+The page was paper-only, and the paper ledger has no closed trades — so both charts rendered
+"no data" while `/api/autotrader/performance` held real equity snapshots for `ctrader_demo`
+(10 points, $998.68 → $997.86) and `mt5_demo` (12 points, $10,000.00).
+
+### Added — accounts, reported separately
+One panel per scope from `/api/autotrader/performance`: the broker's own `equity_series` chart,
+last equity and balance, snapshot count, and the realised summary — including the honest gap,
+**"closed positions 1 · net realised Unavailable (1 with no broker cost report)"**, because the
+ledger has a closed position the broker never priced. Live scopes read `LIVE_TRADING_LOCKED`;
+`mt5_demo` shows its own curve. Nothing is summed across scopes, which is the rule this page
+already stated and now demonstrates.
+
+The paper scope is labelled **INTERNAL LEDGER** and points at the charts above: it has no
+session, and `NO SESSION` was broker vocabulary applied to an internal ledger.
+
+### Fixed — eight tiles that looked like portfolio totals were six-paper / two-research
+Row of unlabelled KPIs under a page badge reading `NEVER MERGED`: **Closed trades 0** invited
+"the portfolio has no trades" when `ctrader_demo` has a closed position, and **Backtests
+stored 96** is not an account figure at all. Split into two labelled cards:
+
+* **Paper ledger** — balance, equity, closed trades, win rate, profit factor, expectancy, with
+  "simulated account · no broker figure is included here";
+* **Research** — signals and backtests stored, "deployment-wide counts, not a balance and not an
+  account".
+
+The two paper charts are titled `Paper realised P&L per trade` and `Paper equity path`, so they
+cannot be read as broker curves.
+
+### Fixed — the "trade by trade" chart was the equity path drawn twice
+`SignedBars` was fed the **running total**, so the bar chart and the equity path below it were
+the same series with different origins — while the chart's accessibility label claimed
+"Signed realised P&L, trade by trade". The bars now carry per-trade P&L (wins green, losses
+red) and the accessibility label matches: "Signed realised P&L for each closed trade".
+
+### Fixed — a caller-specific empty state
+`SignedBars` always said "No daily P&L yet.", which is wrong on a page about trades.
+It takes an `emptyLabel` now (default unchanged) and this page passes
+"No closed paper trades yet."
+
+### Verification
+* Browser (CDP, clicking the sidebar) at 1440 and 390: the `Paper ledger` and `Research` cards,
+  the per-trade chart with its own empty state, five scope panels, two live equity curves with
+  real values, the unreported-cost caveat, and `LIVE_TRADING_LOCKED` on both live scopes —
+  **no horizontal scroll, zero clipped elements at either width**.
+* Full suite green.
+
+---
+
+
+`POST /api/backtests` has always accepted a `strategy` and refuses an unknown key with a
+`400` code. The page never offered the choice and never sent it, so **all 20 stored runs were
+`ema_trend_rsi_adx`** — measured, not assumed — while the sweep engine behind the same
+registry had been driving all seven for several commits.
+
+### Added — a strategy selector
+Populated from `/api/strategies`, defaulting to the registry's first entry (the server
+default), with the strategy's human name as the field hint. Verified live: the select lists
+`ema_trend_rsi_adx · ema_cross · rsi_reversal · macd_momentum · breakout ·
+multi_confirmation · hybrid_regime`, and a run of `rsi_reversal` was stored and loaded
+(`EURUSD · H1 · rsi_reversal · 2 trades`).
+
+### Added — run parameters, so a stored run can be repeated
+`params.config` records the configuration that produced the signals, plus spread, commission
+and the starting-balance source. It now renders as a disclosure under the equity curve.
+
+### Fixed — the run record stored an empty configuration
+Chasing that panel found the real bug: `Strategy.params()` was overridden by `ema_trend` only,
+so **every other strategy persisted `config: {}`**. Run 78 (`rsi_reversal`) proves it — the run
+was stored, the strategy was named, and the parameters that produced it were lost. `ema_cross`
+had the same hole and had simply never been backtested.
+
+`Strategy.params()` now includes any config exposing `to_dict`, so a new strategy inherits the
+behaviour instead of silently omitting it. Verified: run 79 stores
+`{rsi_period: 14, atr_period: 14, rsi_oversold: 30.0, rsi_overbought: 70.0, adx_max: 20.0,
+atr_stop_mult: 1.5, reward_risk_target: 2.0}`.
+
+### Fixed — stored runs did not say which strategy produced them
+The record had `strategy` all along; the table had no column for it. Added, so 20 rows that
+looked identical are now distinguishable.
+
+### Added — the source is *whose bars*, and it is now a choice
+It was reported after the fact (`data_source`) and never selectable. My first attempt here used
+the wrong axis — bar *provenance* (`synthetic` / `broker` / `deployment`) — when what an
+operator means by "source" is **which account's feed**: paper, MT5, cTrader. Corrected:
+
+* **Paper · shared series** — the stored series the paper engine trades (unchanged default);
+* **an account** — `account_id` reads that account's **own** broker session
+  (`account_bundle`), which the whitepaper allows to differ from the shared series. This is
+  what "MT5" or "cTrader" means as a source, and the run is labelled with that broker;
+* **Synthetic · generated** — produced locally so the run needs no feed.
+
+`account_id` wins over `source` when both are sent, and the run's `data_source` is the label
+that actually produced the bars. `broker` remains as an API-level promise (genuine bars or
+`409 NO_GENUINE_SOURCE`) for callers that do not name an account.
+
+Verified: the select renders `Paper · shared series` / `CTRADER · CTRADER 1 · demo` /
+`Synthetic · generated`; running with the account produced `data_source: ctrader · 300 bars`
+read through that account's session; `source: "csv"` is `422`; an unknown account is
+`404 ACCOUNT_NOT_FOUND`.
+
+### Verification
+* `tests/test_api.py` (+6, 30 total): a synthetic run stays labelled `synthetic` with genuine
+  bars in storage; `broker` refuses with `NO_GENUINE_SOURCE` on a synthetic deployment; an
+  unknown source is `422`; `deployment` follows the configured provider; an `account_id` is
+  routed to the account feed and labelled with that broker (and beats `source`); an unknown
+  account is `404 ACCOUNT_NOT_FOUND`.
+* `tests/test_strategy_library.py` (+6, 54 total): every registered strategy's `params()`
+  carries a config, and for the five new ones the stored keys **exactly** match the declared
+  parameters — no missing, no extra. This is the guard that would have caught the empty config
+  the moment the strategies were added.
+* Browser (CDP) at 1440 and 390: selector with seven options, a `rsi_reversal` run rendered
+  with its metrics, the parameters disclosure open showing `rsi_oversold 30 · rsi_overbought 70
+  · adx_max 20 · atr_stop_mult 1.5 · reward_risk_target 2 · spread_pips 1 · commission_per_lot
+  3.5`, the Strategy column in stored runs, **no horizontal scroll** at either width.
+* Full suite: exit 0.
+
+### Data written
+A handful of backtest runs were created while verifying (78-79 for the strategy and parameter
+work, 86-88 for the data-source choice). They are research artefacts on their own ledger —
+`paper_account_modified: false` — and none touched a broker or the paper balance.
+
+---
+
+
+The page showed the policy, paper consumption and the **global** kill switch. Risk in this
+build is enforced *per account* (`/api/accounts/{id}/risk-state`), and nothing on the page said
+so: an operator could read **Kill switch: RELEASED** while an account-scope halt blocked that
+account, and the registered `CTRADER 1` did not appear at all.
+
+### Added — per-account risk state
+For every registered account: the **account-scope halt** (with its reason), the **global halt**,
+the combined **`blocked = global OR account`** flag, the engine's state with its pause reason
+and last error, and the trading day — or `not started — no running engine` when there is no
+day to report. Live: `CTRADER 1 · ctrader · demo · RELEASED · RELEASED · NO · STOPPED · not
+started — no running engine`. The kill-switch card now names its scope and points at the table
+for the other one.
+
+### Fixed — a hardcoded "1%" in a label that is a setting
+The consumption bar read `Open risk vs 1% ceiling` while the ceiling is
+`RISK_MAX_OPEN_RISK_PCT`. It now renders the policy value: `Open risk vs 1.00% ceiling ·
+$0.00 / $50.00` (1% of $5,000). A changed limit would have left the label lying.
+
+### Fixed — two enforced limits were only in the raw dump
+`max_daily_trades` (6) and `max_open_risk_pct` (1.00%) are enforced by the gate and appeared
+only in the "Full policy" key/value list. Both are tiles now, in a 10-tile grid that reflows
+5-across at `xl` and 3-across from `sm`.
+
+### Fixed — `unknown` daily state with no explanation
+With no broker session, "Broker-side daily state" rendered `DAILY unknown` and four dashes per
+broker without saying why. It now states that no session is connected, and that an unknown day
+blocks a submission exactly as a breach does — which is what the server does
+(`a submission would be refused`).
+
+### Fixed — the Full policy rows forced the page sideways at 390
+A long key (`max_positions_per_currency`) pushed its value past a 390 px viewport inside a
+`flex justify-between`. The rows wrap now.
+
+### Verification
+* Browser (CDP, clicking the sidebar) at **1440 and 390**: 10 tiles as listed, the derived
+  ceiling label with correct arithmetic, the daily-state explanation (`rather than zero`), and
+  the per-account table. **No horizontal scroll** at either width; the only scrolling element
+  is the per-account table inside its own container.
+* Frontend build clean; full suite green.
+
+### Note
+This page still cannot *change* a limit — the API exposes no such route, and the page says so.
+The account-scope halt can only be engaged or released from the account's own panel
+(`/api/accounts/{id}/risk-halt`), which remains a separate, deliberate action.
+
+---
+
+
+The switcher listed ledgers from the **execution engine** (`/api/autotrader.accounts`) plus
+the read-only cTrader snapshot. With neither session up, the page offered *Paper* and a
+locked *Live institutional* card and nothing else — while `CTRADER 1` (cTrader demo,
+credentials present, engine **STOPPED**) sat in the account registry, invisible. A deployment
+with a registered account looked identical to one with nothing configured, on the page named
+Accounts.
+
+### Added — registered accounts in the switcher
+The page now reads `/api/accounts` joined to `/api/accounts/engines` and lists any registered
+account whose broker has no live session, as a disabled chip carrying the account name, the
+`broker · environment`, and the **engine state** (`STOPPED` here), with a title explaining
+that there is no balance to display and where a session is opened. Verified live:
+`Paper sandbox · cTrader demo (UNVERIFIED) · CTRADER 1 (STOPPED · ctrader · demo · no session)
+· MT5 broker (OFFLINE) · Live institutional (LOCKED)`.
+
+### Fixed — a broker appeared twice
+With a registered cTrader account and cTrader configured but disconnected, the switcher
+showed both `offline: ctrader` ("configured · not connected") and the registry chip. The bare
+offline chip is now dropped for any broker that has a registered account, because the registry
+entry names the account and its engine — strictly more information in the same space.
+
+### Verification
+* `tests/test_accounts_console.py` (+2, 5 total): the page reads both registry endpoints, the
+  chip ids are `registry:<account id>`, the engine state is carried, and the duplicate
+  exclusion is asserted by name.
+* Browser (CDP) at 1440 and 390: five chips as listed above, the paper card intact
+  (`$5,000.00 · 0 open · risk budget $12.50`), "no broker balance to display" still honest,
+  **no horizontal scroll**, no clipping at 1440.
+* Read-only is preserved: the page still calls no mutating endpoint, which its existing test
+  asserts by scanning for `api.post/put`, connects, halts, resets and backtests.
+
+---
+
+
+### Fixed — "ORDERS PERMITTED: DEMO ONLY" on a broker with no session
+Both broker cards printed `DEMO ONLY` in a warning tone while the same card said
+**Not connected · STANDBY** an inch above. `describeBrokerPermission()` treated *routed* and
+*permitted* as independent — its own docstring says so — and ignored the third fact: whether
+the adapter has a session at all. It now takes the connection state and answers
+`PERMITTED · NO SESSION` when there is nothing to send through. Measured live on both cards.
+
+### Fixed — "Demo verified: no" invented from a field the adapter never sends
+The cTrader execution adapter inherits `BrokerAdapter.health()`, which reported a bare state
+and nothing else, while MT5 overrides it with a rich one. The card read
+`health?.account_verified ? 'yes' : 'no'`, so an absent field became a **claim** — and the
+card showed `DISCONNECTED` with no explanation next to an MT5 card that explained itself in
+detail.
+
+* `BrokerAdapter.health()` now reports a `detail` for both states, so every adapter that does
+  not override it says why it is disconnected.
+* The card renders `not reported` for a field the adapter did not send, and
+  `n/a (simulator)` when a simulated terminal reports itself verified — a simulator verifying
+  its own fake account is not a broker verification.
+
+Verified live: MT5 `Demo verified: n/a (simulator)`, cTrader `Demo verified: not reported`
+plus *"no broker session is open: nothing is contacted until one is opened"*.
+
+### Fixed — two buttons that open a broker session, with no statement of what they do
+**Sync account** and **Verify market data** are the only actions on this page and they open a
+real read-only cTrader session. Both now carry a `title`, and when no session exists the card
+says so: every value is `Unavailable` rather than zero, and the balance is never substituted.
+
+### Added — the accounts, which this page did not show at all
+Asking "does this show all the accounts and connection status?" answered itself: it showed
+connection status well and the accounts not at all. A registered account (`CTRADER 1`,
+cTrader demo, credentials present, engine **STOPPED**) was invisible while the card below it
+said **Account: Unavailable**, and the registry's `verified` sat unexplained beside the
+session's `NOT VERIFIED`.
+
+A **Registered accounts** section now lists every row from `/api/accounts` joined to its
+engine from `/api/accounts/engines`: name, masked account id, broker · environment, execution
+mode (with "live not authorised" when true), strategy and symbols, registry status,
+credential presence, engine state and last activity. Live: `CTRADER 1 · ****6696 · ctrader ·
+demo · demo · ema_trend_rsi_adx · verified · present · STOPPED · never`. The header states the
+distinction the two words were hiding: registry `verified` means the credentials were
+accepted at registration, **not** that a session is open.
+
+Still absent here by design: the five-scope readiness matrix and per-scope blocked reasons
+(Command Centre) and the paper account (Trade Terminal / Overview). This page cannot show
+more than one account per broker because it reports the adapter's single session snapshot.
+
+### Fixed — "no broker session is open" contradicted the card below it
+The detail string I added said no broker session was open, immediately above a cTrader card
+reading **CONNECTED · $997.86** — because a read-only *account* session and an *execution*
+session are different transports. The wording now says execution, and the cTrader execution
+card adds a line when the account session is up without it.
+
+### Verification
+* `tests/test_ctrader_execution_transport.py` (+2, 29 total): the real cTrader adapter reports
+  "no execution session is open…" when disconnected, and "this adapter holds an execution
+  session" when connected — asserted on the adapter that inherits the base implementation.
+* Browser (CDP, clicking the sidebar) at 1440 and 390: `PERMITTED · NO SESSION` on both
+  broker cards, the two `Demo verified` corrections, the session explanation, tooltips on
+  both buttons, routing `HYBRID (MT5 + CTRADER) · DUAL EXECUTION: OFF · LAYER: ENABLED` —
+  matching `/api/autotrader/brokers/health` — and no horizontal scroll or clipping.
+
+### Observed, not changed
+Editing a file under `app/` restarts the dev server, and the market-data feed's verification
+state lives in that process: `/api/market-data/health` went from *"verified, stale bar 918m"*
+to *"configured but NOT verified: no genuine trendbars have been fetched yet"*. The page
+reported the new state correctly — this is the reload's effect, not a regression.
+
+---
+
+
+A paper tick returns the feed it read, how old that bar is, the signal, the risk gate's
+verdict with its reasons, and any positions it opened **or closed**. The page kept three
+fields, enough for a toast, and discarded the rest.
+
+Measured live: pressing **Paper tick** produced the message *"Tick complete: no setup on the
+latest closed bar"* — the strategy blamed for a data problem. The tick had actually read a
+**901.8-minute-old ctrader bar**, which the page now states plainly as `STALE BAR`.
+
+### Added — a "Last paper tick" card
+Feed and provenance (source, symbol, timeframe, bar age, `SIMULATED FEED` / `STALE BAR` /
+`FRESH BAR`), the signal the strategy saw, the risk gate's code and reasons, and a count of
+what the tick opened and closed. The toast now distinguishes five outcomes instead of three,
+and never claims "no setup" when the real answer was a stale bar, a gate refusal or a
+closure.
+
+### Fixed
+* **The header group did not wrap.** At 390 px it measured 400 px wide and made the whole
+  page scroll sideways; the symbol/timeframe selects and both buttons now wrap. Verified: no
+  horizontal scroll at 390, zero clipped elements at 1440.
+* **"No pending broker orders (nothing is connected)"** printed that claim whenever the list
+  was empty, connected or not. It now names the connected brokers, or says none is connected.
+* **The page never said which feed the blotter evaluates.** The subtitle states the provider
+  and that a bar past the gate's age limit is refused for new entries rather than filled at
+  an old price.
+* The Refresh button carried a **Pause** icon, which reads as "suspend" on a page whose
+  Refresh only re-reads.
+
+### Verification
+* `tests/test_paper.py` (+1, 8 total): a tick answers with the feed fields the page reads by
+  name (`source`, `is_synthetic`, `stale`, `data_age_minutes`, symbol, timeframe), the gate's
+  `display_code` and `reasons`, and an explicit `closed` list.
+* Browser (CDP, clicking the sidebar): the tick card renders `STALE BAR · EURUSD H1 · ctrader
+  · bar 903.1 min old`, signal none, gate not reached, opened 0, closed 0, and no open paper
+  positions — nothing was filled.
+
+### Deliberately unchanged
+A tick still runs `_manage_positions` before the gate, so a **close** can be decided on a bar
+the gate would refuse as an entry. That is the existing behaviour of the simulator and it is
+now visible rather than hidden; changing when exits are allowed is a trading decision, not a
+page fix.
+
+---
+
+
+The live ledger had five `submitted` rows whose every lifecycle event was
+`reconciliation · uncertain · BROKER_POSITION_MISSING` — the broker had no position for the
+order at all — and the page reported **Uncertain 0**. `summarise()` classified by `status`
+alone, and reconciliation never rewrites `status`, so the one state that needs an operator
+was invisible. The "orders the broker never confirmed" warning added earlier in this
+walkthrough could not fire for exactly the rows it was written for.
+
+### Fixed — uncertainty is derived from the events, not just the status
+`reconciliation_disputed()` in `app/execution/events.py` answers one question: can anything
+be trusted about this execution's broker state? It is true when the status is
+`uncertain`/`timeout`, when any recorded stage outcome is `uncertain`, or when any event's
+outcome is. It is used by `summarise()` (uncertain now takes precedence over the status
+buckets) and exposed on every row as `disputed`.
+
+Measured on the same data after the change: `uncertain 0 → 4`, `open 5 → 1`, and the page
+now opens with "4 orders the broker never confirmed… run Reconcile on Automated Trading
+before acting on this history".
+
+### Fixed — 0.00000 was being rendered as a price
+The ledger stores `0` for a stop or target it never recorded. The row printed `Stop 0.00000`
+beside a real broker order id, which reads as a stop at zero, and `0.00 lots` for an order
+with no volume. Both now render as `—`, the same convention the money columns already used
+for "not reported".
+
+### Fixed — the status filter offered statuses that cannot occur
+The dropdown was hand-written: `accepted`, `pending`, `timeout`, `partially_filled` — none of
+which anything emits — while omitting `reserved`, `partial` and `unknown`, which the ledger
+(`OPEN_STATUSES`) and `_derived_status` both produce. `partial` also had no tone, so a
+partial fill rendered as neutral. The endpoint now returns `status_options`, the distinct
+statuses present in the window, computed *before* filtering so the choices do not collapse
+to the selection; the dropdown renders that list.
+
+### Fixed — three smaller claims the page was making
+* The broker filter said "All connected brokers" while listing 18 cTrader rows with no
+  cTrader session — now "All brokers".
+* The summary tiles are computed from the shown window, so changing the window changes them;
+  the page now says so instead of leaving "Executions 10" to be read as "there are ten".
+* `events_durable: false` (an in-memory lifecycle log, lost on restart) was in the payload
+  and never shown; it now warns when the log is not durable.
+
+### Verification
+* `tests/test_execution_events.py` (+7, 30 total): a `submitted` row with an uncertain
+  reconciliation stage counts as uncertain; an uncertain *event* disputes a row with no
+  stages; an ordinary submission is not disputed; every row carries the flag and the summary
+  agrees with it; the filter options contain only statuses that exist, each option filters to
+  rows of exactly that status, and the options do not collapse while a filter is applied.
+* Browser (CDP, clicking the sidebar): tiles read 18/0/12/1/1/**4**, the warning renders,
+  rows show `SUBMITTED` + `DISPUTED` with dashes for absent stop/target/volume, and the page
+  has no horizontal scroll and no clipping at 1440 or 390.
+
+### Not done, deliberately
+The five disputed rows and their zero-volume siblings are **stale test data from an earlier
+session**, left in the database. This page now reports them honestly; clearing them is a data
+decision for you, not something a read-only page should quietly do.
+
+---
+
+
+Answering "can this page automate the five accounts one by one or simultaneously?" exposed a
+real defect, not just a missing feature: `AutotraderCycleRequest` carried no broker, so
+`run_cycle` required **exactly one** connected adapter. With two connected, the console's
+**Cycle** button was still offered — `controls.cycle` only checked the engine and the opt-in
+— and the server answered `BROKER_REQUIRED`. A control offered and then refused is the same
+class of fault as a greyed button with no reason, from the other side.
+
+### Added — an explicit cycle target
+`POST /api/autotrader/cycle` accepts `broker` (max 16 chars). It selects *which connected
+adapter* is evaluated — never a side, price or volume. The page renders a **Cycle target**
+selector built from the connected adapters (`mt5 · demo · ****0001`), so the operator picks
+the scope and a second connected broker no longer breaks the button.
+
+The cycle's answer is now visible instead of a toast: broker, symbol, timeframe, refusal
+code and detail render under the selector. Measured live: `STALE_DATA · mt5 · the newest H1
+bar is 872.8 minutes old, above the 180-minute limit` — previously the page said "Cycle
+evaluated" for a refusal and the reason never appeared.
+
+### Fixed while wiring it
+* `controls.cycle` and `controls.ticket` now also require at least one **connected** adapter:
+  an engine whose sessions all dropped has no scope for a selector to target, and offering
+  Cycle there only produced `BROKER_NOT_CONNECTED`. The reason says so.
+* Refusals after the broker is resolved (`SYNTHETIC_DATA`, `STALE_DATA`,
+  `INSUFFICIENT_HISTORY`) now name the broker they came from.
+* The last cycle's answer is cleared by any other action and hidden while nothing is
+  connected — it described a session that may no longer exist.
+* A `connected` parameter I added to `_control_reasons` was shadowed by a local of the same
+  name, so `connected=False` was silently ignored. Caught by the test written for that
+  branch, not by inspection.
+
+### Verification
+* `tests/test_autotrader_api.py` (+4, 33 total): a targeted cycle returns its broker in the
+  refusal; a broker the routing did not build is refused `BROKER_NOT_CONFIGURED`; with
+  **two** adapters configured an untargeted cycle still refuses `BROKER_REQUIRED` while a
+  targeted one gets past it (this test now proves the claim previously made from reading the
+  code); the no-connected-adapter reason covers both cycle and ticket.
+* Browser (CDP): disconnected → no selector and Cycle disabled with "no scope to evaluate";
+  Connect → `mt5 · demo · ****0001` selected; Cycle → inline `STALE_DATA` with the bar-age
+  detail; Disconnect → selector gone, no stale answer left behind. The mt5 adapter is the
+  simulator, and the cycle refused before any order existed.
+* Full suite: 1,308 tests, exit 0.
+
+### Still true after this change
+A cycle targets **one** scope at a time. Simultaneous submission to both demos is
+`HYBRID_DUAL_EXECUTION=true` (one signal, two brokers), and the scheduler still drives a
+single broker per tick — iterating the ready scopes is the separate option 2.
+
+---
+
+
+The page is called **Automated Trading** and showed only manual buttons. The scheduler —
+whether it is running, when it last evaluated a bar, why it did not trade, how many cycles
+it has failed — was all in `/api/status` and none of it was rendered. Measured live: the
+loop was on a 60 s clock with 0 failures while the page said nothing about it, so "is this
+trading by itself?" was unanswerable from the one page that answers for automation.
+
+### Added — an Automation loop card
+Renders `status.automation` (already polled by the shell, so no extra request): RUNNING /
+NOT RUNNING / MANUAL ONLY, the interval, cycles **this process**, failures, last cycle age,
+last outcome, orders from the last cycle, and the readiness sentence. Below it, the scopes
+that are **ready to trade** and those that are **blocked, with a reason** per scope
+(`ctrader_demo — no broker session`, `mt5_live — live trading is locked`), plus the
+"Cannot trade yet because" reasons. When `AUTOTRADE_SCHEDULER_ENABLED` is false the card
+says so in words: nothing is evaluated until Cycle is pressed.
+
+Two labels are deliberately literal: **Cycles this process** (the counter lives on the
+scheduler object and resets with the process — "Cycles run: 1" beside a healthy loop read
+as "it only just started") and **Simulated adapters: 1 of 2** (the old tile was
+`SIMULATED ONLY: NO`, which reads as "this is real trading" when it means one adapter,
+cTrader in demo, can reach a broker's own demo book).
+
+### Fixed — six disabled buttons, one tooltip, and that tooltip was a guess
+`controls` is a map of booleans: enough to grey a button out, not enough to explain it. The
+only tooltip said "Disabled: CTRADER_DEMO_AUTOTRADE_ENABLED is off **or** no broker is
+connected" — two possibilities offered instead of the answer, and the deployment had the
+opt-in on.
+
+`GET /api/autotrader` now returns `control_reasons`: one entry per disabled control,
+naming the first unmet precondition, derived from the same values that set the flags so the
+two cannot disagree. The page puts each reason on the button (`title`) and lists them
+visibly under the actions, grouped by reason, so the six unconnected controls read as one
+sentence rather than six.
+
+### Verification
+* `tests/test_autotrader_api.py` (+7, 29 total): every disabled control has a reason and no
+  enabled one has (the invariant that keeps the two in step); the connect reason names
+  `EXECUTION_LAYER_ENABLED` when the layer is off; an unconnected deployment is told to
+  press Connect for all six; the cycle reason names
+  `CTRADER_DEMO_AUTOTRADE_ENABLED` when connected and never hedges with " or "; the halt
+  and release reasons follow the switch; there is never a manual entry control and it says
+  why.
+* Browser (CDP, clicking the real sidebar): the loop card renders RUNNING with 5 cycles /
+  0 failures / last outcome `STALE_DATA`, ready `mt5_demo`, blocked `ctrader_demo`,
+  `ctrader_live`, `mt5_live`; with nothing connected the grouped reason list renders
+  `disconnect, protect, reconcile, close, cycle, ticket — no broker adapter is connected —
+  press Connect first`.
+* No horizontal page scroll at 390/768/1024/1440; the only elements that scroll are the
+  execution-ledger table inside its own `overflow-x-auto` container.
+* Console smoke test passes, including `#automation` as a deep link.
+
+### Observed, not changed
+Running the test suite writes bytecode under `app/`, which makes a `--reload` dev server
+restart and drop its in-process broker engine — so a connected demo session disappears
+after a test run. That is development tooling, not product behaviour: the reloader treats
+`app/__pycache__` as a source change.
+
+---
+
+## [Unreleased] — The five strategies the console called "not implemented", implemented
+
+The Strategy Center carried a roadmap of five concepts marked **NOT IMPLEMENTED**, each
+with a reason: "no implementation or tests in this repository", "requires a session
+calendar the backend does not model yet", "scoring exists; it is not an execution path",
+"no regime classifier in the codebase". They are now registered strategies, and the
+roadmap section is gone.
+
+### Added — five strategies, each a different rule
+`rsi_reversal` (mean reversion: RSI reclaims an extreme while ADX is *below* a ceiling, so
+the extreme is exhaustion rather than continuation), `macd_momentum` (histogram zero-cross
+on the trend side of the slow EMA — fires while both averages keep their order, which
+`ema_cross` cannot see), `breakout` (bandwidth in the tightest quantile of its own recent
+distribution, then a close beyond the prior N-bar high/low; the level excludes the current
+bar, or "close above the highest high" is true by construction), `multi_confirmation`
+(trend, momentum and strength must each agree in **two** independent readings), and
+`hybrid_regime` (ADX picks the rule: trending follows the EMA stack, ranging fades an RSI
+extreme — both branches exist and the signal states which one fired).
+
+Each has its own config dataclass with validation, its own `StrategySpec` with bounds, and
+its own tests.
+
+### Fixed — the trending branch was a state test, not an entry
+`hybrid_regime`'s trending branch originally required only "price above the fast EMA",
+which is true on almost every bar of a trend: it fired on **38%** of bars, against **0.3%**
+for `ema_trend_rsi_adx`. That is a rule re-stating the same opinion every bar, and it would
+have flooded the engine, the signal list and the risk gate. It now requires a fresh reclaim
+(prior close at or below the fast EMA, this close above), and
+`test_no_strategy_signals_on_most_bars` guards every strategy at under 10%.
+
+### Fixed — two hand-written lists of strategies that had gone stale
+* `STRATEGIES` in `app/strategies/__init__.py` was a two-entry literal "kept for callers
+  that imported the old mapping". The research API rendered `sorted(STRATEGIES)` as
+  `strategy_options`, so the analysis picker offered two of the seven buildable strategies.
+  It now derives from the registry (`strategy_classes()`).
+* The account form's Strategy field was **free text** defaulting to `ema_trend` — the same
+  key the registry has never known, one layer above the column default fixed earlier. An
+  account created from the untouched form could not start. It is now a select populated
+  from `/api/accounts/options`, which serves the registry's keys and its default; the
+  config scope panel no longer seats a strategy scope on `ema_trend` either.
+
+### Fixed — migration 0017 could not run at all
+`op.alter_column(...)` on SQLite raised `near "ALTER": syntax error`, so
+`alembic upgrade head` failed at `0016 -> 0017` on every SQLite database. It now uses
+`batch_alter_table`, which rebuilds on SQLite and issues a plain `ALTER` on Postgres. The
+migration test also no longer pins the head revision to a literal — it compares against the
+newest script in `migrations/versions`, so adding a revision cannot make it fail for the
+wrong reason.
+
+### Verification
+* `tests/test_strategy_library.py` (48): registration and buildability for all five;
+  determinism (identical `to_dict()` across two builds); **no look-ahead** (truncating 120
+  bars leaves every earlier signal identical); stops and targets on the correct side of
+  entry; each rule's own condition holding on the bars it fires on; the ADX ceiling
+  silencing `rsi_reversal`; the breakout level excluding the current bar; both hybrid
+  branches reachable (13 trending, 6 ranging on a 1,600-bar sample); the under-10% signal
+  rate guard; seven configuration refusals; and the two list defects above.
+* Config drift guard `tests/test_strategy_config_sync.py` (12) passes with **nine new**
+  `StrategySettings` fields (`rsi_oversold`, `rsi_overbought`, `adx_max`, `macd_fast`,
+  `macd_slow`, `macd_signal`, `breakout_lookback`, `squeeze_lookback`, `squeeze_quantile`),
+  plus cross-field rules the strategies themselves enforce.
+* All seven build through the engine path (`build_strategy(key=..., values={})`) and all
+  seven sweep end-to-end with grids derived from their own declarations, producing trades
+  on the same 1,500-bar sample.
+* `GET /api/strategies` returns 7; `GET /api/accounts/options` returns the same 7 keys;
+  `GET /api/meta`'s `strategy` now reads `DEFAULT_STRATEGY_KEY` instead of a fourth literal.
+* Frontend build clean; console smoke test passes with the roadmap section removed.
+
+---
+
+## [Unreleased] — Strategy Center: read from the registry, and a stored key that could never start
+
+### Fixed — a strategy key no registry knew
+`TradingAccount.strategy_key` and `TradingEngineRecord.strategy_key` defaulted to the
+placeholder **`ema_trend`**, which the registry has never known (`ema_trend_rsi_adx`,
+`ema_cross`). Nothing reads the value until an engine is built, and then it raises
+`StrategyError: no strategy is registered as 'ema_trend'` — so the one registered engine in
+this deployment could not have started. Verified: `get_strategy('ema_trend')` raises; the
+live engine row carried it.
+
+- The column default is now the registered default, on both tables.
+- `normalise_strategy_keys()` runs on every boot (the same idempotent pattern as the
+  foreign-key repair): the known placeholder is rewritten, any **other** unknown key is
+  logged as an error and left alone — guessing which strategy an operator meant is worse
+  than saying the key is wrong.
+- `migrations/versions/0017_normalise_strategy_keys.py` does the same for Alembic-managed
+  databases and moves the server default.
+- `tests/test_strategy_keys.py` (6): the column default is a registered strategy *and*
+  builds; the placeholder is rewritten; a registered key is untouched; an unknown key is
+  reported, not guessed; the repair is idempotent.
+
+Live proof: the running engine's `strategy_key` changed from `ema_trend` to
+`ema_trend_rsi_adx` on the next boot.
+
+### Fixed — the page described one strategy from memory
+It said **"One deterministic strategy is implemented"** with a "1 IMPLEMENTED" badge and
+parameters typed into the file. The registry serves **two**. The page now reads it:
+
+- every registered strategy with its name, key, version, tags, supported timeframes,
+  required history and input columns;
+- **every parameter it declares** — label, name, kind, declared default, bounds and step;
+- the **active runtime value** beside each default, amber when they differ, so "the
+  strategy says 50, the runtime holds 50" is checkable rather than assumed;
+- **which account's engine uses which strategy**, and its state (`in use by CTRADER 1
+  (STOPPED)`);
+- a red callout if any engine names a key the registry does not have — the defect above,
+  made impossible to miss.
+
+Concepts that are not implemented remain, retitled as a roadmap with the statement that the
+registry is the source of truth: a strategy exists when it is registered, tested and
+buildable — not when a card says so.
+
+Suite: 1,242 → **1,248 passing**.
+
+---
+
+## [Unreleased] — Trading Signals: the Blocked filter worked on nothing
+
+### Fixed
+- **The `BLOCKED` filter matched nothing.** The chips compared `display_code` to the
+  filter word, but `display_code` is *the first failing rule* (`STALE_DATA`,
+  `MAX_OPEN_RISK`, …) — a persisted row's `status` is what holds `APPROVED`/`BLOCKED`.
+  Choosing "Blocked" showed an empty table while blocked signals existed. The filter now
+  uses `status`, and each chip carries its count (`All 2 · Approved 1 · Blocked 1`).
+  Verified by inserting two temporary rows, clicking Blocked, seeing the `STALE_DATA` row
+  appear, then deleting the rows.
+- **"Inspect chart" did not exist on this page** — the inspector showed a signal but there
+  was no way to open its market. It now navigates with `{ symbol, timeframe }`, and
+  "Show only this pair" applies the same pair to the filter and scan controls.
+- **The list never refreshed.** Signals arrive when a scan runs or an engine evaluates;
+  a page that loads once shows a stale decision table. It now re-reads every 10 s.
+- **"Scan all symbols" ignored the symbol filter** — it always scanned the watchlist. With
+  a symbol selected it now scans that symbol.
+- **The empty state lied after a scan.** A scan of seven symbols stored zero rows (no
+  setup qualified) and the table still said "No signals stored yet. Run a scan" — advice
+  that had just been followed. It now distinguishes three cases: no rows at all, no rows
+  matching the filter, and a scan that produced `NO_SIGNAL` for every symbol.
+- Both tables carry a minimum width, so they scroll inside their card instead of crushing
+  on a phone.
+
+### Stated
+One line under the filters: every row is an account-agnostic research decision — the gate
+sizes it against the **paper** account, and engines apply these per account at cycle time,
+so a signal here is not an order on any of the five scopes.
+
+Suite: **1,242 passing**, smoke green.
+
+---
+
+## [Unreleased] — real live quotes: a read-only session, and the truth about it
+
+### The question that started it
+*"When we say live market is it real live?"* It was not: the board showed the newest
+**stored** bar close. Two reasons, both checked — the API had no quote endpoint at all
+(the only spot subscription lived inside the cTrader execution transport, unexposed), and
+the market was closed, so even a perfect feed would show Friday's close. Option C was
+chosen: build a real quote path.
+
+### Added — a quote feed that cannot trade
+- `app/market_data/quotes.py` — `QuoteService` opens **one** cTrader session with
+  `read_only=True`, subscribes spots, and keeps the newest `bid`/`ask` per symbol in
+  memory with its age. One thread, explicit start/stop, per-symbol failure isolation (one
+  symbol without a tick does not kill the feed for the others).
+- `app/api/routes_quotes.py` — `GET /api/quotes`, `POST /api/quotes/start`,
+  `POST /api/quotes/stop`. Start is a POST because opening a broker session is an action,
+  not a side effect of loading a page.
+- **The read-only guarantee is structural, not a convention**: `CTraderWebSocketExecutionBackend`
+  gained `read_only=True`, which skips the `CTRADER_EXECUTION_ENABLED` requirement (reading
+  prices must not require permission to trade) and makes `send_new_order`,
+  `amend_stop_take_profit`, `close_position` and `cancel_order` raise. A future caller
+  cannot trade through this session even by mistake.
+
+### The page now says which number it is
+- Badge flips to **`LIVE QUOTES`** while the feed runs, and back to `BAR CLOSES · NOT LIVE`
+  when it stops.
+- Price column shows a two-sided `bid / ask` when the feed has priced that symbol, and a
+  `bar close` label when it has not — never one number pretending to be the other.
+- New columns: **spread** (in pips, 0.01 for JPY pairs) and **tick age**, amber past 15 s.
+  The row badge is `BAR STALE` — distinct from a stale tick, because they are different
+  facts and both were previously called "STALE".
+
+### Verified against the live broker
+```
+POST /api/quotes/start  (7 symbols)   → running: true
+GET  /api/quotes                      → connected: true, count: 7, stale: 0
+  EURUSD 1.08271 / 1.08277 · GBPUSD 1.29878 / 1.29890 · USDJPY 160.696 / 160.733
+  AUDUSD 0.65839 / 0.65843 · USDCHF 0.85258 / 0.85272 · USDCAD 1.42332 / 1.42369
+  NZDUSD 0.53793 / 0.53800
+```
+The board showed `LIVE QUOTES`, bid/ask per row, spreads from 0.4 to 3.7 pips, and — with
+the market closed on a Saturday — tick ages climbing and flagged amber rather than being
+presented as fresh. Stopping the feed returns the page to bar closes.
+
+### Tests
+`tests/test_quotes.py` (6, no network): bid/ask recorded with age and spread; a quote goes
+stale past the threshold; one failing symbol does not stop the others and the reason is
+reported; stop closes the session and is idempotent; a session that cannot open reports
+its code; the read path never calls an order method.
+
+Suite: 1,236 → **1,242 passing**.
+
+---
+
+## [Unreleased] — "Live market" says what it is: not live
+
+### The question
+*"When we say live market is it real live?"* No. The page showed the newest **stored H1
+bar close**, re-read every 30 seconds. The body was honest (`INDICATIVE`, "newest stored
+close", the bid/ask note) but the title and the timer implied a liveness the system does
+not have.
+
+Two independent reasons, verified rather than assumed:
+
+1. **The market is closed.** Last bar `2026-12-04 21:00Z` against a clock at
+   `2026-12-05 09:38Z` — Friday's close, on a Saturday. A perfect live feed would show the
+   same number today.
+2. **There is no quote path in the API.** The only real spot data in the codebase is
+   `ctrader_execution_transport._spots` — `{bid, ask, at}` filled by
+   `PROTO_OA_SUBSCRIBE_SPOTS_REQ` — and it is execution-scoped, in-memory, and exposed by
+   no endpoint. The console cannot read a live bid/ask today at all.
+
+### Fixed
+- Badge is now **`BAR CLOSES · NOT LIVE`** instead of `INDICATIVE`, and the first line
+  under the title states it: *"Not a live quote stream. These are the newest **stored** H1
+  bar closes for each symbol, re-read every 30 s. No bid, no ask, no ticks — the API has
+  no quote endpoint, and an open broker session is not enough on its own."*
+- Per-row `STALE` badges and the all-stale banner make a dead feed impossible to mistake
+  for a quiet one.
+
+### What real live would take
+A read-only `/api/quotes` exposing the transport's spot cache (small, but only valid while
+that transport is open), or a standalone quote session subscribing spots independently;
+then an SSE/WebSocket channel or 1-second polling; and an open session. That is a feature
+with a broker dependency, not a label — and it is worth doing only when the market is open,
+or the page will look broken every weekend for reasons that are not failures.
+
+Suite: **1,236 passing**, smoke green.
+
+---
+
+## [Unreleased] — Live Market: a board that moves, and says when the feed is dead
+
+### Fixed
+- **"Inspect" dropped the symbol.** The button called `navigate('intelligence')` with no
+  context, so inspecting AUDUSD opened the page's default symbol. It now passes
+  `{ symbol, timeframe }` — the same cross-page handoff the Signals page already uses.
+- **A page called "live" never refreshed.** It loaded once per click. It now polls every
+  30 s (pausable), and states `refreshing every 30s` / `paused` plus when it last
+  looked — because polling a bar feed makes a new bar visible, it does not make the page
+  a tick stream.
+- **The 10-column table had no minimum width**, so it crushed on a phone instead of
+  scrolling within its card.
+- **A dead feed looked like a live one.** Every row said `12.6 h` in the age column and
+  nothing else did. The server's own verdict is now carried per row (`STALE` badge) and
+  the board states it once when it matters: *"Every symbol on this board is stale — either
+  the market is closed or the feed has stopped: nothing here would pass the risk gate's
+  staleness check."* A partial staleness names the symbols affected.
+
+### Added
+- **A 24-bar sparkline per symbol.** Deterministic inline SVG from the same closes the
+  table shows — no charting dependency, no interpolated points.
+- **Movers first.** Rows are ordered by absolute change, and a "Top mover" tile names it,
+  because the question a market board answers is "what is moving", not "what starts
+  with A".
+
+### Stated, not implied
+The board carries one line — *"one feed for all five account scopes — a market board, not
+a per-account quote sheet"* — and keeps the bid/ask note: spread needs a broker quote, and
+the API serves bar closes. A per-account quote board would need a quote endpoint on each
+adapter; inventing a two-sided price would be worse than the gap.
+
+### Verified
+7 rows and 7 sparklines at 1440 and 390; the table scrolls inside its card on a phone
+while the page itself does not; movers ordering confirmed (AUDUSD −0.58% first); no
+console errors at either width.
+
+---
+
+## [Unreleased] — all account types in the source picker, then the shared series
+
+### Changed
+The picker now lists **every account type the console tracks, in the operator's order,
+with the shared series last**:
+
+```
+Where should these numbers come from?
+ ·  MT5 demo          no MT5 account registered
+                      Register a MT5 demo account (Settings → Account registry) to read its bars.
+ ·  MT5 live          no live session in this build
+                      This build has no live execution path and the adapters refuse a live account.
+ ○  cTrader demo      through CTRADER 1 · its own session
+ ·  cTrader live      no live session in this build
+ ○  Paper             the ledger fills against the shared series, so these are those bars
+ ●  Shared series     the stored series · no broker session
+
+Shared provider is ctrader                              [Settings → Market data]
+```
+
+- **Demo and live are separate entries.** They share a venue but not a session: only a
+  registered account has one, and a live scope is refused by policy — so the entry
+  states that instead of being folded into the broker.
+- A live scope stays unavailable **even if an account were registered**: every adapter
+  refuses a live account, so offering it would promise bars that cannot arrive.
+- `paper` and `shared` fetch the same bars — the ledger fills against the shared series
+  — and the notes say so, because they mean different things even when the numbers match.
+
+### Fixed while wiring it
+- A leftover `feedScopes` reference in the card's badge crashed the page **only after a
+  broker source was selected** — the non-interactive smoke test renders without
+  selecting anything, so it passed. The interactive probe caught it; the badge now reads
+  from `feedSources` and reports `ACCOUNT FEED · cTrader demo`.
+- `accountId` is derived from the selected source *before* the queries that depend on
+  it. Declaring it later was a temporal dead zone (third time in this page's history —
+  the smoke test caught two of those, this probe the third).
+
+Suite: **1,236 passing**, smoke green, no console errors with a broker source selected.
+
+---
+
+## [Unreleased] — one question in the source dialog, not two
+
+### Why it was confusing
+The dialog asked two overlapping questions at once: *whose* bars (shared series vs one
+account) **and** *which provider* the shared series uses — the second labelled "applies
+to every scope", which directly contradicts the first. An operator with five scopes had
+to hold two axes in their head to answer "where do these numbers come from?".
+
+### Changed
+- One axis, one list:
+  ```
+  Where should these numbers come from?
+  ● Shared stored series · ctrader     One stored series. Every scope without its own subscription reads it.
+  ○ cTrader demo                       Its own broker session — may show different prices from the shared series.
+
+  NOT A SOURCE
+    Paper account — reads the shared series
+    cTrader live — refused by policy
+    MT5 demo — not registered
+    MT5 live — refused by policy
+
+  Shared provider is ctrader                          [Settings → Market data]
+  ```
+- **The provider is no longer editable here.** It is a deployment setting; the dialog
+  reports its current value and links to Settings → Market data. That removes the
+  write path, the two "Apply" affordances, and the `operator override` badge that
+  appeared beside a value the operator had not just set.
+- Scopes that cannot serve bars are one line each under *not a source* instead of a
+  disabled card with a paragraph. The trigger reads `shared · ctrader · change`, or the
+  account's name when one is selected.
+
+Suite: **1,236 passing**, smoke green.
+
+---
+
+## [Unreleased] — Market Intelligence, cut back to the intelligence
+
+### The honest audit
+Asked whether the recent work was necessary, the answer is mostly no. Of what was added
+to this page, one thing is intelligence — the strategy's own verdict, with the evidence
+factors, their contributions and the blockers that stopped it — and the rest was
+plumbing: a provider dialog, a per-account feed picker, a five-scope coverage table that
+duplicated the Command Centre, and fourteen stat tiles that pushed the reasoning off the
+first screen. Configuration is not analysis.
+
+### Changed
+- **The page opens on the verdict.** "What the strategy concludes" now sits directly
+  under the data-freshness warning, above the chart: setup, gate verdict, execution,
+  blockers, and the evidence table with each factor's direction, contribution and reason.
+- **The reference material is behind one disclosure.** The fourteen tiles, the
+  deterministic-facts card (levels basis, DI±, StochRSI, data quality, gap model) are
+  collapsed under *"All indicators, levels and data quality"*. Nothing was deleted —
+  it is one click away instead of in the way. Visible text at rest fell from 2,834 to
+  1,295 characters.
+- **The five-scope coverage table left this page.** It answers "who can act on this
+  pair", which the Command Centre already answers with an account-scoped engine matrix;
+  keeping a second copy here duplicated state and buried the verdict.
+- The verdict's stale-data warning is now one line instead of a boxed paragraph: the
+  page already warns about staleness above, so the duplicate was competing with the
+  evidence for attention.
+
+### Kept, deliberately
+The source control stays as a single line (`source ctrader · change`) because the value
+it shows is the provenance of every number on the page, and per-account bars are real —
+but the capability behind it is now one button and one API parameter, not a panel. If it
+should go entirely, it is one element and one test file away.
+
+Suite: **1,236 passing**, smoke green.
+
+---
+
+## [Unreleased] — the picker lists all five scopes, and says what each needs
+
+### Fixed
+- **Four of the five scopes were missing from the source picker.** It listed only
+  registered accounts, so a five-account console offered one choice plus the shared
+  series. All five now appear, each with its own state and reason:
+  - *Paper account* — `internal ledger · the shared series is its feed` (disabled: it
+    has no broker of its own, which is not a gap);
+  - *cTrader demo* — selectable, read through its own session;
+  - *cTrader live* / *MT5 live* — disabled, `refused by policy`, with the reason
+    (no live execution path in this build, every adapter refuses a live account);
+  - *MT5 demo* — disabled, `no registered account`, with the way to enable it
+    (Settings → Account registry, linked from the dialog).
+- **A selection bug**: every scope without a session carried `accountId: null`, the
+  same as the shared series, so four disabled rows rendered as *selected*. Selection is
+  now decided per entry, not per id.
+- **A temporal-dead-zone crash I introduced** while wiring it: `feedScopes` read
+  `coverage` before it was declared, which blanked the page. `npm run smoke` caught it
+  before a screenshot did, which is exactly what that guard is for.
+
+### The fallback, stated
+A scope with no broker session reads the shared series — that is its feed, not a
+missing feature. The dialog says so, the page keeps the shared series selectable for
+every scope, and the account mode remains opt-in.
+
+Suite: **1,236 passing** (unchanged — frontend only).
+
+---
+
+## [Unreleased] — whose bars: the source picker is per account now
+
+### The correction
+The dialog said *"One feed serves every account scope"*. That was true of the code and
+wrong about the platform: the whitepaper has each engine owning its own market-data
+subscription, and `GET /api/accounts/{id}/candles` has always read bars through an
+account's own session. The console has five scopes and could only ever analyse one
+shared series. Both halves are fixed.
+
+### Added
+- **Per-account analysis.** `GET /api/analysis/indicators` and `POST /api/analysis/scan`
+  take `account_id`; bars are read through that account's broker session and the
+  **same** pipeline runs — indicators, levels, quality and freshness come from the same
+  helpers as the shared series, so there is exactly one implementation of the maths.
+- **The source picker lists both kinds**: the shared stored series (default) and one
+  entry per registered account, each labelled with its broker and environment. Only a
+  registered account has a session to read through, and the dialog says so.
+- **The bundle carries the account.** `MarketDataBundle.account_id` is reported in
+  `meta()`, with `synced=False` (fetched now, not stored) and `provider_verified=None`
+  — a session answering is not the deployment provider being verified, so the page says
+  `FEED NOT ASSERTED` instead of accusing the feed of being unverified.
+- In account mode the page states it plainly: *"These are this account's own bars,
+  fetched through its broker session for this page. Nothing was placed. Another account
+  holds its own subscription and may see different prices, so this is not the shared
+  series and not a scope-wide truth."* The "shared feed" sentence is now only shown
+  when it is true, as is "served from stored bars".
+
+### Fixed on the way
+- `AccountSessionService()` owns its own database session; the feed module was passing
+  one to it, which surfaced as a 500 (`TypeError`) on the first live call and is now
+  covered by the success-path tests.
+
+### Tests
+`tests/test_account_feed.py` (6): the bundle names its account, quality comes from the
+shared helper, an account without a session reports the reason (not an empty chart), an
+empty response is an error, unusable candles are named against the account, and the
+frame is normalised (sorted, de-duplicated, stamped) like any other.
+
+Suite: 1,230 → **1,236 passing**.
+
+### Verified live
+`?account_id=…` returns `account_id` in the payload with `synced:false` and
+`provider_verified:null`; the picker switches the card to `ACCOUNT FEED · CTRADER 1`
+and back to `SHARED SERIES`, with no console errors. On this deployment the numbers
+match the shared series — both are cTrader — which is the honest outcome; the
+distinction will show on an MT5 account, whose bars come from a different venue.
+
+---
+
+## [Unreleased] — Market-data source: read it, and change it
+
+### Added
+- **The source line on Market Intelligence is now a control.** It was a read-only
+  string (`source ctrader · provider ctrader`); a provider is a setting, so "what is
+  it?" and "change it" now live in the same place. The dialog lists the options the
+  **server's schema** offers, marks the value as `deployment default` or
+  `operator override`, and applies through the same configuration registry the
+  Settings page uses — merged, validated, audited with old and new values, and
+  answered with what still needs a restart or reconnect.
+- Applying does not restart anything: engines already running keep the provider they
+  started with, and the response's pending lists are shown rather than paraphrased.
+- An option is offered only when the facts that gate it are true (`ctrader` needs API
+  approval **and** credentials in the environment); when it is not, the reason shown
+  is the server's own words, not a guess.
+
+### Fixed — found by using it
+- **`useApi(..., { enabled })` never fetched when it became enabled.** `enabled` gated
+  execution but was absent from the effect's dependency list, so a query that starts
+  disabled — a dialog opening, an operator pressing "Evaluate" — stayed empty forever
+  and the caller rendered its loading state indefinitely. The source dialog was
+  permanently blank because of it. `enabled` is now part of the dependency list.
+- **Resetting a settings section switched the feed to generated bars.** `reset_section`
+  set the section to the schema's placeholder values, and `market_data.provider`'s
+  placeholder is `synthetic` — so "reset" on a ctrader deployment silently moved every
+  account scope onto simulated data. Worse, `_apply` writes runtime values back onto
+  the live `Settings` object, so the "deployment default" then also read back as
+  synthetic and a restart no longer recovered it. The deployment's own values are now
+  captured at construction, `load()` seeds from that snapshot, and a reset re-seeds
+  from it: reset removes an override instead of imposing a placeholder.
+- `tests/test_runtime_reset.py` (4 tests) pins this: a reset keeps the deployment
+  provider and instrument defaults, still clears pure-policy fields, and the baseline
+  does not follow an applied override.
+
+### Verified live, not just in tests
+On the running console: switching to `synthetic` applied at version 16 and the page
+re-fetched (`source synthetic` in the price-action card); switching back restored
+`ctrader`; the audit trail recorded each change with old and new values. The reset
+defect was reproduced first (`reset → synthetic`), then fixed and re-proved
+(`override synthetic → reset → ctrader`, feed back on `ctrader`, `overridden: false`).
+
+---
+
+## [Unreleased] — Market Intelligence: the verdict, the evidence, and who can act
+
+### Added — the two panels the page was missing
+- **"What the strategy concludes"** runs the same scan a scheduled cycle runs
+  (`POST /api/analysis/scan`) and shows what no other page showed on one screen: the
+  setup (LONG/SHORT/HOLD, with confidence labelled ordinal rather than probability),
+  the risk gate's verdict and its reasons, the blockers that stopped it, and the full
+  evidence table — each factor's direction, contribution and a one-line reason
+  ("EMA50 is below EMA200 by 4.67 ATR", "3/3 EMA pairs stacked down"). The footer
+  repeats the server's own `execution: NONE`, and a stale bar is called out with the
+  age that would make a live cycle refuse it as `STALE_DATA`.
+- **The scan is explicit, never automatic.** It persists one signal row per
+  evaluation, so it runs when the operator asks and the button says so. Nothing on
+  this page can approve or place anything.
+- **"Who can act on {symbol} {timeframe}"** answers the five-account question this page
+  can honestly answer: for each of the five scopes, the engine's state, whether it
+  *watches this pair*, what it is configured for, and the readiness reason from
+  `/api/status`. Summary chips read "1 of 5 watching · 0 ready · 0 engine running" on
+  this deployment. No engine on the pair, an engine ignoring the pair, and an engine
+  that is merely stopped are three different facts and are shown as three.
+- **A 40-bar chart window**, for a phone that cannot read 80 candles in 332 px.
+
+### Fixed
+- **Paired stat values wrapped mid-number.** `EMA 20 / 50`, `MACD / signal` and
+  `BB upper / lower` render two numbers in one tile; the string broke after the slash,
+  so `1.08231 /` and `1.08274` read as two unrelated figures. `StatTile` now drops a
+  full type step for values longer than twelve characters — measured: 17 characters of
+  mono text needs ~143 px and a tile in the six-column layout offers ~155 px, so a
+  conditional step (`text-sm sm:text-base`) still wrapped at 16 px and was not enough.
+  Shared component, so every page with a paired tile benefits.
+- **The chart hint assumed a mouse.** "hover the bars to inspect" is advice a phone
+  cannot follow; it now reads "hover or tap a bar to inspect". A `sm:` breakpoint split
+  was tried first and rejected — it cannot tell a phone from a touch tablet.
+- **A defect in my own first version of the coverage panel**, caught by reading the
+  rendered rows: I took `symbols`/`timeframes` from the account items, which do not
+  carry them, so a registered engine that watches EURUSD H1 was reported as
+  "not this pair". The panel now reads engine data from `engines.items` and matches on
+  broker + environment.
+
+### Why there is still no per-account price feed
+Market data has no account dimension in this build: `/api/analysis/indicators` takes
+symbol, timeframe and limit and reports `source: ctrader` for the whole deployment. An
+account *selector* here would be a lie with a dropdown on it, so the page states the
+shared scope instead — and then answers the account question with facts that do exist:
+which engines watch this pair and which scopes are ready.
+
+### Verified in the browser
+390 / 768 / 1024 / 1440 px: no horizontal page scroll, six cards each 366 px wide at
+390, four tiles reflowing 2×2, evidence rows stacking to labelled pairs. Both panels
+were driven end-to-end in headless Chrome: the coverage panel reports five scopes and
+"1 of 5 watching"; clicking Evaluate returned `HOLD`, `NO_SIGNAL`, four blockers and
+eight evidence factors with no console errors at either width.
+
+---
+
+## [Unreleased] — Command Centre: all five scopes, and a layout that survives a phone
+
+### Fixed
+- **Four of the five account scopes were missing.** The page rendered only accounts
+  with a registry row, so on this deployment it showed one row and a tile reading
+  "Accounts 1" while the console tracks five scopes. The engine table is now an
+  account matrix over the console's five scopes — paper, and demo and live for each
+  broker — whether or not an engine is registered. Registry data is merged in, not
+  replaced: the account's own name, engine state, ticks, orders, heartbeat and risk
+  are all still there, and a scope with no registry row says
+  `NO ACCOUNT` instead of vanishing.
+- **The page never said *why* an account cannot trade.** A new `readiness` column
+  reads `/api/status` rather than being inferred: `NO SESSION`,
+  `LIVE TRADING LOCKED` (neutral — that is this build's posture, not a fault),
+  `LEDGER ONLY` for paper, `READY` when the server says so. The reason is in the
+  badge's tooltip.
+- **The engines table crushed to 332 px on a phone.** Six columns were compressed
+  instead of scrolling, so labels collided. The matrix now reflows: below `xl` each
+  cell carries its own label in a two-column definition grid; at `xl` and above it is
+  a seven-column table with a header row. No horizontal scrolling at any width, and
+  no duplicated markup between the two forms.
+- **The account matrix was 7/12 wide and truncated its own sub-lines** at 1440. It
+  now spans the row; the realised-P&L chart moved beside the order ledger (both are
+  realised money) and the activity feed is full width instead of a narrow column.
+- **The order ledger table had no minimum width** — seven columns compressed into a
+  phone's width. It now has `min-w-[620px]` inside its scroll container, the same
+  pattern as the Overview table.
+- **The inline P&L chart was another unnamed focusable `role="application"`.** It is
+  now a labelled image (`role="img"`, "Realised P&L by day over the last 30 days")
+  and out of the tab order, matching the shared charts.
+- Removed `EngineRow`, dead once the matrix replaced the table it rendered.
+
+### Verified in the browser at four widths
+390, 768, 1024 and 1440 px: five rows in every case, **zero clipped elements**, no
+horizontal page scroll, nothing wider than the viewport, and the breakpoint behaves
+(30 inline labels visible at 1024, none at 1440 where the header row takes over).
+Suite: unchanged at **1,226 passing**.
+
+---
+
+## [Unreleased] — the console opens on Overview, and navigation is addressable
+
+### Changed
+- **Overview is the home page and the first sidebar entry.** Command Centre keeps its
+  full snapshot, one click below. The landing page was the Command Centre because it
+  was built first, not because "what is every knob set to?" is a better first question
+  than "where do I stand?".
+- `DEFAULT_PAGE` is derived from `NAV_ITEMS[0]`, so the home page and the top of the
+  sidebar cannot disagree — they are the same declaration.
+- The "MG" logo badge is now a button that returns to the home page.
+
+### Fixed
+- **Navigation is recorded in the URL hash, which makes deep links and Back work.**
+  The console has no router, so `page` was React state and nothing else: every reload
+  reset to the first page, the browser's Back button left the app entirely, and the
+  manifest's `/app/#risk` shortcut silently opened the home page instead. The hash is
+  now the source of truth for which page is shown (`#overview`, `#risk`, …), an unknown
+  or empty hash falls back home and normalises the address bar, and an unknown page
+  name can no longer render a blank panel.
+- **The `#risk` PWA shortcut was dead.** It shipped in the manifest (and was advertised
+  in `docs/MOBILE_APP.md`) while no code read the fragment. It now opens Risk Management.
+- The header bell and settings buttons, and the mobile drawer, changed `page` directly
+  and left a stale cross-page `focus` payload behind; they go through `navigate()` so
+  navigation always clears context.
+- The manifest's shortcut named "Command Centre" pointed at `/app/` — the home URL — so
+  it opened whatever the home page happened to be. It now names its own fragment, and
+  an "Overview" shortcut opens `/app/`.
+
+### Tests
+- `tests/test_pwa_assets.py` (+3, 14 total) reads `NAV_ITEMS` out of `App.jsx` and
+  asserts the manifest cannot advertise a page the console does not implement, that the
+  home page is the first sidebar entry, and that the bare install URL is labelled as
+  Overview rather than guessed. The dead `#risk` shortcut is now a test failure, not a
+  silent wrong page.
+
+### Verified in a browser, not by reading the diff
+Seven checks over the Chrome DevTools Protocol against the running console, all passing:
+a fresh `/app/` load renders Overview at `#overview` with Overview highlighted;
+a sidebar click navigates and records `#command-centre`; `/app/#risk` opens Risk
+Management on a cold load (the previously-failing case); a reload stays on Risk;
+`#not-a-real-page` falls back to Overview and normalises the URL; the MG logo goes home
+and Back returns to the page before it; and no console errors, exceptions or failed
+requests occurred on any of those pages.
+
+### Overview, audited as the new home page
+A browser audit of Overview found six defects, all fixed and re-verified:
+
+- **Health badges conflated "off" with "broken".** `API authentication` and
+  `Notifications` raised an amber `check` for features that are deliberately disabled
+  on a local workstation, while `Market data` read `ok` with the provider reporting
+  `verified=false, healthy=false`. A badge that cries wolf for intended settings is
+  how a real failure gets scrolled past. Verdicts are now four-valued — `ok`, `off`
+  (switched off, no action), `check` (worth a look), `down` — and provider health is a
+  row of its own, separate from bar freshness, because a recent bar says nothing about
+  a provider that has never been verified. The provider's own `detail` is shown beneath
+  it instead of being discarded.
+- **Secondary text failed WCAG AA.** `zinc-500` measured 3.8–4.1:1 against the
+  console's near-black surfaces, at 10–12 px, on text that carries meaning (empty-state
+  guidance, "adapter not connected", per-cell reasons). A `muted` token (#8F8F9B) was
+  added and 177 ad-hoc `text-zinc-500`/`text-zinc-600` classes were replaced with it:
+  measured 5.8:1 on the panel colour, still a visible step below body text.
+- **The equity chart was an unnamed tab stop.** Recharts' accessibility layer made the
+  SVG a focusable `role="application"` with no name. Charts are now labelled images
+  (`role="img"` + a description the caller supplies, e.g. "Paper equity, reconstructed
+  from closed paper trades") and are out of the tab order, since the same figures are
+  on screen as text.
+- **The toast was never announced.** It is the only confirmation that a click did
+  something; it now carries `role="status"` and `aria-live="polite"`.
+- **The mobile drawer was a modal that did not say so.** It now has
+  `role="dialog"`, `aria-modal`, a name, focus moved to its close button on open, Tab
+  contained inside it, Escape to close, and the hamburger reports `aria-expanded` /
+  `aria-controls`.
+- **The accounts table crushed its first column at 390 px** — "internal ledger, no
+  broker order" wrapped over five lines. A 560 px minimum width lets the card scroll
+  instead: the sub-line now takes two lines and the page still does not scroll sideways.
+
+The heading outline was also fixed: the safety strip's title was a `<span>` and so
+absent from the outline entirely; it and the drawer title are now `<h2>`s.
+
+### A regression I introduced, and the guard that now catches it
+The drawer accessibility change put a `useEffect` **above** the `useState`/`useRef`
+it read. `vite build` passed — a temporal dead zone is a runtime error — and the
+console then threw `ReferenceError: Cannot access 'f' before initialization` on every
+route, rendering a blank page to any operator who loaded it.
+
+The fix is one move of a block, but the lesson is the guard:
+`frontend/scripts/smoke.mjs` (dependency-free CDP, `npm run smoke`) loads the built
+bundle in headless Chrome, waits for React to mount and fails on any uncaught
+exception, `console.error` or 4xx/5xx. `tests/test_console_smoke.py` runs it from the
+Python suite, serving the bundle itself, and skips with a stated reason when node, a
+browser or a build is missing. It was proved both ways: it fails on a deliberately
+broken bundle and passes on the real one.
+
+Suite: 1,225 → **1,226 passing**.
+
+---
+
 ## [Unreleased] — backtest sweeps and walk-forward are registry-driven
 
 ### Fixed

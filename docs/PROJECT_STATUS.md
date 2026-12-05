@@ -17,7 +17,7 @@ supports it; nothing here is asserted from memory.
 | **M3** | MT5 Windows gateway: one terminal process per account, authenticated gateway API, Linux client, per-account adapter, verification, recovery | `4d170c0` |
 | **M4** | Independent supervised engines: durable state machine, one worker per account, start/pause/resume/stop/restart/emergency stop, per-account risk context, idempotent submission | `8de514c` |
 | **M5** | Risk from broker facts: broker-grid sizing, notional exposure caps, durable per-account trading day, seven protective policies, account-scoped halt and release | `3afc0e2` |
-| **M6** | Trading Command Centre: one durable snapshot, ledger analytics with unknowns excluded, notification events with a no-send preview, console landing page | this release |
+| **M6** | Trading Command Centre: one durable snapshot, ledger analytics with unknowns excluded, notification events with a no-send preview, console snapshot page | this release |
 | **M7** | Production deployment: process-per-engine isolation, shared readiness report, systemd and Compose gated on preflight, recovery and authorisation drills, orchestration soak | this release |
 
 Each milestone followed the constitution: migrations run, tests pass, documentation

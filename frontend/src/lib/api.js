@@ -117,14 +117,32 @@ export const endpoints = {
   health: () => api.get('/health'),
   ready: () => api.get('/ready'),
   metrics: () => api.get('/metrics'),
+  // --- strategy registry ------------------------------------------------
+  //: The registry is the source of truth: keys, parameters, bounds and versions
+  //: come from here, so no page has to describe a strategy from memory.
+  strategies: () => api.get('/api/strategies'),
+
+  // --- live quotes (read-only feed) -------------------------------------
+  quotes: () => api.get('/api/quotes'),
+  startQuotes: (symbols) => api.post('/api/quotes/start', { symbols }),
+  stopQuotes: () => api.post('/api/quotes/stop'),
+
   candles: (symbol, timeframe, limit = 300) =>
     api.get(`/api/candles?symbol=${encodeURIComponent(symbol)}&timeframe=${timeframe}&limit=${limit}`),
-  indicators: (symbol, timeframe, limit = 300) =>
+  indicators: (symbol, timeframe, limit = 300, accountId = null) =>
     api.get(
-      `/api/analysis/indicators?symbol=${encodeURIComponent(symbol)}&timeframe=${timeframe}&limit=${limit}`
+      //: ``account_id`` reads bars through that account's own broker session instead
+      //: of the shared stored series. Omitted, nothing changes.
+      `/api/analysis/indicators?symbol=${encodeURIComponent(symbol)}&timeframe=${timeframe}&limit=${limit}` +
+        (accountId ? `&account_id=${encodeURIComponent(accountId)}` : '')
     ),
-  scan: (symbols, timeframe, limit = 400) =>
-    api.post('/api/analysis/scan', { symbols, timeframe, limit }),
+  scan: (symbols, timeframe, limit = 400, accountId = null) =>
+    api.post('/api/analysis/scan', {
+      symbols,
+      timeframe,
+      limit,
+      ...(accountId ? { account_id: accountId } : {}),
+    }),
   explain: (symbol, timeframe, limit = 400) =>
     api.post('/api/ai/explain', { symbol, timeframe, limit }),
   signals: (limit = 100) => api.get(`/api/signals?limit=${limit}`),
@@ -254,6 +272,13 @@ export const endpoints = {
     return api.get(`/api/analytics/performance${suffix ? `?${suffix}` : ''}`);
   },
   notificationStatus: () => api.get('/api/notifications/status'),
+  notificationEvents: (params = {}) => {
+    const query = Object.entries(params)
+      .filter(([, value]) => value !== '' && value !== null && value !== undefined)
+      .map(([key, value]) => `${key}=${encodeURIComponent(value)}`)
+      .join('&');
+    return api.get(`/api/notifications/events${query ? `?${query}` : ''}`);
+  },
   notificationPreview: (event, message, fields) =>
     api.post('/api/notifications/preview', { event, message, fields: fields || {} }),
 

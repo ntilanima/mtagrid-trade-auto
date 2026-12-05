@@ -27,6 +27,8 @@ from app.accounts import (
 )
 from app.config import settings
 from app.credentials import CREDENTIAL_FIELDS
+from app.db.bootstrap import DEFAULT_STRATEGY_KEY
+from app.strategies.registry import registry
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +104,11 @@ def account_options() -> dict:
         "brokers": list(BROKER_TYPES),
         "environments": list(ENVIRONMENTS),
         "execution_modes": list(EXECUTION_MODES),
+        #: The strategy keys the registry will actually build. The form used to offer a
+        #: free-text box, whose placeholder — ``ema_trend`` — the registry has never
+        #: known: an account created from the untouched form could not start its engine.
+        "strategies": [spec.key for spec in registry.specs()],
+        "default_strategy": DEFAULT_STRATEGY_KEY,
         "credential_fields": {key: list(value) for key, value in CREDENTIAL_FIELDS.items()},
         "default_symbols": settings.symbol_list,
         "default_timeframes": settings.timeframe_list,

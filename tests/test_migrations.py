@@ -48,7 +48,16 @@ def test_alembic_upgrade_head_creates_the_m1_tables(tmp_path, monkeypatch):
             revision = connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
-        assert revision == "0016"
+        #: The head moves with every new revision, so assert it is the newest script
+        #: rather than a literal that has to be edited each time (it was pinned at
+        #: "0016" and failed the moment 0017 existed — a test that reports drift it
+        #: was told about is not reporting anything).
+        expected = max(
+            path.stem.split("_")[0]
+            for path in (ROOT / "migrations" / "versions").glob("*.py")
+            if path.stem[:4].isdigit()
+        )
+        assert revision == expected
         columns = {col["name"] for col in inspect(engine).get_columns("trading_accounts")}
         assert {
             "owner_scope",

@@ -38,10 +38,15 @@ const STAGE_TONES = {
   uncertain: 'border-violet-500/40 bg-violet-500/10 text-violet-300',
 };
 
+//: ``partial`` is a real ledger status (``OPEN_STATUSES`` in app/execution/state.py);
+//: ``partially_filled`` was never written by anything and left a partial fill looking
+//: neutral. ``reserved`` likewise had no tone at all.
 const STATUS_TONES = {
   filled: 'success',
+  partial: 'success',
   partially_filled: 'success',
   closed: 'neutral',
+  reserved: 'warning',
   submitted: 'warning',
   accepted: 'warning',
   pending: 'warning',
@@ -51,6 +56,12 @@ const STATUS_TONES = {
   unknown: 'neutral',
 };
 
+//: The ledger stores 0 for "not recorded" (stop and target on the rows that predate the
+//: field), and 0.00000 in a price column is indistinguishable from a real value.
+function priceOrDash(value) {
+  return Number(value) > 0 ? price(value) : '—';
+}
+
 function statusTone(status) {
   return STATUS_TONES[String(status || '').toLowerCase()] || 'neutral';
 }
@@ -58,7 +69,7 @@ function statusTone(status) {
 function StageTrack({ stages, seen }) {
   const order = (seen && seen.length ? seen : Object.keys(stages || {}));
   if (!order.length) {
-    return <p className="text-[11px] text-zinc-500">No lifecycle events recorded for this order.</p>;
+    return <p className="text-[11px] text-muted">No lifecycle events recorded for this order.</p>;
   }
   return (
     <ol className="flex flex-wrap items-center gap-1.5">
@@ -74,7 +85,7 @@ function StageTrack({ stages, seen }) {
             >
               {STAGE_LABELS[stage] || stage}
             </span>
-            {index < order.length - 1 ? <span className="text-zinc-600 text-[10px]">→</span> : null}
+            {index < order.length - 1 ? <span className="text-muted text-[10px]">→</span> : null}
           </li>
         );
       })}
@@ -85,7 +96,7 @@ function StageTrack({ stages, seen }) {
 function Detail({ label, value, mono = true }) {
   return (
     <div className="flex items-center justify-between gap-2">
-      <dt className="text-zinc-500">{label}</dt>
+      <dt className="text-muted">{label}</dt>
       <dd className={`text-zinc-300 ${mono ? 'font-mono' : ''}`}>{value}</dd>
     </div>
   );
@@ -106,7 +117,7 @@ function EventRow({ event, index }) {
   const outcome = STAGE_TONES[event.outcome] || STAGE_TONES.info;
   return (
     <li className="flex flex-col sm:flex-row sm:items-baseline gap-1 sm:gap-2 py-1 border-b border-[#1A1E29] last:border-0">
-      <span className="text-[10px] font-mono text-zinc-500 shrink-0 w-40">
+      <span className="text-[10px] font-mono text-muted shrink-0 w-40">
         {index}. {timestamp(event.at)}
       </span>
       <Badge variant="neutral" className={`${outcome} shrink-0`}>
@@ -128,7 +139,7 @@ function SummaryTile({ label, value, tone = 'neutral' }) {
   };
   return (
     <div className="p-2.5 rounded-lg bg-[#0B0D12] border border-[#1E2230]">
-      <div className="text-[10px] uppercase tracking-wider text-zinc-500">{label}</div>
+      <div className="text-[10px] uppercase tracking-wider text-muted">{label}</div>
       <div className={`text-lg font-semibold font-mono ${tones[tone]}`}>{value}</div>
     </div>
   );
@@ -187,6 +198,20 @@ export default function ExecutionCentre({ notify }) {
         </div>
       ) : null}
 
+      {summary.uncertain > 0 ? (
+        <div className="p-2.5 rounded-lg border border-rose-500/30 bg-rose-500/10 text-[11px] text-rose-200 flex items-start gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+          <span>
+            <span className="font-semibold">
+              {summary.uncertain} order{summary.uncertain === 1 ? '' : 's'} the broker never confirmed.
+            </span>{' '}
+            An uncertain submission may or may not exist at the broker, so the ledger cannot be
+            trusted for those rows. Run <span className="font-mono">Reconcile</span> on Automated
+            Trading before acting on this history — this page is read-only and will not guess.
+          </span>
+        </div>
+      ) : null}
+
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
         <SummaryTile label="Executions" value={summary.total ?? 0} />
         <SummaryTile label="Filled" value={summary.filled ?? 0} tone="success" />
@@ -195,6 +220,23 @@ export default function ExecutionCentre({ notify }) {
         <SummaryTile label="Closed" value={summary.closed ?? 0} />
         <SummaryTile label="Uncertain" value={summary.uncertain ?? 0} tone="danger" />
       </div>
+      {/* These counts are computed from the rows below, not from all history: the window
+          selector changes them. Saying so beats leaving "Executions 10" to be read as
+          "there are ten". */}
+      <p className="text-[10px] text-muted -mt-3">
+        Counts describe the executions shown below (window: {data?.limit ?? filters.limit}), not all
+        history.
+      </p>
+
+      {data?.events_durable === false ? (
+        <div className="p-2.5 rounded-lg border border-amber-500/30 bg-amber-500/10 text-[11px] text-amber-200 flex items-start gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+          <span>
+            The lifecycle log is held in memory: these events are lost when the process restarts, and
+            only the ledger row survives.
+          </span>
+        </div>
+      ) : null}
 
 
       <Card className="p-3">
@@ -206,7 +248,7 @@ export default function ExecutionCentre({ notify }) {
               value={filters.broker}
               onChange={(event) => setFilter('broker', event.target.value)}
             >
-              <option value="">All connected brokers</option>
+              <option value="">All brokers</option>
               <option value="mt5">MetaTrader 5</option>
               <option value="ctrader">cTrader</option>
             </select>
@@ -219,11 +261,11 @@ export default function ExecutionCentre({ notify }) {
               onChange={(event) => setFilter('status', event.target.value)}
             >
               <option value="">Any status</option>
-              <option value="submitted">Submitted</option>
-              <option value="filled">Filled</option>
-              <option value="closed">Closed</option>
-              <option value="rejected">Rejected</option>
-              <option value="uncertain">Uncertain</option>
+              {(data?.status_options || []).map((status) => (
+                <option key={status} value={status}>
+                  {(STAGE_LABELS[status] || status).replace(/_/g, ' ')}
+                </option>
+              ))}
             </select>
           </label>
           <label className="text-[11px] text-zinc-400">
@@ -238,7 +280,7 @@ export default function ExecutionCentre({ notify }) {
               <option value={50}>50 executions</option>
             </select>
           </label>
-          <span className="text-[11px] text-zinc-500 font-mono ml-auto">
+          <span className="text-[11px] text-muted font-mono ml-auto">
             {data ? `${data.count} shown · ${timestamp(data.generated_at)}` : '—'}
           </span>
         </div>
@@ -255,9 +297,9 @@ export default function ExecutionCentre({ notify }) {
 
       {!executions.loading && data && !rows.length ? (
         <Card className="p-6 text-center space-y-1">
-          <ListChecks className="w-6 h-6 text-zinc-500 mx-auto" />
+          <ListChecks className="w-6 h-6 text-muted mx-auto" />
           <p className="text-sm text-zinc-300">No executions match this filter.</p>
-          <p className="text-[11px] text-zinc-500">
+          <p className="text-[11px] text-muted">
             An order appears here as soon as the engine reserves an idempotency key for a signal.
           </p>
         </Card>
@@ -278,18 +320,24 @@ export default function ExecutionCentre({ notify }) {
                   {(row.side || '—').toUpperCase()}
                 </Badge>
                 <span className="text-[11px] font-mono text-zinc-400">
-                  {row.volume === null || row.volume === undefined
-                    ? '—'
-                    : `${number(row.volume, 2)} lots`}
+                  {Number(row.volume) > 0 ? `${number(row.volume, 2)} lots` : '—'}
                   {row.filled_volume ? ` · filled ${number(row.filled_volume, 2)}` : ''}
                 </span>
                 <Badge variant="purple">{row.broker || 'unknown'}</Badge>
                 <Badge variant={statusTone(row.status)}>
                   {String(row.status || 'unknown').toUpperCase()}
                 </Badge>
+                {row.disputed ? (
+                  <Badge
+                    variant="danger"
+                    title="reconciliation could not match this order to a broker position"
+                  >
+                    DISPUTED
+                  </Badge>
+                ) : null}
                 {row.derived_from_ledger ? <Badge variant="warning">LEDGER ONLY</Badge> : null}
               </div>
-              <span className="text-[10px] font-mono text-zinc-500">
+              <span className="text-[10px] font-mono text-muted">
                 {timestamp(row.last_at)}
                 {row.latency_ms !== null && row.latency_ms !== undefined
                   ? ` · ${number(row.latency_ms / 1000, 2)} s end-to-end`
@@ -300,9 +348,9 @@ export default function ExecutionCentre({ notify }) {
             <StageTrack stages={row.stages} seen={row.stages_seen} />
 
             <dl className="grid grid-cols-1 sm:grid-cols-3 gap-x-4 gap-y-1 text-[11px]">
-              <Detail label="Stop" value={price(row.stop_price)} />
-              <Detail label="Target" value={price(row.target_price)} />
-              <Detail label="Average fill" value={price(row.average_price)} />
+              <Detail label="Stop" value={priceOrDash(row.stop_price)} />
+              <Detail label="Target" value={priceOrDash(row.target_price)} />
+              <Detail label="Average fill" value={priceOrDash(row.average_price)} />
               <Detail label="Broker order" value={row.broker_order_id || '—'} />
               <Detail label="Strategy" value={row.signal?.strategy || '—'} />
               <Detail label="Last code" value={row.code || '—'} />
@@ -312,6 +360,15 @@ export default function ExecutionCentre({ notify }) {
             </dl>
 
             {row.message ? <p className="text-[11px] text-zinc-400">{row.message}</p> : null}
+
+            {row.disputed ? (
+              <p className="text-[11px] text-rose-300/90">
+                Reconciliation could not match this order to a position at the broker. The status
+                above is the ledger&apos;s last written state, which reconciliation does not rewrite,
+                so treat the broker side of this execution as unknown until a reconcile run
+                settles it.
+              </p>
+            ) : null}
 
             {row.derived_from_ledger ? (
               <p className="text-[11px] text-amber-300/80">
@@ -325,7 +382,7 @@ export default function ExecutionCentre({ notify }) {
                 <summary className="cursor-pointer text-[11px] text-zinc-400">
                   {row.events.length} lifecycle event{row.events.length === 1 ? '' : 's'}
                   {row.signal?.bar_time ? (
-                    <span className="text-zinc-600"> · bar {timestamp(row.signal.bar_time)}</span>
+                    <span className="text-muted"> · bar {timestamp(row.signal.bar_time)}</span>
                   ) : null}
                 </summary>
                 <ul className="mt-1">
@@ -336,7 +393,7 @@ export default function ExecutionCentre({ notify }) {
               </details>
             ) : null}
 
-            <p className="text-[10px] font-mono text-zinc-600 truncate">{row.client_order_id}</p>
+            <p className="text-[10px] font-mono text-muted truncate">{row.client_order_id}</p>
           </Card>
         ))}
       </div>

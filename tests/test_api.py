@@ -369,3 +369,180 @@ def test_dashboard_no_longer_hard_codes_the_backtest_balance(client):
     assert "requested !== state.backtestBalanceDefault" in html
     assert "gateBadge" in html
     assert 'status === "NO_SIGNAL"' in html
+
+
+def test_a_synthetic_backtest_is_labelled_synthetic_even_when_real_bars_are_stored(client):
+    """``get_candles`` reads storage first, so an explicit synthetic run must not be served
+    genuine stored bars under a synthetic label (or the reverse)."""
+
+    # Seed genuine-looking storage first by running a deployment-default backtest.
+    client.post("/api/backtests", json={"symbol": "EURUSD", "timeframe": "H1", "limit": 600})
+
+    body = client.post(
+        "/api/backtests",
+        json={
+            "symbol": "EURUSD",
+            "timeframe": "H1",
+            "limit": 400,
+            "source": "synthetic",
+        },
+    ).json()
+
+    assert body["data_source"] == "synthetic"
+    assert body["bars"] <= 400
+
+
+def test_a_broker_only_backtest_refuses_rather_than_substituting(client, monkeypatch):
+    """This deployment is configured for synthetic data; 'broker' must be a promise."""
+
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "market_data_provider", "synthetic")
+
+    response = client.post(
+        "/api/backtests",
+        json={"symbol": "EURUSD", "timeframe": "H1", "limit": 400, "source": "broker"},
+    )
+
+    assert response.status_code == 409
+    detail = response.json()["detail"]
+    assert detail["code"] == "NO_GENUINE_SOURCE"
+    assert "simulated" in detail["message"]
+
+
+def test_an_unknown_data_source_is_rejected(client):
+    response = client.post(
+        "/api/backtests",
+        json={"symbol": "EURUSD", "timeframe": "H1", "limit": 400, "source": "csv"},
+    )
+
+    assert response.status_code == 422
+
+
+def test_the_deployment_default_still_follows_the_configured_provider(client):
+    body = client.post(
+        "/api/backtests",
+        json={"symbol": "EURUSD", "timeframe": "H1", "limit": 400, "source": "deployment"},
+    ).json()
+
+    assert body["data_source"] in {"synthetic", "ctrader"}
+
+
+def test_a_backtest_reads_the_account_it_is_given(client, monkeypatch):
+    """"Source: MT5 / cTrader / paper" means *whose bars*, and an account reads its own feed.
+
+    The route is exercised with a stand-in account feed so the assertion is about the wiring
+    (which source wins, and what the run is labelled) rather than about a live broker session.
+    """
+
+    from types import SimpleNamespace
+
+    import pandas as pd
+
+    from app.api import routes_research
+    from app.market_data.synthetic import generate_synthetic_candles
+
+    seen = {}
+
+    def fake_bundle(session, config, account_id, symbol, timeframe, limit=400):
+        seen["account_id"] = account_id
+        frame = generate_synthetic_candles(symbol, timeframe, limit=limit)
+        #: Label it as that account's broker would, so the run's data_source proves where
+        #: the frame came from.
+        frame["source"] = "mt5"
+        return SimpleNamespace(frame=frame, is_synthetic=False, account_id=account_id)
+
+    monkeypatch.setattr(routes_research, "account_bundle", fake_bundle)
+
+    body = client.post(
+        "/api/backtests",
+        json={
+            "symbol": "EURUSD",
+            "timeframe": "H1",
+            "limit": 300,
+            "account_id": "acct-1",
+            "source": "synthetic",
+        },
+    ).json()
+
+    assert seen["account_id"] == "acct-1"
+    assert body["data_source"] == "mt5", "the run must be labelled with the account's broker"
+    assert body["bars"] <= 300
+
+
+def test_an_unknown_account_is_refused_by_name(client):
+    response = client.post(
+        "/api/backtests",
+        json={"symbol": "EURUSD", "timeframe": "H1", "limit": 300, "account_id": "nope"},
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"]["code"] == "ACCOUNT_NOT_FOUND"
+
+
+def test_status_reports_the_session_policy_the_gate_uses(client):
+    """The Economic Calendar page reads this instead of inventing events."""
+
+    session = client.get("/api/status").json()["session"]
+
+    assert {
+        "enforced",
+        "allowed",
+        "reason",
+        "weekday_name",
+        "weekend_now",
+        "block_weekend",
+        "trading_days",
+        "window",
+        "sessions",
+        "next_open",
+        "note",
+    } <= set(session)
+    assert len(session["sessions"]) == 4
+    assert all(isinstance(item["open_now"], bool) for item in session["sessions"])
+    assert all(item["window"].endswith("UTC") for item in session["sessions"])
+    if not session["enforced"]:
+        # The shipped default: nothing is filtered, and the page must say so rather than
+        # let a configured weekend block look active.
+        assert session["allowed"] is True
+        assert "disabled" in session["note"]
+        assert session["next_open"] is None
+
+
+def test_an_enforced_filter_blocks_the_weekend_and_names_the_next_open(monkeypatch):
+    from datetime import datetime, timezone
+
+    from app.api import routes_system
+    from app.runtime_config.schema import SessionSettings
+    from app.runtime_config.service import runtime
+
+    policy = SessionSettings(enforce=True, block_weekend=True, trading_days=[0, 1, 2, 3, 4])
+    monkeypatch.setattr(runtime, "sessions", lambda: policy)
+
+    saturday = datetime(2026, 12, 5, 14, 0, tzinfo=timezone.utc)
+    view = routes_system.session_view(saturday)
+
+    assert view["allowed"] is False
+    assert view["reason"] == "weekend"
+    assert view["weekend_now"] is True
+    assert view["next_open"] is not None
+    # The policy is asked rather than re-derived: the answer must be Monday.
+    assert datetime.fromisoformat(view["next_open"]).weekday() == 0
+    assert "enforced" in view["note"]
+
+
+def test_status_reports_the_runtime_pause_that_blocks_orders(client):
+    """``restrictions.paused`` refuses every submission with EXECUTION_PAUSED.
+
+    It was set to true in this deployment and no page in the console said so: an operator could
+    read READY on Automated Trading and be refused. The status payload now carries it, the shell
+    shows a chip, and the cycle/ticket controls are withdrawn with the reason.
+    """
+
+    from app.runtime_config.service import runtime
+
+    restrictions = client.get("/api/status").json()["restrictions"]
+
+    assert restrictions["available"] is True
+    assert restrictions["paused"] == bool(runtime.execution_paused())
+    assert "EXECUTION_PAUSED" in restrictions["note"] or "No runtime restriction" in restrictions["note"]

@@ -31,7 +31,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Mapping
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
@@ -47,6 +47,7 @@ __all__ = [
     "OUTCOMES",
     "STAGES",
     "build_timeline",
+    "reconciliation_disputed",
     "summarise",
 ]
 
@@ -476,7 +477,31 @@ def build_timeline(
         # console says so instead of drawing a fabricated history.
         "derived_from_ledger": not ordered,
         "has_ledger": bool(ledger),
+        #: Reconciliation said the broker and the ledger disagree. ``status`` is not
+        #: rewritten by reconciliation, so this is the only field that carries it.
+        "disputed": reconciliation_disputed({"status": status, "stages": stages, "events": ordered}),
     }
+
+
+def reconciliation_disputed(item: Mapping[str, Any] | dict[str, Any]) -> bool:
+    """True when nothing can be trusted about this execution's broker state.
+
+    ``status`` is the ledger's *last written* state and reconciliation never rewrites it:
+    five live rows here read ``submitted`` while every one of their events was
+    ``reconciliation / uncertain / BROKER_POSITION_MISSING`` — the broker had no position
+    for the order at all. Counting only ``status == 'uncertain'`` reported zero uncertain
+    orders for those rows, and the console's warning could never fire.
+    """
+
+    if str(item.get("status") or "") in ("uncertain", "timeout"):
+        return True
+    stages = item.get("stages") or {}
+    if "uncertain" in {str(value) for value in stages.values()}:
+        return True
+    return any(
+        getattr(event, "outcome", None) == "uncertain"
+        for event in (item.get("events") or [])
+    )
 
 
 def summarise(executions: Sequence[dict[str, Any]]) -> dict[str, Any]:
@@ -494,14 +519,16 @@ def summarise(executions: Sequence[dict[str, Any]]) -> dict[str, Any]:
     }
     for item in executions:
         status = str(item.get("status") or "")
-        if status in ("filled", "partially_filled"):
+        if reconciliation_disputed(item):
+            #: Checked first: a disputed execution is counted as uncertain even when the
+            #: ledger still says submitted, because the broker state is unknown.
+            summary["uncertain"] += 1
+        elif status in ("filled", "partially_filled"):
             summary["filled"] += 1
         elif status == "rejected":
             summary["rejected"] += 1
         elif status == "closed":
             summary["closed"] += 1
-        elif status in ("uncertain", "timeout"):
-            summary["uncertain"] += 1
         else:
             summary["open"] += 1
         broker = str(item.get("broker") or "unknown")

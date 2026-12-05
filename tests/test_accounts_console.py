@@ -69,3 +69,31 @@ def test_switching_accounts_cannot_change_state():
 
     assert not found, f"Accounts must stay read-only; found mutating calls: {found}"
     assert "No balance is combined, copied or used as a" in page
+
+
+def test_registered_accounts_are_listed_even_without_a_session():
+    """A registered account with no session used to be invisible on this page.
+
+    The switcher only knew about brokers the *execution engine* had connected, so a
+    deployment with `CTRADER 1` registered and its engine STOPPED looked identical to one
+    with nothing configured. The registry is now read and its accounts appear disabled,
+    naming the broker/environment and why there is no balance to show.
+    """
+
+    page = source()
+
+    assert "endpoints.accounts()" in page
+    assert "endpoints.engines()" in page
+    assert "registry:${account.id}" in page
+    assert "no session" in page
+    # The chip carries the engine state, so a STOPPED engine is visible here too.
+    assert "engine?.state || 'NO ENGINE'" in page
+
+
+def test_a_broker_with_a_registered_account_is_not_listed_twice():
+    """The bare 'configured · not connected' chip is dropped when a registry chip exists."""
+
+    page = source()
+
+    assert "registeredBrokers" in page
+    assert "!registeredBrokers.has(broker.name)" in page

@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from app.api.schemas import SyncRequest
 from app.api.serializers import frame_records, resolve_instrument
 from app.config import settings
+from app.db.bootstrap import DEFAULT_STRATEGY_KEY
 from app.db.database import get_db
 from app.market_data.base import DataSourceConflict, ProviderError
 from app.market_data.instruments import SUPPORTED_SYMBOLS, SUPPORTED_TIMEFRAMES
@@ -29,7 +30,9 @@ def meta() -> dict:
         "default_symbol": settings.default_symbol,
         "default_timeframe": settings.default_timeframe,
         "provider": settings.market_data_provider,
-        "strategy": "ema_trend_rsi_adx",
+        #: The registry default, not a literal: this line was the fourth copy of a key
+        #: that must agree with ``app.db.bootstrap`` and ``Account.strategy_key``.
+        "strategy": DEFAULT_STRATEGY_KEY,
         "account_currency": settings.account_currency,
         "account": {
             "currency": settings.account_currency,

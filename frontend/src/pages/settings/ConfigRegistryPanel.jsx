@@ -37,6 +37,7 @@ export default function ConfigRegistryPanel({ notify }) {
   const sections = useApi(() => endpoints.configSections(), []);
   const accounts = useApi(() => endpoints.accounts(), []);
   const engines = useApi(() => endpoints.engines(), []);
+  const strategies = useApi(() => endpoints.strategies(), []);
 
   const [scopeType, setScopeType] = useState('account');
   const [scopeId, setScopeId] = useState('');
@@ -63,7 +64,12 @@ export default function ConfigRegistryPanel({ notify }) {
       return;
     }
     if (scopeType === 'strategy') {
-      if (!scopeId || scopeId === '*') setScopeId('ema_trend');
+      //: A real registry key, not the ``ema_trend`` literal this used to set: config
+      //: written against a scope nothing can build is config nothing will ever read.
+      const keys = (strategies.data?.strategies || []).map((item) => item.key || item);
+      if (!scopeId || scopeId === '*' || !keys.includes(scopeId)) {
+        if (keys.length) setScopeId(keys[0]);
+      }
       return;
     }
     if (Array.isArray(idOptions)) {
@@ -74,7 +80,7 @@ export default function ConfigRegistryPanel({ notify }) {
       setScopeId(idOptions[0] || 'ctrader');
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scopeType, idOptions]);
+  }, [scopeType, idOptions, strategies.data]);
 
   const canLoad = Boolean(scopeId) && Boolean(section);
   const resolved = useApi(
@@ -198,7 +204,7 @@ export default function ConfigRegistryPanel({ notify }) {
           <label className="text-xs flex-1 min-w-[12rem]">
             <span className="block text-zinc-400 mb-1">Scope id</span>
             {scopeType === 'strategy' ? (
-              <input className={`${inputClass} font-mono`} value={scopeId} onChange={(event) => setScopeId(event.target.value)} placeholder="ema_trend" />
+              <input className={`${inputClass} font-mono`} value={scopeId} onChange={(event) => setScopeId(event.target.value)} placeholder="ema_trend_rsi_adx" />
             ) : Array.isArray(idOptions) ? (
               <select className={inputClass} value={scopeId} onChange={(event) => setScopeId(event.target.value)}>
                 {idOptions.length ? null : <option value="">No option available</option>}
@@ -226,7 +232,7 @@ export default function ConfigRegistryPanel({ notify }) {
             <RefreshCw className={`w-3.5 h-3.5 ${resolved.loading ? 'animate-spin' : ''}`} /> Reload
           </Button>
         </div>
-        <p className="text-[11px] text-zinc-500">
+        <p className="text-[11px] text-muted">
           {SCOPES.find((scope) => scope.id === scopeType)?.hint} Precedence: global → broker → account → engine → strategy.
         </p>
       </Card>
@@ -246,7 +252,7 @@ export default function ConfigRegistryPanel({ notify }) {
               <Badge variant="purple">{payload.overridden?.length || 0} OVERRIDDEN</Badge>
             </div>
             <div className="relative">
-              <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-2 top-1/2 -translate-y-1/2" />
+              <Search className="w-3.5 h-3.5 text-muted absolute left-2 top-1/2 -translate-y-1/2" />
               <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search fields" className="bg-[#0B0D12] border border-[#252A3C] rounded-lg pl-7 pr-2 py-1.5 text-xs w-40" />
             </div>
           </Card>
@@ -264,7 +270,7 @@ export default function ConfigRegistryPanel({ notify }) {
               {payload.layers.map((layer) => (
                 <div key={`${layer.scope_type}-${layer.scope_id}`} className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono p-1.5 rounded bg-[#0B0D12] border border-[#1E2230]">
                   <span className="text-zinc-300">{layer.scope_type}:{layer.scope_id}</span>
-                  <span className="text-zinc-500">{layer.fields.length} field(s) · v{layer.version} · {layer.source}</span>
+                  <span className="text-muted">{layer.fields.length} field(s) · v{layer.version} · {layer.source}</span>
                 </div>
               ))}
             </Card>
@@ -278,14 +284,14 @@ export default function ConfigRegistryPanel({ notify }) {
                   value={draft[field.name]}
                   onChange={(value) => setDraft((prev) => ({ ...prev, [field.name]: value }))}
                 />
-                <div className="text-[10px] text-zinc-500 font-mono truncate" title={`Effective value supplied by ${provenance[field.name] || 'default'}`}>
+                <div className="text-[10px] text-muted font-mono truncate" title={`Effective value supplied by ${provenance[field.name] || 'default'}`}>
                   from {provenance[field.name] || 'default'}
                   {field.requires_restart ? ' · restart required to apply' : ''}
                 </div>
               </div>
             ))}
             {!visible.length ? (
-              <div className="col-span-full py-6 text-center text-xs text-zinc-500">No field matches that search.</div>
+              <div className="col-span-full py-6 text-center text-xs text-muted">No field matches that search.</div>
             ) : null}
           </div>
 
@@ -308,7 +314,7 @@ export default function ConfigRegistryPanel({ notify }) {
                   {preview.requires_reconnect?.length ? (
                     <div className="text-amber-300">reconnect required: {preview.requires_reconnect.join(', ')}</div>
                   ) : null}
-                  <div className="text-zinc-500">{preview.note}</div>
+                  <div className="text-muted">{preview.note}</div>
                 </div>
               ) : (
                 <ul className="text-[11px] text-rose-300 space-y-1">
@@ -321,7 +327,7 @@ export default function ConfigRegistryPanel({ notify }) {
           ) : null}
 
           <Card className="p-3.5 flex flex-wrap items-center justify-between gap-2 sticky bottom-3">
-            <div className="text-[11px] text-zinc-500">
+            <div className="text-[11px] text-muted">
               {changedKeys.length ? `${changedKeys.length} field(s) changed` : 'No pending changes'}
             </div>
             <div className="flex items-center gap-2">
@@ -370,7 +376,7 @@ export default function ConfigRegistryPanel({ notify }) {
                     <td className="py-2 px-2 text-zinc-400 truncate max-w-[16rem]" title={JSON.stringify(revision.values)}>
                       {revision.values ? Object.keys(revision.values).join(', ') : 'reset to inherited'}
                     </td>
-                    <td className="py-2 px-2 text-zinc-500">{timestamp(revision.created_at)}</td>
+                    <td className="py-2 px-2 text-muted">{timestamp(revision.created_at)}</td>
                     <td className="py-2 px-3 text-right">
                       <Button
                         variant="ghost"
@@ -385,7 +391,7 @@ export default function ConfigRegistryPanel({ notify }) {
                 ))}
                 {!revisions.data.revisions.length ? (
                   <tr>
-                    <td colSpan="6" className="py-5 text-center text-zinc-500 font-sans">
+                    <td colSpan="6" className="py-5 text-center text-muted font-sans">
                       No revision at this scope yet — every field still comes from the layer above.
                     </td>
                   </tr>

@@ -11,13 +11,17 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.api.schemas import BacktestRequest, ScanRequest, SweepRequest, WalkForwardRequest
+from app.accounts import AccountError
 from app.api.serializers import iso, resolve_instrument, signal_payload
+from app.market_data.account_feed import account_bundle
 from app.backtest.engine import BacktestError, run_backtest
 from app.backtest.sweep import SweepError, run_parameter_sweep, run_walk_forward
 from app.config import settings
 from app.db.database import get_db
 from app.db.models import BacktestRun, BacktestTrade, PaperAccount, SignalRecord
+from app.market_data.account_feed import bundle_for
 from app.market_data.service import MarketDataError, MarketDataService
+from app.market_data.synthetic import generate_synthetic_candles
 from app.risk.gate import STATUS_BLOCKED as BLOCKED
 from app.risk.gate import STATUS_NO_SIGNAL as NO_SIGNAL
 from app.indicators.technical import SR_LOOKBACK
@@ -37,7 +41,7 @@ SERIES_TAIL = 200
 def scan(payload: ScanRequest, db: Session = Depends(get_db)) -> dict:
     try:
         timeframe = payload.timeframe
-        service = AnalysisService(db, settings)
+        service = AnalysisService(db, settings, account_id=payload.account_id)
         results = service.scan_many(timeframe, payload.symbols, limit=payload.limit)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -82,12 +86,18 @@ def indicators(
     symbol: str = Query(default="EURUSD"),
     timeframe: str = Query(default="H1"),
     limit: int = Query(default=300, ge=60, le=5000),
+    account_id: str | None = Query(
+        default=None,
+        description=(
+            "Read bars through this account's own broker session instead of the "
+            "shared stored series. Opens a data session; places nothing."
+        ),
+    ),
     db: Session = Depends(get_db),
 ) -> dict:
     symbol, timeframe = resolve_instrument(symbol, timeframe)
-    service = MarketDataService(db, settings)
     try:
-        bundle = service.get_candles(symbol, timeframe, limit=limit)
+        bundle = bundle_for(db, settings, symbol, timeframe, limit, account_id=account_id)
     except MarketDataError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
@@ -280,11 +290,52 @@ def create_backtest(payload: BacktestRequest, db: Session = Depends(get_db)) -> 
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    service = MarketDataService(db, settings)
+    #: The data source is part of the run's identity, so it is explicit rather than whatever
+    #: the deployment happens to be pointed at.
+    #: * ``deployment`` — follow the configured provider (unchanged behaviour);
+    #: * ``broker``     — genuine bars or nothing: refuse rather than substitute synthetic;
+    #: * ``synthetic``  — generate the series here, so stored genuine bars can never be served
+    #:                    for a run labelled synthetic (``get_candles`` reads storage first).
+    source = (payload.source or "deployment").strip().lower()
+    account_id = (payload.account_id or "").strip() or None
     try:
-        bundle = service.get_candles(symbol, timeframe, limit=payload.limit)
+        if account_id:
+            #: An account's own feed, read through its session: this is what "MT5" or
+            #: "cTrader" means as a backtest source, and it can differ from the shared series.
+            bundle = account_bundle(db, settings, account_id, symbol, timeframe, limit=payload.limit)
+            frame = bundle.frame
+        elif source == "synthetic":
+            frame = generate_synthetic_candles(
+                symbol, timeframe, limit=payload.limit, source="synthetic"
+            )
+        else:
+            service = MarketDataService(db, settings)
+            if source == "broker" and service.provider.is_synthetic:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "NO_GENUINE_SOURCE",
+                        "message": (
+                            "this deployment has no genuine market-data provider; a "
+                            "broker-only backtest cannot be run on simulated bars"
+                        ),
+                    },
+                )
+            bundle = service.get_candles(symbol, timeframe, limit=payload.limit)
+            if source == "broker" and bundle.is_synthetic:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "NO_GENUINE_SOURCE",
+                        "message": (
+                            f"only simulated bars are available for {symbol} {timeframe}; "
+                            "refusing rather than labelling them as broker data"
+                        ),
+                    },
+                )
+            frame = bundle.frame
         result = run_backtest(
-            bundle.frame,
+            frame,
             strategy,
             settings,
             symbol=symbol,
@@ -293,7 +344,19 @@ def create_backtest(payload: BacktestRequest, db: Session = Depends(get_db)) -> 
             spread_pips=payload.spread_pips,
             commission_per_lot=payload.commission_per_lot,
         )
+    except AccountError as exc:
+        raise HTTPException(
+            status_code=getattr(exc, "status_code", 400),
+            detail={"code": getattr(exc, "code", "ACCOUNT_ERROR"), "message": str(exc)},
+        ) from exc
     except MarketDataError as exc:
+        if account_id:
+            #: The account exists but cannot supply bars (no session, no candles): a state
+            #: the operator can fix, so 409 with the reason rather than a server error.
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "ACCOUNT_SOURCE_UNAVAILABLE", "message": str(exc)},
+            ) from exc
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except BacktestError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

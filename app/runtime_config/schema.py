@@ -371,6 +371,79 @@ class StrategySettings(BaseModel):
     pullback_lookback: int = num(8, label="Pullback lookback", help_text="Bars inspected for the pullback/reclaim condition. Only used by ema_trend_rsi_adx.", minimum=1, maximum=50)
     cross_lookback: int = num(1, label="Cross lookback", help_text="Bars inspected for the EMA cross. Only used by ema_cross.", minimum=1, maximum=5)
 
+    # --- mean reversion (rsi_reversal, hybrid_regime) ----------------------
+    rsi_oversold: float = num(
+        30.0,
+        label="RSI oversold level",
+        help_text="RSI level a decline must come back up through. Used by rsi_reversal and hybrid_regime.",
+        minimum=0.0,
+        maximum=100.0,
+        step=0.5,
+    )
+    rsi_overbought: float = num(
+        70.0,
+        label="RSI overbought level",
+        help_text="RSI level a rally must come back down through. Used by rsi_reversal and hybrid_regime.",
+        minimum=0.0,
+        maximum=100.0,
+        step=0.5,
+    )
+    adx_max: float = num(
+        20.0,
+        label="ADX ceiling",
+        help_text="Above this the mean-reversion rule stands down: extremes continue in trends. Used by rsi_reversal.",
+        minimum=0.0,
+        maximum=60.0,
+        step=0.5,
+    )
+
+    # --- MACD periods (macd_momentum, multi_confirmation) -----------------
+    macd_fast: int = num(
+        12,
+        label="MACD fast EMA",
+        help_text="Fast leg of the MACD this strategy computes. Used by macd_momentum and multi_confirmation.",
+        minimum=2,
+        maximum=50,
+    )
+    macd_slow: int = num(
+        26,
+        label="MACD slow EMA",
+        help_text="Slow leg of the MACD; must exceed the fast leg.",
+        minimum=3,
+        maximum=100,
+    )
+    macd_signal: int = num(
+        9,
+        label="MACD signal EMA",
+        help_text="Signal leg of the MACD histogram.",
+        minimum=2,
+        maximum=50,
+    )
+
+    # --- squeeze breakout (breakout) --------------------------------------
+    breakout_lookback: int = num(
+        20,
+        label="Breakout lookback",
+        help_text="Bars whose high/low define the level a close must break. Used by breakout.",
+        minimum=2,
+        maximum=100,
+    )
+    squeeze_lookback: int = num(
+        50,
+        label="Squeeze lookback",
+        help_text="Bars of bandwidth history the squeeze is measured against. Used by breakout.",
+        minimum=5,
+        maximum=200,
+    )
+    squeeze_quantile: float = num(
+        0.30,
+        label="Squeeze quantile",
+        help_text="Tightest fraction of that history that counts as squeezed. Used by breakout.",
+        minimum=0.05,
+        maximum=0.95,
+        step=0.05,
+    )
+
     @model_validator(mode="after")
     def _consistency(self) -> "StrategySettings":
         if self.ema_slow <= self.ema_fast:
@@ -379,6 +452,14 @@ class StrategySettings(BaseModel):
             raise ValueError("RSI buy range must satisfy 0 <= min < max <= 100")
         if not 0 <= self.rsi_sell_min < self.rsi_sell_max <= 100:
             raise ValueError("RSI sell range must satisfy 0 <= min < max <= 100")
+        #: The strategies refuse these combinations, so the form must too — a setting
+        #: that saves here and raises there is a promise the console cannot keep.
+        if not 0 < self.rsi_oversold < self.rsi_overbought < 100:
+            raise ValueError("RSI oversold must be below overbought, both inside 0-100")
+        if self.macd_slow <= self.macd_fast:
+            raise ValueError("MACD slow EMA must be greater than the fast EMA")
+        if self.squeeze_lookback < self.breakout_lookback:
+            raise ValueError("squeeze lookback must be at least the breakout lookback")
         return self
 
     def to_strategy_config(self) -> dict:
@@ -564,6 +645,7 @@ class NotificationSettings(BaseModel):
             "drawdown_warning",
             "kill_switch",
             "system_exception",
+            "notification_test",
             "engine_started",
             "engine_stopped",
             "engine_paused",

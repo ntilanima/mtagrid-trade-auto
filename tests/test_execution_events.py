@@ -641,3 +641,95 @@ def test_the_endpoint_declares_a_missing_event_table(client, monkeypatch) -> Non
     assert body["events_available"] is False
     assert body["executions"] == []
 
+
+
+def test_the_status_filter_offers_only_statuses_that_exist(client, panel) -> None:
+    """The console's dropdown was hand-written: it offered accepted/pending/timeout,
+    which nothing emits, and omitted reserved/partial/unknown, which are real."""
+
+    panel.submit(signal())
+
+    body = client.get("/api/autotrader/executions").json()
+    present = {str(item["status"]) for item in body["executions"]}
+
+    assert body["status_options"] == sorted(present)
+    for invented in ("accepted", "pending", "timeout", "partially_filled"):
+        assert invented not in body["status_options"]
+
+
+def test_every_status_option_can_be_filtered_to(client, panel) -> None:
+    panel.submit(signal())
+
+    options = client.get("/api/autotrader/executions").json()["status_options"]
+    assert options, "this case needs at least one execution"
+
+    for status in options:
+        filtered = client.get(f"/api/autotrader/executions?status={status}").json()
+        assert filtered["count"] >= 1, status
+        assert {str(item["status"]) for item in filtered["executions"]} == {status}
+
+
+def test_the_options_do_not_collapse_while_a_filter_is_applied(client, panel) -> None:
+    """Derived before filtering, or the dropdown would show only its own selection."""
+
+    panel.submit(signal())
+    everything = client.get("/api/autotrader/executions").json()
+    first = everything["status_options"][0]
+
+    filtered = client.get(f"/api/autotrader/executions?status={first}").json()
+
+    assert filtered["status_options"] == everything["status_options"]
+
+
+def test_a_reconciled_uncertain_order_is_counted_as_uncertain() -> None:
+    """The measured defect: five rows read ``submitted`` while every event they had was
+    ``reconciliation / uncertain / BROKER_POSITION_MISSING``, and the summary reported
+    zero uncertain because it classified by ``status`` alone."""
+
+    from app.execution.events import reconciliation_disputed
+
+    disputed = {
+        "status": "submitted",
+        "stages": {"reconciliation": "uncertain"},
+        "events": [],
+    }
+    assert reconciliation_disputed(disputed) is True
+
+    summary = summarise([disputed, {"status": "submitted", "stages": {}, "events": []}])
+    assert summary["uncertain"] == 1
+    assert summary["open"] == 1
+
+
+def test_an_uncertain_event_disputes_an_execution_without_stages() -> None:
+    from app.execution.events import ExecutionEvent, reconciliation_disputed
+
+    event = ExecutionEvent(
+        client_order_id="x",
+        broker="ctrader",
+        stage="reconciliation",
+        outcome="uncertain",
+        code="BROKER_POSITION_MISSING",
+        message="no position",
+        symbol="EURUSD",
+        side="buy",
+    )
+
+    assert reconciliation_disputed({"status": "submitted", "events": [event]}) is True
+
+
+def test_an_ordinary_submission_is_not_disputed() -> None:
+    from app.execution.events import reconciliation_disputed
+
+    assert reconciliation_disputed(
+        {"status": "submitted", "stages": {"submission": "ok", "risk": "ok"}, "events": []}
+    ) is False
+
+
+def test_the_endpoint_marks_disputed_rows_and_counts_them(client, panel) -> None:
+    """The flag has to reach the console, not just the summary."""
+
+    panel.submit(signal())
+    body = client.get("/api/autotrader/executions").json()
+
+    assert all("disputed" in row for row in body["executions"])
+    assert body["summary"]["uncertain"] == sum(1 for row in body["executions"] if row["disputed"])

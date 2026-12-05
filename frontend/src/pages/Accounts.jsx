@@ -31,7 +31,7 @@ function AccountCard({ title, subtitle, badge, badgeVariant, rows, footer }) {
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-mono">
         {rows.map(([label, value]) => (
           <div key={label} className="p-2.5 rounded bg-[#0B0D12] border border-[#1E2230]">
-            <div className="text-[10px] uppercase text-zinc-500 font-sans">{label}</div>
+            <div className="text-[10px] uppercase text-muted font-sans">{label}</div>
             <div className="mt-1">{value}</div>
           </div>
         ))}
@@ -46,7 +46,7 @@ function AccountSwitcher({ accounts, value, onChange }) {
     <Card className="p-2.5">
       <div className="flex flex-wrap items-center justify-between gap-1 px-1 pb-2">
         <h2 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">Switch account</h2>
-        <span className="text-[10px] font-mono text-zinc-500">view only · ledgers stay isolated</span>
+        <span className="text-[10px] font-mono text-muted">view only · ledgers stay isolated</span>
       </div>
       <div role="group" aria-label="Choose the account to inspect" className="flex gap-1.5 overflow-x-auto pb-1">
         {accounts.map((item) => {
@@ -71,7 +71,7 @@ function AccountSwitcher({ accounts, value, onChange }) {
                 </span>
                 <Badge variant={item.badgeVariant}>{item.tag}</Badge>
               </span>
-              <span className="block text-[10px] font-mono text-zinc-500 mt-0.5 truncate">{item.sub}</span>
+              <span className="block text-[10px] font-mono text-muted mt-0.5 truncate">{item.sub}</span>
             </button>
           );
         })}
@@ -133,7 +133,7 @@ function PaperPositionsTable({ rows, currency, loading }) {
         ))}
         {!rows.length ? (
           <tr>
-            <td colSpan="8" className="py-6 text-center text-zinc-500 font-sans">
+            <td colSpan="8" className="py-6 text-center text-muted font-sans">
               {loading ? 'Loading paper positions…' : 'No open paper positions.'}
             </td>
           </tr>
@@ -183,7 +183,7 @@ function BrokerPositionsTable({ brokerName, rows, currency }) {
         ))}
         {!rows.length ? (
           <tr>
-            <td colSpan="8" className="py-6 text-center text-zinc-500 font-sans">
+            <td colSpan="8" className="py-6 text-center text-muted font-sans">
               This broker reports no open position for the account.
             </td>
           </tr>
@@ -233,7 +233,7 @@ function ExecutionLedger({ rows, brokerName }) {
         ))}
         {!rows.length ? (
           <tr>
-            <td colSpan="7" className="py-6 text-center text-zinc-500 font-sans">
+            <td colSpan="7" className="py-6 text-center text-muted font-sans">
               No order has been reserved for this broker account.
             </td>
           </tr>
@@ -248,6 +248,11 @@ export default function Accounts({ status }) {
   const autotrader = useApi(() => endpoints.autotrader(), [], { pollMs: 20000 });
   const ctrader = useApi(() => endpoints.ctraderAccount(), [], { pollMs: 30000 });
   const feed = useApi(() => endpoints.marketDataHealth(), [], { pollMs: 30000 });
+  //: The account *registry* is not the same thing as a connected session. Without this, a
+  //: deployment with a registered account and a STOPPED engine was indistinguishable on
+  //: this page from one with nothing configured at all.
+  const registry = useApi(() => endpoints.accounts(), [], { pollMs: 30000 });
+  const engines = useApi(() => endpoints.engines(), [], { pollMs: 30000 });
   const [storedFocus, setStoredFocus] = useLocalState(FOCUS_KEY, 'paper');
 
   const paper = account.data;
@@ -262,12 +267,22 @@ export default function Accounts({ status }) {
   const ctraderAccount = ctrader.data;
   const ctraderVerified = Boolean(ctraderAccount?.verified && ctraderAccount?.connected);
   const provider = feed.data || {};
+  const registered = registry.data?.accounts || [];
+  const engineByAccount = new Map(
+    (engines.data?.engines || []).map((engine) => [engine.account_id, engine]),
+  );
 
   // Configured-but-disconnected adapters are listed so the operator can see why
   // there is nothing to switch to. They carry no account payload, so they are
   // rendered disabled rather than invented.
   const connectedNames = new Set(brokers.map(([name]) => name));
-  const offline = configured.filter((broker) => !connectedNames.has(broker.name));
+  //: A broker with a registered account is already represented by that account's chip below,
+  //: and the registry entry is the more informative of the two (it names the account and its
+  //: engine), so the bare "configured but not connected" chip is dropped for that broker.
+  const registeredBrokers = new Set(registered.map((account) => account.broker));
+  const offline = configured.filter(
+    (broker) => !connectedNames.has(broker.name) && !registeredBrokers.has(broker.name),
+  );
 
   const switchable = [
     ...(paper
@@ -307,6 +322,27 @@ export default function Accounts({ status }) {
           },
         ]
       : []),
+    //: A registered account with no session has no balance to show, but it exists and its
+    //: engine may be running: listing it disabled says so instead of pretending the
+    //: deployment has no accounts. Skipped when the broker entry above already covers it.
+    ...registered
+      .filter(
+        (account) =>
+          !brokers.some(([name]) => name === account.broker) &&
+          !(account.broker === 'ctrader' && ctraderVerified),
+      )
+      .map((account) => {
+        const engine = engineByAccount.get(account.id);
+        return {
+          id: `registry:${account.id}`,
+          label: account.name,
+          tag: engine?.state || 'NO ENGINE',
+          badgeVariant: engine?.state === 'RUNNING' ? 'success' : 'neutral',
+          sub: `${account.broker} · ${account.environment} · no session`,
+          title: `Registered ${account.execution_mode} account${account.account ? ` ${account.account}` : ''} with engine ${engine?.state || 'not registered'}. No broker session is open, so there is no balance to display: connect it from Automated trading or Broker connections.`,
+          disabled: true,
+        };
+      }),
     ...offline.map((broker) => ({
       id: `offline:${broker.name}`,
       label: `${broker.name.toUpperCase()} broker`,
@@ -404,7 +440,7 @@ export default function Accounts({ status }) {
                         {String(paper.backtests_affect_this_balance)}
                       </span>
                     </div>
-                    <p className="col-span-2 sm:col-span-4 text-[11px] text-zinc-500">{paper.note}</p>
+                    <p className="col-span-2 sm:col-span-4 text-[11px] text-muted">{paper.note}</p>
                   </div>
                 }
               />

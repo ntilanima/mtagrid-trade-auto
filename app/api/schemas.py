@@ -17,10 +17,22 @@ class ScanRequest(BaseModel):
     timeframe: str = "H1"
     symbols: list[str] | None = None
     limit: int = Field(default=400, ge=260, le=5000)
+    #: Read bars through one account's own broker session instead of the shared
+    #: stored series. The scan opens that session for data only and places nothing.
+    account_id: str | None = None
 
 
 class BacktestRequest(BaseModel):
     strategy: str | None = None
+    #: Which bars to simulate on. ``account_id`` names a registered account and reads that
+    #: account's **own** broker feed (which is what "MT5" or "cTrader" means as a source);
+    #: ``source`` covers the shared series and the labelled simulation:
+    #: ``deployment`` follows the configured provider (the old behaviour), ``broker`` refuses
+    #: rather than substitute when only synthetic bars exist, and ``synthetic`` generates its
+    #: own series so the run is reproducible without a feed. ``account_id`` wins when both are
+    #: supplied.
+    account_id: str | None = Field(default=None, max_length=64)
+    source: Literal["deployment", "broker", "synthetic"] | None = None
     symbol: str = "EURUSD"
     timeframe: str = "H1"
     limit: int = Field(default=2000, ge=300, le=20000)
@@ -86,8 +98,15 @@ class AutotraderReconcileRequest(BaseModel):
 class AutotraderCycleRequest(BaseModel):
     """One strategy cycle: evaluate the newest closed bar and submit at most one
     signal.  It carries no side, price or volume: those come from the strategy
-    and the risk gate, never from a request body."""
+    and the risk gate, never from a request body.
 
+    ``broker`` selects *which connected adapter* the cycle targets — the operator's
+    choice of scope, not an instruction about the trade. Without it the cycle needs
+    exactly one connected broker, which made the console's Cycle button refuse with
+    ``BROKER_REQUIRED`` as soon as two were connected.
+    """
+
+    broker: str | None = Field(default=None, max_length=16)
     symbol: str | None = Field(default=None, max_length=16)
     timeframe: str | None = Field(default=None, max_length=8)
     limit: int | None = Field(default=None, ge=260, le=5000)

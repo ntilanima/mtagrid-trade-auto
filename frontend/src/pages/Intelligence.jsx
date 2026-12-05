@@ -12,12 +12,28 @@
 import { useMemo, useState } from 'react';
 import { AlertTriangle, Sparkles } from 'lucide-react';
 import { CandlestickChart } from '../components/charts.jsx';
+import { buildCoverage } from '../components/AccountCoverage.jsx';
+import MarketDataSource from '../components/MarketDataSource.jsx';
+import MarketVerdict from '../components/MarketVerdict.jsx';
 import { Badge, Button, Callout, Card, ErrorNote, Field, Loading, SectionHeader, StatTile, inputClass } from '../components/ui.jsx';
 import { endpoints } from '../lib/api.js';
 import { useApi } from '../lib/hooks.js';
 import { pct, price, relativeAge, timestamp, titleCase } from '../lib/format.js';
 
-const WINDOW_OPTIONS = [80, 120, 200];
+const WINDOW_OPTIONS = [40, 80, 120, 200];
+
+/**
+ * The account types the console tracks, in the order an operator reads them, followed
+ * by the shared series. ``broker: null`` marks the paper ledger, which has no broker of
+ * its own and fills against the shared series.
+ */
+const FEED_SCOPES = [
+  { key: 'mt5_demo', label: 'MT5 demo', broker: 'mt5', environment: 'demo' },
+  { key: 'mt5_live', label: 'MT5 live', broker: 'mt5', environment: 'live' },
+  { key: 'ctrader_demo', label: 'cTrader demo', broker: 'ctrader', environment: 'demo' },
+  { key: 'ctrader_live', label: 'cTrader live', broker: 'ctrader', environment: 'live' },
+  { key: 'paper', label: 'Paper', broker: null, environment: null },
+];
 
 /** Provenance wording, driven by what the API asserts, not by tone. */
 function provenanceBadge(provenance = {}) {
@@ -40,11 +56,112 @@ export default function Intelligence({ meta, notify, navigate, focus }) {
   const [overlays, setOverlays] = useState({ ema20: true, ema50: true, ema200: true });
   const [explainRequested, setExplainRequested] = useState(false);
 
-  const data = useApi(() => endpoints.indicators(symbol, timeframe, limit), [symbol, timeframe, limit]);
+  //: Every account type, then the shared series — the order an operator reads them in.
+  //: Each scope reads through the account registered for its broker *and* environment,
+  //: so "cTrader demo" and "cTrader live" are separate sources even though they share a
+  //: venue: only a registered account has a session, and a live one is refused by policy.
+  //:
+  //: Declared before the queries below: they depend on the resulting ``accountId``, and
+  //: reading it after the fact is a temporal dead zone, not an ordering preference.
+  const commandCentre = useApi(() => endpoints.commandCentre(), [], { pollMs: 20000 });
+  const [sourceKey, setSourceKey] = useState('shared');
+
+  const feedAccounts = useMemo(() => {
+    const registered = commandCentre.data?.accounts?.items || [];
+    const accounts = { shared: null };
+    for (const scope of FEED_SCOPES) {
+      accounts[scope.key] =
+        scope.broker === null
+          ? null
+          : registered.find(
+              (account) =>
+                account.broker === scope.broker && account.environment === scope.environment
+            ) || null;
+    }
+    return accounts;
+  }, [commandCentre.data]);
+
+  const accountId = feedAccounts[sourceKey]?.id || null;
+
+  const data = useApi(
+    () => endpoints.indicators(symbol, timeframe, limit, accountId),
+    [symbol, timeframe, limit, accountId]
+  );
   const explain = useApi(
     () => endpoints.explain(symbol, timeframe, limit),
     [symbol, timeframe, explainRequested],
     { enabled: explainRequested }
+  );
+
+  //: The scan runs the same gates a scheduled cycle runs, and persists one signal
+  //: row per evaluation — so it happens when the operator asks for it, never on
+  //: page load. The coverage panels read from the durable snapshot and the status
+  //: payload; neither opens a broker session.
+  const [scanRunAt, setScanRunAt] = useState(0);
+  const scan = useApi(
+    () => endpoints.scan([symbol], timeframe, limit, accountId),
+    [symbol, timeframe, scanRunAt, accountId],
+    { enabled: scanRunAt > 0 }
+  );
+  const status = useApi(() => endpoints.status(), [], { pollMs: 20000 });
+
+  //: The five scopes, with what each one needs to serve its own bars. A registered
+  //: account has a session; paper has no broker (the shared series is its feed);
+  //: live scopes are refused by policy, so they are listed and disabled rather than
+  //: silently absent — an operator who sees four scopes missing will ask why.
+
+  const coverage = useMemo(
+    () =>
+      buildCoverage(
+        commandCentre.data,
+        status.data?.automation,
+        symbol,
+        timeframe
+      ),
+    [commandCentre.data, status.data, symbol, timeframe]
+  );
+
+  //: The six sources: every account type in the console's order, then the shared series.
+  //: ``paper`` and ``shared`` fetch the same bars but mean different things; a broker
+  //: source names the account it reads through, or says what would make it readable.
+  const feedSources = useMemo(
+    () =>
+      FEED_SCOPES.map((scope) => {
+        if (scope.broker === null) {
+          return {
+            key: scope.key,
+            name: scope.label,
+            note: 'the ledger fills against the shared series, so these are those bars',
+            available: true,
+          };
+        }
+        const live = scope.environment === 'live';
+        const account = feedAccounts[scope.key];
+        return {
+          key: scope.key,
+          name: scope.label,
+          note: account
+            ? `through ${account.name} · its own session`
+            : live
+              ? 'no live session in this build'
+              : `no ${scope.label.split(' ')[0]} account registered`,
+          //: A live scope stays unavailable even if an account were registered: every
+          //: adapter refuses a live account, so offering it would promise bars that
+          //: cannot arrive.
+          available: Boolean(account) && !live,
+          short: live
+            ? 'This build has no live execution path and the adapters refuse a live account.'
+            : `Register a ${scope.label} account (Settings → Account registry) to read its bars.`,
+        };
+      }).concat([
+        {
+          key: 'shared',
+          name: 'Shared series',
+          note: 'the stored series · no broker session',
+          available: true,
+        },
+      ]),
+    [feedAccounts]
   );
 
   const dataset = data.data;
@@ -58,6 +175,17 @@ export default function Intelligence({ meta, notify, navigate, focus }) {
   const digits = symbol.includes('JPY') ? 3 : 5;
 
   const badge = provenanceBadge(provenance);
+  //: An account read proves the session answered, not that the deployment's
+  //: provider is verified — so the red UNVERIFIED FEED would be an accusation
+  //: this page cannot support. Say what is true: nothing was asserted.
+  const feedBadge = accountId
+    ? {
+        label: 'FEED NOT ASSERTED',
+        variant: 'neutral',
+        title:
+          'These bars were read through this account\u2019s session. That is not the same claim as the deployment provider being verified, and this page does not make it.',
+      }
+    : badge;
   const chartLevels = useMemo(
     () =>
       [
@@ -85,7 +213,11 @@ export default function Intelligence({ meta, notify, navigate, focus }) {
     <div className="space-y-5">
       <SectionHeader
         title="Market intelligence"
-        subtitle="Candles, EMA/RSI/MACD/ADX series and an advisory note. The note explains; it can never approve or place a trade."
+        subtitle={
+          accountId
+            ? `${symbol} ${timeframe} read through one account’s own broker session — a data read, not an order. The note explains; it cannot approve or place a trade.`
+            : 'Candles, EMA/RSI/MACD/ADX series and an advisory note, from the shared stored series every account scope reads. The note explains; it can never approve or place a trade.'
+        }
         badge={<Badge variant="warning">ADVISORY ONLY</Badge>}
         right={
           <div className="flex items-center gap-2">
@@ -165,26 +297,89 @@ export default function Intelligence({ meta, notify, navigate, focus }) {
             </Callout>
           ) : null}
 
+      <MarketVerdict
+        symbol={symbol}
+        timeframe={timeframe}
+        running={scan.loading}
+        data={scan.data}
+        error={scan.error}
+        onRun={() => {
+          setScanRunAt(Date.now());
+          notify?.(`Evaluating ${symbol} ${timeframe} — this writes one signal row`);
+        }}
+      />
+
           <Card className="p-4">
             <div className="flex flex-wrap items-start justify-between gap-2 mb-3">
               <div>
                 <h2 className="text-sm font-semibold">
                   {symbol} · {timeframe} price action
                 </h2>
-                <p className="text-[11px] text-zinc-400 font-mono">
-                  source {dataset.source} · provider {provenance.provider || '—'} · {dataset.rows} rows · gaps{' '}
-                  {quality.missing_bars ?? 0} · coverage {quality.coverage_pct ?? '—'}% · newest bar{' '}
-                  {relativeAge(freshness.age_minutes)} old (limit{' '}
-                  {freshness.max_age_minutes != null ? Math.round(freshness.max_age_minutes) : '—'}m)
-                </p>
-                <p className="text-[11px] text-zinc-500 font-mono mt-0.5">
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-400 font-mono">
+                  {/* One control, one meaning: it reports which bars are on screen and
+                      opens the choice. Changing the shared provider is a deployment
+                      setting and lives in Settings, not here. */}
+                  <MarketDataSource
+                    provider={provenance.provider || dataset.source}
+                    sources={feedSources}
+                    selected={sourceKey}
+                    onOpenSettings={() => navigate?.('settings')}
+                    onSelect={(next) => {
+                      setSourceKey(next);
+                      notify?.(`Numbers now come from ${next}`);
+                    }}
+                  />
+                  <span>
+                    · {dataset.rows} rows · gaps {quality.missing_bars ?? 0} · coverage{' '}
+                    {quality.coverage_pct ?? '—'}% · newest bar {relativeAge(freshness.age_minutes)} old
+                    (limit{' '}
+                    {freshness.max_age_minutes != null ? Math.round(freshness.max_age_minutes) : '—'}m)
+                  </span>
+                </div>
+                <p className="text-[11px] text-muted font-mono mt-0.5">
                   snapshot as of {snapshot.bar_time ? timestamp(snapshot.bar_time) : '—'}
-                  {dataset.synced ? ' · synced just now' : ' · served from stored bars'}
+                  {dataset.account_id
+                    ? ' · read now through this account’s session'
+                    : dataset.synced
+                      ? ' · synced just now'
+                      : ' · served from stored bars'}
+                </p>
+                <p className="text-[11px] text-muted mt-0.5 max-w-2xl">
+                  {dataset.account_id ? (
+                    <>
+                      These are <strong className="text-zinc-300">this account’s own bars</strong>, fetched
+                      through its broker session for this page. Nothing was placed. Another account holds
+                      its own subscription and may see different prices, so this is not the shared series
+                      and not a scope-wide truth.
+                    </>
+                  ) : (
+                    <>
+                      One shared feed, not one account’s quotes: the paper ledger and both brokers’ demo and
+                      live scopes all read these same stored bars, so an indicator here is the same number
+                      every scope would act on.
+                    </>
+                  )}
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                {accountId ? (
+                  <Badge variant="purple" title="These bars were read through this account's own broker session. Nothing was placed.">
+                    ACCOUNT FEED · {feedSources.find((item) => item.key === sourceKey)?.name || sourceKey}
+                  </Badge>
+                ) : sourceKey === 'paper' ? (
+                  <Badge
+                    variant="neutral"
+                    title="The paper ledger fills against the shared stored series, so these are the bars it trades on."
+                  >
+                    PAPER · SHARED SERIES
+                  </Badge>
+                ) : (
+                  <Badge variant="neutral" title="The shared stored series every account scope reads.">
+                    SHARED SERIES
+                  </Badge>
+                )}
                 <Badge
-                  variant={badge.variant}
+                  variant={feedBadge.variant}
                   title={
                     provenance.is_synthetic
                       ? 'The feed is simulated: these are generated prices, not broker quotes.'
@@ -193,7 +388,7 @@ export default function Intelligence({ meta, notify, navigate, focus }) {
                         : 'The provider is configured but NOT verified: no genuine trendbars have been fetched yet.'
                   }
                 >
-                  {badge.label}
+                  {feedBadge.label}
                 </Badge>
                 <Badge variant="neutral">close {price(candles[candles.length - 1]?.close, digits)}</Badge>
               </div>
@@ -218,13 +413,96 @@ export default function Intelligence({ meta, notify, navigate, focus }) {
               window={windowSize}
             />
 
-            <p className="text-[11px] text-zinc-500 font-mono mt-2">
+            <p className="text-[11px] text-muted font-mono mt-2">
               showing {Math.min(windowSize, candles.length)} of {dataset.series_returned ?? candles.length}{' '}
               indicator bars returned ({dataset.rows ?? 0} candles fetched) · levels are confirmed swing
               pivots, not orders
             </p>
+            <p className="text-[11px] text-muted mt-1 sm:hidden">
+              The chart is wider than the screen: swipe it sideways to pan.
+            </p>
           </Card>
 
+        </>
+      ) : null}
+
+
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
+
+
+        <Card className="xl:col-span-12 p-4 space-y-2.5">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-semibold flex items-center gap-1.5">
+              <Sparkles className="w-4 h-4 text-violet-400" /> Advisory note
+            </h2>
+            <Badge variant="warning">CANNOT TRADE</Badge>
+          </div>
+          <Button variant="primary" className="w-full" onClick={generate} disabled={explain.loading}>
+            {explain.loading
+              ? 'Generating…'
+              : explain.data
+                ? 'Regenerate advisory note'
+                : 'Generate advisory note'}
+          </Button>
+          <ErrorNote error={explain.error} />
+          {explain.data ? (
+            <div className="space-y-2 text-xs">
+              <div className="flex flex-wrap justify-between gap-1 text-[11px] text-muted font-mono">
+                <span>as of {timestamp(explain.data.as_of)}</span>
+                <span>{explain.data.data_source}</span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                <Badge variant={explain.data.provider_verified ? 'success' : 'danger'}>
+                  {explain.data.provider_verified ? 'verified feed' : 'unverified feed'}
+                </Badge>
+                <Badge variant={explain.data.stale ? 'danger' : 'neutral'}>
+                  {explain.data.stale ? 'stale bar' : 'fresh bar'}
+                </Badge>
+                <Badge variant={explain.data.is_synthetic ? 'warning' : 'neutral'}>
+                  {explain.data.is_synthetic ? 'simulated' : 'broker data'}
+                </Badge>
+                <Badge variant="neutral">{explain.data.bars ?? 0} bars</Badge>
+              </div>
+              <p className="text-zinc-300 leading-relaxed">{explain.data.summary}</p>
+              {[
+                ['Trend', explain.data.trend],
+                ['Momentum', explain.data.momentum],
+                ['Volatility', explain.data.volatility],
+                ['Structure', explain.data.structure],
+              ].map(([label, value]) => (
+                <div key={label} className="flex justify-between gap-2 p-2 rounded bg-[#0B0D12] border border-[#1E2230]">
+                  <span className="text-muted">{label}</span>
+                  <span className="font-mono text-zinc-200 text-right">{titleCase(value)}</span>
+                </div>
+              ))}
+              <ul className="list-disc list-inside text-[11px] text-zinc-400 space-y-0.5">
+                {(explain.data.observations || []).map((item) => (
+                  <li key={item}>{item}</li>
+                ))}
+              </ul>
+              <p className="text-[11px] text-muted">{explain.data.disclaimer}</p>
+              <p className="text-[10px] text-muted font-mono">
+                advisory_only {String(explain.data.advisory_only)} · can_execute{' '}
+                {String(explain.data.can_execute)} · can_approve_trades{' '}
+                {String(explain.data.can_approve_trades)}
+                {explain.data.generated_at ? ` · generated ${timestamp(explain.data.generated_at)}` : ''}
+              </p>
+            </div>
+          ) : (
+            <p className="text-[11px] text-muted">
+              {explain.loading ? 'Generating…' : 'Not generated yet.'}
+            </p>
+          )}
+        </Card>
+      </div>
+
+      {/* Reference material, collapsed: the verdict above is the point of the
+          page, and fourteen tiles below it push the reasoning off screen. */}
+      <details className="rounded-xl border border-[#1E2230] bg-[#11131A] p-4">
+        <summary className="cursor-pointer text-sm font-semibold text-zinc-200">
+          All indicators, levels and data quality
+        </summary>
+        <div className="mt-3 space-y-4">
           <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-2.5">
             <StatTile label="EMA 20 / 50" value={`${price(snapshot.ema20, digits)} / ${price(snapshot.ema50, digits)}`} sub={`EMA200 ${price(snapshot.ema200, digits)}`} tone="accent" />
             <StatTile label="RSI 14" value={snapshot.rsi14?.toFixed?.(1) ?? '—'} sub="50 = neutral" />
@@ -252,11 +530,6 @@ export default function Intelligence({ meta, notify, navigate, focus }) {
               tone={levels.resistance?.side === 'below' ? 'warning' : 'neutral'}
             />
           </div>
-        </>
-      ) : null}
-
-
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
         <Card className="xl:col-span-8 p-4 space-y-3">
           <div className="flex items-center justify-between">
             <h2 className="text-sm font-semibold">Deterministic indicator facts</h2>
@@ -268,19 +541,19 @@ export default function Intelligence({ meta, notify, navigate, focus }) {
               ['Resistance', price(levels.resistance?.price, digits), levels.resistance?.basis],
             ].map(([label, value, basis]) => (
               <div key={label} className="p-2.5 rounded bg-[#0B0D12] border border-[#1E2230]">
-                <div className="text-[10px] uppercase text-zinc-500">{label}</div>
+                <div className="text-[10px] uppercase text-muted">{label}</div>
                 <div className="font-mono text-zinc-200 mt-0.5">{value}</div>
-                <div className="text-[10px] text-zinc-500 mt-1">{basis || 'basis unavailable'}</div>
+                <div className="text-[10px] text-muted mt-1">{basis || 'basis unavailable'}</div>
               </div>
             ))}
             <div className="p-2.5 rounded bg-[#0B0D12] border border-[#1E2230]">
-              <div className="text-[10px] uppercase text-zinc-500">DI+ / DI−</div>
+              <div className="text-[10px] uppercase text-muted">DI+ / DI−</div>
               <div className="font-mono text-zinc-200 mt-0.5">
                 {snapshot.plus_di?.toFixed?.(1) ?? '—'} / {snapshot.minus_di?.toFixed?.(1) ?? '—'}
               </div>
             </div>
             <div className="p-2.5 rounded bg-[#0B0D12] border border-[#1E2230]">
-              <div className="text-[10px] uppercase text-zinc-500">Stoch RSI K / D</div>
+              <div className="text-[10px] uppercase text-muted">Stoch RSI K / D</div>
               <div className="font-mono text-zinc-200 mt-0.5">
                 {snapshot.stoch_rsi_k?.toFixed?.(1) ?? '—'} / {snapshot.stoch_rsi_d?.toFixed?.(1) ?? '—'}
               </div>
@@ -293,7 +566,7 @@ export default function Intelligence({ meta, notify, navigate, focus }) {
             turned before, not where an order should end, and nothing here is a recommendation.
           </Callout>
 
-          <div className="text-[11px] text-zinc-500 space-y-1">
+          <div className="text-[11px] text-muted space-y-1">
             <p>
               data quality: {quality.validation_ok ? 'structurally valid' : 'structural issues found'} ·
               duplicates {quality.duplicates ?? 0} · OHLC errors {(quality.ohlc_errors || []).length}
@@ -313,73 +586,8 @@ export default function Intelligence({ meta, notify, navigate, focus }) {
             ) : null}
           </div>
         </Card>
-
-
-        <Card className="xl:col-span-4 p-4 space-y-2.5">
-          <div className="flex items-center justify-between">
-            <h2 className="text-sm font-semibold flex items-center gap-1.5">
-              <Sparkles className="w-4 h-4 text-violet-400" /> Advisory note
-            </h2>
-            <Badge variant="warning">CANNOT TRADE</Badge>
-          </div>
-          <Button variant="primary" className="w-full" onClick={generate} disabled={explain.loading}>
-            {explain.loading
-              ? 'Generating…'
-              : explain.data
-                ? 'Regenerate advisory note'
-                : 'Generate advisory note'}
-          </Button>
-          <ErrorNote error={explain.error} />
-          {explain.data ? (
-            <div className="space-y-2 text-xs">
-              <div className="flex flex-wrap justify-between gap-1 text-[11px] text-zinc-500 font-mono">
-                <span>as of {timestamp(explain.data.as_of)}</span>
-                <span>{explain.data.data_source}</span>
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                <Badge variant={explain.data.provider_verified ? 'success' : 'danger'}>
-                  {explain.data.provider_verified ? 'verified feed' : 'unverified feed'}
-                </Badge>
-                <Badge variant={explain.data.stale ? 'danger' : 'neutral'}>
-                  {explain.data.stale ? 'stale bar' : 'fresh bar'}
-                </Badge>
-                <Badge variant={explain.data.is_synthetic ? 'warning' : 'neutral'}>
-                  {explain.data.is_synthetic ? 'simulated' : 'broker data'}
-                </Badge>
-                <Badge variant="neutral">{explain.data.bars ?? 0} bars</Badge>
-              </div>
-              <p className="text-zinc-300 leading-relaxed">{explain.data.summary}</p>
-              {[
-                ['Trend', explain.data.trend],
-                ['Momentum', explain.data.momentum],
-                ['Volatility', explain.data.volatility],
-                ['Structure', explain.data.structure],
-              ].map(([label, value]) => (
-                <div key={label} className="flex justify-between gap-2 p-2 rounded bg-[#0B0D12] border border-[#1E2230]">
-                  <span className="text-zinc-500">{label}</span>
-                  <span className="font-mono text-zinc-200 text-right">{titleCase(value)}</span>
-                </div>
-              ))}
-              <ul className="list-disc list-inside text-[11px] text-zinc-400 space-y-0.5">
-                {(explain.data.observations || []).map((item) => (
-                  <li key={item}>{item}</li>
-                ))}
-              </ul>
-              <p className="text-[11px] text-zinc-500">{explain.data.disclaimer}</p>
-              <p className="text-[10px] text-zinc-600 font-mono">
-                advisory_only {String(explain.data.advisory_only)} · can_execute{' '}
-                {String(explain.data.can_execute)} · can_approve_trades{' '}
-                {String(explain.data.can_approve_trades)}
-                {explain.data.generated_at ? ` · generated ${timestamp(explain.data.generated_at)}` : ''}
-              </p>
-            </div>
-          ) : (
-            <p className="text-[11px] text-zinc-500">
-              {explain.loading ? 'Generating…' : 'Not generated yet.'}
-            </p>
-          )}
-        </Card>
-      </div>
+        </div>
+      </details>
     </div>
   );
 }

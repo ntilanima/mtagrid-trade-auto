@@ -10,7 +10,7 @@ use to see the safety posture at a glance.
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, Response
 from sqlalchemy import text
@@ -49,6 +49,111 @@ def _execution_authorisation() -> dict:
         "simulated_only": not authorisation.broker_order_capable,
         "all_adapters_simulated": authorisation.simulated_only,
         **authorisation.describe(),
+    }
+
+
+_WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+
+
+def restrictions_view() -> dict:
+    """The runtime restriction that can stop an order, which no page used to report.
+
+    ``restrictions.paused`` is checked in ``ExecutionEngine.submit`` and refuses with
+    ``EXECUTION_PAUSED``. It was set to true in this deployment and the only trace anywhere in
+    the console was a line in the settings audit — so an operator could see READY and be
+    refused. This surfaces it where the shell and the controls can read it.
+    """
+
+    from app.runtime_config.service import runtime
+
+    try:
+        paused = bool(runtime.execution_paused())
+    except Exception as exc:  # pragma: no cover - a settings outage must not break status
+        return {
+            "paused": True,
+            "available": False,
+            "detail": type(exc).__name__,
+            "note": "the restriction state is unreadable, so it is reported as paused",
+        }
+    return {
+        "paused": paused,
+        "available": True,
+        "note": (
+            "Order submission is paused by the runtime settings: the engine refuses with "
+            "EXECUTION_PAUSED. Paper entries are unaffected."
+            if paused
+            else "No runtime restriction is blocking order submission."
+        ),
+    }
+
+
+def session_view(now: datetime | None = None) -> dict:
+    """Whether the session filter would accept an entry now, and when it would next.
+
+    Computed from the same policy function the risk gate calls (``session_allows``), so the
+    console cannot disagree with the engine. The Economic Calendar page reports this instead
+    of a table of invented events, and until now nothing surfaced it at all: the filter ships
+    *disabled*, which means the weekend block is configured but not in force — a fact an
+    operator needs and no page stated.
+    """
+
+    from app.runtime_config.service import SESSION_WINDOWS, runtime, session_allows
+
+    moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    policy = runtime.sessions()
+    allowed, reason = session_allows(policy, moment)
+
+    sessions = []
+    for name, (start_hour, end_hour) in SESSION_WINDOWS.items():
+        inside = (
+            start_hour <= moment.hour < end_hour
+            if start_hour < end_hour
+            else moment.hour >= start_hour or moment.hour < end_hour
+        )
+        sessions.append(
+            {
+                "name": name,
+                "start_hour": start_hour,
+                "end_hour": end_hour,
+                "window": f"{start_hour:02d}:00–{end_hour:02d}:00 UTC",
+                "enabled": name in policy.sessions,
+                "open_now": inside,
+            }
+        )
+
+    #: The next moment the same policy would allow, found by asking it rather than by
+    #: re-deriving the rules here. 15-minute steps for a week is cheap and precise enough
+    #: to say "opens in about an hour".
+    next_open = None
+    if policy.enforce and not allowed:
+        probe = moment.replace(second=0, microsecond=0)
+        for _ in range(7 * 24 * 4):
+            probe += timedelta(minutes=15)
+            if session_allows(policy, probe)[0]:
+                next_open = probe.isoformat()
+                break
+
+    return {
+        "now": moment.isoformat(),
+        "enforced": bool(policy.enforce),
+        "allowed": bool(allowed),
+        "reason": reason,
+        "weekday": moment.weekday(),
+        "weekday_name": _WEEKDAYS[moment.weekday()],
+        "weekend_now": moment.weekday() >= 5,
+        "block_weekend": bool(policy.block_weekend),
+        "trading_days": list(policy.trading_days),
+        "window": {"start": policy.window_start_utc, "end": policy.window_end_utc},
+        "sessions": sessions,
+        "next_open": next_open,
+        "note": (
+            "The session filter is disabled: entries are accepted at any hour, and the "
+            "weekend block below is not in force."
+            if not policy.enforce
+            else "The session filter is enforced by the risk gate."
+        ),
     }
 
 
@@ -245,6 +350,8 @@ def status_summary(db: Session = Depends(get_db)) -> dict:
         "kill_switch": control,
         "market_data": market,
         "risk_policy": settings.risk_policy,
+        "session": session_view(),
+        "restrictions": restrictions_view(),
         "paper": paper_summary,
         "database": {"ok": database_ok, "detail": database_detail},
         "notifications": get_notifier().status(),

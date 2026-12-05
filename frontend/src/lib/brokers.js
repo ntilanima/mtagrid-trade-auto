@@ -58,11 +58,13 @@ export const BROKER_DISPLAY_NAMES = {
 /**
  * What one broker is actually allowed to do right now.
  *
- * ``routed`` and ``permitted`` are independent: ``mt5_only`` routing leaves
- * cTrader permitted-but-unrouted, so a panel that showed only "permitted"
- * would promise an order the engine would never send.
+ * ``routed``, ``permitted`` and ``connected`` are independent: ``mt5_only`` routing leaves
+ * cTrader permitted-but-unrouted, and a permitted adapter with no session cannot send
+ * anything either. A panel that showed only "permitted" would promise an order the engine
+ * would never send — which is exactly what happened here: both brokers read
+ * **ORDERS PERMITTED: DEMO ONLY** while both said **Not connected · STANDBY** an inch above.
  */
-export function describeBrokerPermission(permission) {
+export function describeBrokerPermission(permission, { connected = true } = {}) {
   if (!permission) {
     return { label: 'NOT CONFIGURED', tone: 'neutral', effective: false };
   }
@@ -70,6 +72,9 @@ export function describeBrokerPermission(permission) {
     return { label: 'NOT ROUTED', tone: 'neutral', effective: false };
   }
   if (permission.effective) {
+    if (!connected) {
+      return { label: 'PERMITTED · NO SESSION', tone: 'neutral', effective: false };
+    }
     return { label: 'DEMO ONLY', tone: 'warning', effective: true };
   }
   return { label: permission.reason || 'NOT PERMITTED', tone: 'neutral', effective: false };

@@ -126,7 +126,9 @@ position reports a P&L.
   metrics with unknown profits excluded (never counted as zero), and
   `POST /api/notifications/preview` renders a message without sending it. Engine and
   order events are announced through the existing monitoring-only notifier. The
-  console's landing page is the Command Centre; see `docs/M6_PLAN.md`.
+  console opens on Overview (accounts, what each may do, server health) with the
+  Command Centre one click away; navigation is hash-addressable (`/app/#risk`), so a
+  reload or an installed shortcut lands on the page it names. See `docs/M6_PLAN.md`.
 * **Production deployment (M7)** — `ENGINE_RUNNER=process` gives every engine its
   own child process (`python -m app.engines.runner --engine <id>`), which refuses to
   run without an operator `RUNNING` intent and closes its session on the way out.

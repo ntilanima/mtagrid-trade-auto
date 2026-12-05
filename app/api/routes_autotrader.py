@@ -276,6 +276,96 @@ def _warnings(
     return notes
 
 
+def _order_gate_reason(authorisation: ExecutionAuthorisation) -> str:
+    """The deployment-level reason a broker order path is closed, in plain words."""
+
+    if not authorisation.layer_enabled:
+        return (
+            "the execution layer is disabled (EXECUTION_LAYER_ENABLED is false), so no "
+            "broker command can be sent"
+        )
+    if authorisation.global_execution_enabled:
+        return (
+            "GLOBAL_EXECUTION_ENABLED is set, and this deployment requires it false "
+            "before any order path is offered"
+        )
+    return (
+        f"this deployment permits no demo order path in the "
+        f"{authorisation.environment.value} environment"
+    )
+
+
+def _control_reasons(
+    authorisation: ExecutionAuthorisation,
+    engine: ExecutionEngine | None,
+    halted: bool,
+    cycle_enabled: bool,
+    connected: bool | None = None,
+    paused: bool = False,
+) -> dict[str, str]:
+    """Why each *disabled* control is disabled, naming the first unmet precondition.
+
+    ``controls`` is a map of booleans, which is enough to grey a button out and not
+    enough to explain it: the console showed six disabled actions, a tooltip on one of
+    them, and that tooltip offered a choice ("the opt-in is off **or** no broker is
+    connected") rather than the answer. The reasons are derived from the same values that
+    set the flags, so the two cannot disagree.
+    """
+
+    reasons: dict[str, str] = {}
+    has_engine = engine is not None
+    #: ``connected`` is whether at least one adapter still holds a session; it defaults to
+    #: "the engine exists" so callers that do not track it behave as before.
+    linked = has_engine if connected is None else bool(connected)
+
+    def require_connection(name: str) -> None:
+        if not has_engine:
+            reasons.setdefault(
+                name, "no broker adapter is connected — press Connect first"
+            )
+
+    if not authorisation.broker_order_capable:
+        reasons["connect"] = _order_gate_reason(authorisation)
+    elif has_engine:
+        reasons["connect"] = "a broker adapter is already connected"
+
+    for name in ("disconnect", "protect", "reconcile", "close"):
+        require_connection(name)
+
+    for name in ("cycle", "ticket"):
+        require_connection(name)
+        if paused and has_engine:
+            reasons[name] = (
+                "order submission is paused by the runtime settings (EXECUTION_PAUSED); "
+                "clear it in Settings → Restrictions"
+            )
+            continue
+        if has_engine and not linked:
+            reasons[name] = (
+                "the engine has no connected adapter, so there is no session to "
+                "evaluate a bar against"
+            )
+        elif has_engine and linked and not cycle_enabled:
+            reasons[name] = (
+                "CTRADER_DEMO_AUTOTRADE_ENABLED is false: the server will not turn a "
+                "signal into an order"
+            )
+
+    if halted:
+        reasons["halt"] = "trading is already halted"
+        if not authorisation.broker_order_capable:
+            reasons["release"] = _order_gate_reason(authorisation)
+    else:
+        reasons["release"] = "the kill switch is not engaged, so there is nothing to release"
+
+    #: Never offered, so it always needs the reason rather than a state: there is no
+    #: dashboard entry point, by design.
+    reasons["open_position"] = (
+        "there is no manual entry control: entries come from a cycle or a demo ticket"
+    )
+    return reasons
+
+
 @router.get("")
 def autotrader_status() -> dict:
     """Everything the panel shows, from the live engine and ledger only."""
@@ -360,6 +450,53 @@ def autotrader_status() -> dict:
     ]
     kill_switch = _kill_switch_snapshot()
 
+    cycle_enabled = bool(settings.ctrader_demo_autotrade_enabled)
+    #: A runtime pause refuses every submission with EXECUTION_PAUSED, so the controls that
+    #: would submit must not be offered while it is set.
+    try:
+        from app.runtime_config.service import runtime as _runtime_settings
+
+        submission_paused = bool(_runtime_settings.execution_paused())
+    except Exception:  # pragma: no cover - a settings outage must not hide the controls
+        submission_paused = False
+    #: A cycle names one connected adapter, so an engine whose sessions have all
+    #: dropped cannot run one. Before the operator could choose a target this was
+    #: hidden behind BROKER_REQUIRED at submission time.
+    connected_brokers = [entry for entry in brokers if entry.get("connected")]
+    controls = {
+        "connect": authorisation.broker_order_capable
+        and _RUNTIME.engine is None,
+        "disconnect": _RUNTIME.engine is not None,
+        # The halt is a global, persisted switch: it can be engaged before a
+        # broker is connected, and it survives a restart.
+        "halt": not kill_switch["halted"],
+        "release": bool(kill_switch["halted"])
+        and authorisation.broker_order_capable,
+        "protect": _RUNTIME.engine is not None,
+        "reconcile": _RUNTIME.engine is not None,
+        # Entries never come from a dashboard click: a cycle evaluates the
+        # newest closed bar, and it is inert unless the separate
+        # CTRADER_DEMO_AUTOTRADE_ENABLED opt-in is set.
+        "cycle": bool(
+            _RUNTIME.engine is not None
+            and cycle_enabled
+            and connected_brokers
+            and not submission_paused
+        ),
+        # A manual demo ticket is the operator's own entry path.  It is
+        # offered only when the deployment has opted into demo order
+        # submission and an adapter is connected; it still goes through
+        # the authorisation gate and the whole risk gate.
+        "ticket": bool(
+            _RUNTIME.engine is not None
+            and cycle_enabled
+            and connected_brokers
+            and not submission_paused
+        ),
+        "close": _RUNTIME.engine is not None,
+        "open_position": False,
+    }
+
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "mode": _mode(authorisation).value,
@@ -394,35 +531,17 @@ def autotrader_status() -> dict:
         "history": history,
         "errors": errors,
         "warnings": _warnings(authorisation, engine, halted, ledger_ok, risk),
-        "controls": {
-            "connect": authorisation.broker_order_capable
-            and _RUNTIME.engine is None,
-            "disconnect": _RUNTIME.engine is not None,
-            # The halt is a global, persisted switch: it can be engaged before a
-            # broker is connected, and it survives a restart.
-            "halt": not kill_switch["halted"],
-            "release": bool(kill_switch["halted"])
-            and authorisation.broker_order_capable,
-            "protect": _RUNTIME.engine is not None,
-            "reconcile": _RUNTIME.engine is not None,
-            # Entries never come from a dashboard click: a cycle evaluates the
-            # newest closed bar, and it is inert unless the separate
-            # CTRADER_DEMO_AUTOTRADE_ENABLED opt-in is set.
-            "cycle": bool(
-                _RUNTIME.engine is not None
-                and settings.ctrader_demo_autotrade_enabled
-            ),
-            # A manual demo ticket is the operator's own entry path.  It is
-            # offered only when the deployment has opted into demo order
-            # submission and an adapter is connected; it still goes through
-            # the authorisation gate and the whole risk gate.
-            "ticket": bool(
-                _RUNTIME.engine is not None
-                and settings.ctrader_demo_autotrade_enabled
-            ),
-            "close": _RUNTIME.engine is not None,
-            "open_position": False,
-        },
+        "controls": controls,
+        #: One entry per *disabled* control, naming the first unmet precondition.
+        #: Derived from the same values as ``controls`` itself.
+        "control_reasons": _control_reasons(
+            authorisation,
+            engine,
+            kill_switch["halted"],
+            cycle_enabled,
+            connected=bool(connected_brokers),
+            paused=submission_paused,
+        ),
         "live_trading": {
             "authorised": authorisation.live_allowed,
             "simulated_only": not authorisation.broker_order_capable,
@@ -641,6 +760,9 @@ def autotrader_cycle(payload: AutotraderCycleRequest | None = None) -> dict:
         result = run_cycle(
             engine,
             session,
+            #: The operator's choice of scope. It names a connected adapter, never a
+            #: side, price or volume.
+            broker=(payload.broker if payload else None),
             symbol=(payload.symbol if payload else None),
             timeframe=(payload.timeframe if payload else None),
             limit=(payload.limit if payload else None),
@@ -1104,6 +1226,13 @@ def executions(
             continue
         timelines.append(build_timeline(None, events))
 
+    #: The statuses this window actually contains, so the console can offer a filter
+    #: built from the data. Its hand-written list offered ``accepted``, ``pending`` and
+    #: ``timeout`` — statuses no execution produces here — and omitted ``reserved``,
+    #: ``partial`` and ``unknown``, which the ledger and the timeline both emit. Computed
+    #: before filtering so the choices do not collapse to the one already selected.
+    status_options = sorted({str(item.get("status") or "unknown") for item in timelines})
+
     if status_key:
         timelines = [
             item
@@ -1121,6 +1250,7 @@ def executions(
         "limit": window,
         "broker": broker_key,
         "status": status_key,
+        "status_options": status_options,
         "ledger_available": ledger_ok,
         "events_available": events_ok,
         "events_durable": bool(getattr(store, "durable", True)) if store else True,

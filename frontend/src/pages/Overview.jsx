@@ -21,6 +21,138 @@ import {
 import { useApi } from '../lib/hooks.js';
 import { money, relativeAge, titleCase } from '../lib/format.js';
 
+/**
+ * A health verdict is one of four, not a boolean.
+ *
+ * ``ok`` and ``down`` are facts about the running system; ``off`` is a feature
+ * that is switched off and needs no action from anyone; ``check`` is something an
+ * operator should look at. Collapsing ``off`` into ``check`` — which is what this
+ * page did — teaches an operator that the amber badge means "nothing is wrong",
+ * and that is exactly how a real failure gets scrolled past.
+ */
+const HEALTH_BADGE = {
+  ok: { variant: 'success', label: 'ok' },
+  off: { variant: 'neutral', label: 'off' },
+  check: { variant: 'warning', label: 'check' },
+  down: { variant: 'danger', label: 'down' },
+};
+
+//: Environments where an unauthenticated API is a deliberate local-development
+//: setting rather than a deployment fault.
+const LOCAL_ENVIRONMENTS = new Set(['development', 'dev', 'local', 'test', 'testing']);
+
+/**
+ * The six health rows, each with a verdict and the reason for it.
+ *
+ * Bar freshness and provider health are separate facts, so they are separate
+ * rows: a frame whose newest bar is recent says nothing about whether the
+ * provider behind it has ever been verified. Reporting the provider as ``ok``
+ * while ``verified`` is false would be the badge asserting something nobody
+ * checked.
+ */
+function healthRows(status) {
+  const provider = status?.market_data?.provider || null;
+  const fresh = Boolean(status?.market_data?.fresh);
+  const synthetic = Boolean(status?.market_data?.synthetic);
+  const local = LOCAL_ENVIRONMENTS.has(String(status?.environment || '').toLowerCase());
+  const authEnabled = Boolean(status?.security?.api_auth_enabled);
+  const notifications = status?.notifications || {};
+
+  const providerRow = (() => {
+    if (!provider) {
+      return {
+        name: 'Market data',
+        value: '—',
+        verdict: status ? 'check' : 'off',
+        why: status ? 'The status payload has no market-data provider.' : 'Status has not loaded yet.',
+        detail: null,
+      };
+    }
+    const name = provider.name || '—';
+    if (provider.simulated || synthetic) {
+      return {
+        name: 'Market data',
+        value: `${name} · SIMULATED`,
+        verdict: 'ok',
+        why: 'A simulated provider is expected to be unverified: nothing was fetched from a broker.',
+        detail: null,
+      };
+    }
+    if (provider.verified === false || provider.healthy === false) {
+      return {
+        name: 'Market data',
+        value: `${name} · unverified`,
+        verdict: 'check',
+        why: 'The provider is configured but has not produced a verified bar yet.',
+        detail: provider.detail || null,
+      };
+    }
+    return {
+      name: 'Market data',
+      value: `${name} · verified`,
+      verdict: 'ok',
+      why: 'The provider has produced a verified bar.',
+      detail: null,
+    };
+  })();
+
+  return [
+    {
+      name: 'Database',
+      value: status?.database?.detail || (status?.database?.ok ? 'ok' : '—'),
+      verdict: status?.database?.ok ? 'ok' : 'down',
+      why: status?.database?.ok
+        ? 'The API answered a query against its own database.'
+        : 'The database check failed.',
+      detail: null,
+    },
+    providerRow,
+    {
+      name: 'Bar freshness',
+      value: `${relativeAge(status?.market_data?.age_minutes)} (limit ${status?.market_data?.max_age_minutes ?? '—'}m)`,
+      verdict: fresh ? 'ok' : 'check',
+      why: fresh
+        ? 'The newest bar is inside the staleness limit.'
+        : 'The newest bar is older than the configured limit, or no bar has arrived.',
+      detail: null,
+    },
+    {
+      name: 'Kill switch',
+      value: status?.kill_switch?.halted ? `ENGAGED · ${status.kill_switch.reason}` : 'released',
+      verdict: status?.kill_switch?.available === false || status?.kill_switch?.halted ? 'down' : 'ok',
+      why: status?.kill_switch?.halted
+        ? 'Trading is halted: no order path can proceed until it is released.'
+        : 'Trading is not halted.',
+      detail: null,
+    },
+    {
+      name: 'API authentication',
+      value: authEnabled ? 'required' : local ? 'disabled (local dev)' : 'DISABLED',
+      //: Calling a dev workstation a fault, and calling an unauthenticated
+      //: production API acceptable, are the same mistake in opposite directions.
+      verdict: authEnabled ? 'ok' : local ? 'off' : 'down',
+      why: authEnabled
+        ? 'Every /api route requires an API key or a user token.'
+        : local
+          ? 'Deliberate on a local workstation: the server refuses to boot in a deployment without API_AUTH_ENABLED and AUTH_JWT_SECRET.'
+          : 'This is not a local workstation, so an unauthenticated API is a deployment fault.',
+      detail: null,
+    },
+    {
+      name: 'Notifications',
+      value: notifications.channel || 'none',
+      verdict: notifications.enabled ? 'ok' : 'off',
+      why: notifications.enabled
+        ? `Announcing ${notifications.events?.length ?? 0} event types on ${notifications.channel}.`
+        : 'No notification channel is configured, so nothing is sent.',
+      detail: notifications.enabled
+        ? null
+        : 'Monitoring-only: events are still stored and shown in the console; no message leaves the server.',
+    },
+  ];
+}
+
+
 export default function Overview({ status, refreshStatus, navigate, notify }) {
   const signals = useApi(() => endpoints.signals(8), []);
   //: The broker verdicts are not derivable from the paper account: an adapter
@@ -40,6 +172,10 @@ export default function Overview({ status, refreshStatus, navigate, notify }) {
    * and live for each broker. Nothing is inferred — a broker that is not
    * connected reports no money, and a live row is a refusal, not a balance.
    */
+  //: Recomputed with the status payload and nothing else: a health row must not
+  //: change verdict because some unrelated request re-rendered the page.
+  const healthReport = useMemo(() => healthRows(status), [status]);
+
   const accountRows = useMemo(() => {
     const healthBrokers = brokerHealth.data?.brokers || {};
     const snapshots = Object.fromEntries(
@@ -71,6 +207,9 @@ export default function Overview({ status, refreshStatus, navigate, notify }) {
       const permission = describeBrokerPermission(
         execution.brokers?.[name] || autotrader.data?.broker_permissions?.[name]
       );
+      //: Whether *this adapter* has a session it could send through, which the
+      //: permission matrix (a policy answer) does not know about.
+      const sessionOpen = health.connected === true || health.trade_allowed === true;
       return {
         key: `${name}_demo`,
         label: `${BROKER_DISPLAY_NAMES[name]} demo`,
@@ -88,8 +227,12 @@ export default function Overview({ status, refreshStatus, navigate, notify }) {
           : health.account_verified
             ? 'demo verified'
             : 'demo unverified',
-        orders: permission.label,
-        ordersTone: permission.effective ? 'warning' : 'neutral',
+        //: "DEMO ONLY" is the policy ceiling, not a promise that an order can be
+        //: sent now: with no session (disconnected, or the simulated terminal)
+        //: the adapter itself reports ``trade_allowed: false``. Saying so stops
+        //: the cell claiming a capability the next request would refuse.
+        orders: sessionOpen ? permission.label : `${permission.label} · NO SESSION`,
+        ordersTone: sessionOpen && permission.effective ? 'warning' : 'neutral',
         balance: brokerAccount ? money(brokerAccount.balance, brokerAccount.currency) : '—',
         equity: brokerAccount ? money(brokerAccount.equity, brokerAccount.currency) : '—',
         detail: health.detail || '',
@@ -99,7 +242,11 @@ export default function Overview({ status, refreshStatus, navigate, notify }) {
     const liveRow = (name) => ({
       key: `${name}_live`,
       label: `${BROKER_DISPLAY_NAMES[name]} live`,
-      scope: `${execution.environment || 'demo'} environment · locked by policy`,
+      //: This row is a live account by definition, so it must not borrow the
+      //: platform's execution environment: ``execution.environment`` is 'demo'
+      //: here, and printing it made a live row read "demo environment · locked
+      //: by policy", which is the opposite of what the row means.
+      scope: 'live account · locked by policy',
       stateLabel: liveAuthorised ? 'AUTHORISED' : 'LOCKED',
       tone: 'danger',
       verified: false,
@@ -149,8 +296,10 @@ export default function Overview({ status, refreshStatus, navigate, notify }) {
           <div>
             <h2 className="text-sm font-semibold">Trading accounts</h2>
             <p className="text-xs text-zinc-400 max-w-2xl">
-              Every account this deployment can reach, and what each one may do. A broker row shows only money the
-              broker reported: an adapter that is not connected shows
+              Every account this deployment knows about, and what each one may do right now. <span className="font-mono">Orders</span> is the
+              policy ceiling; a broker with no session adds
+              <span className="font-mono"> NO SESSION</span> because the next order would be refused, not filled. A broker row
+              shows only money the broker reported: an adapter with no session shows
               <span className="font-mono"> — </span>
               instead of a remembered balance.
             </p>
@@ -169,7 +318,11 @@ export default function Overview({ status, refreshStatus, navigate, notify }) {
         </div>
 
         <div className="overflow-x-auto">
-          <table className="w-full text-xs text-left">
+          {/* A minimum width keeps the account column readable on a phone: at
+              390 px an unconstrained table squeezed the label to ~40 px and
+              wrapped "internal ledger, no broker order" over five lines. The
+              card scrolls instead, which is honest about the width it needs. */}
+          <table className="w-full min-w-[560px] text-xs text-left">
             <thead className="text-[11px] uppercase text-zinc-400 border-b border-[#1E2230]">
               <tr>
                 <th className="py-2 pr-3">Account</th>
@@ -184,13 +337,13 @@ export default function Overview({ status, refreshStatus, navigate, notify }) {
                 <tr key={row.key} className="hover:bg-[#151822]">
                   <td className="py-2 pr-3">
                     <div className="font-semibold">{row.label}</div>
-                    <div className="text-[10px] text-zinc-500 font-mono">{row.scope}</div>
+                    <div className="text-[10px] text-muted font-mono">{row.scope}</div>
                   </td>
                   <td className="py-2 px-2">
                     <Badge variant={row.tone}>{row.stateLabel}</Badge>
                     {row.verifyLabel ? (
                       <div
-                        className={`text-[10px] font-mono mt-0.5 ${row.verified ? 'text-emerald-400/80' : 'text-zinc-500'}`}
+                        className={`text-[10px] font-mono mt-0.5 ${row.verified ? 'text-emerald-400/80' : 'text-muted'}`}
                       >
                         {row.verifyLabel}
                       </div>
@@ -226,26 +379,33 @@ export default function Overview({ status, refreshStatus, navigate, notify }) {
 
       <Card className="p-4">
         <div className="flex items-center justify-between mb-3">
-          <h2 className="text-sm font-semibold">System health</h2>
+          <div>
+            <h2 className="text-sm font-semibold">System health</h2>
+            <p className="text-xs text-zinc-400">
+              Four verdicts, not two: <span className="text-muted">off</span> is a feature that is switched
+              off and needs no action, <span className="text-muted">check</span> is something worth a look,
+              <span className="text-muted"> down</span> is a failure.
+            </p>
+          </div>
           <Badge variant={status?.database?.ok ? 'success' : 'danger'}>
             {status?.database?.ok ? 'DATABASE OK' : 'DATABASE DOWN'}
           </Badge>
         </div>
         <div className="space-y-2 text-xs">
-          {[
-            { name: 'Database', value: status?.database?.detail, ok: status?.database?.ok },
-            { name: 'Market data', value: `${status?.market_data?.provider?.name || '—'} · ${status?.market_data?.synthetic ? 'SIMULATED' : 'live'}`, ok: status?.market_data?.fresh || status?.market_data?.synthetic },
-            { name: 'Bar freshness', value: `${relativeAge(status?.market_data?.age_minutes)} (limit ${status?.market_data?.max_age_minutes ?? '—'}m)`, ok: status?.market_data?.fresh },
-            { name: 'Kill switch', value: status?.kill_switch?.halted ? `ENGAGED · ${status.kill_switch.reason}` : 'released', ok: status?.kill_switch?.available !== false && !status?.kill_switch?.halted },
-            { name: 'API authentication', value: status?.security?.api_auth_enabled ? 'required' : 'disabled (local dev)', ok: status?.security?.api_auth_enabled },
-            { name: 'Notifications', value: status?.notifications?.channel || 'none', ok: status?.notifications?.enabled },
-          ].map((row) => (
-            <div key={row.name} className="flex items-center justify-between py-1.5 px-2.5 rounded bg-[#0B0D12] border border-[#1B1F2C]">
-              <span className="text-zinc-300">{row.name}</span>
-              <span className="flex items-center gap-2">
-                <span className="text-zinc-400 font-mono text-[11px]">{row.value ?? '—'}</span>
-                <Badge variant={row.ok ? 'success' : 'warning'}>{row.ok ? 'ok' : 'check'}</Badge>
-              </span>
+          {healthReport.map((row) => (
+            <div key={row.name} className="py-1.5 px-2.5 rounded bg-[#0B0D12] border border-[#1B1F2C]">
+              <div className="flex items-center justify-between">
+                <span className="text-zinc-300">{row.name}</span>
+                <span className="flex items-center gap-2">
+                  <span className="text-muted font-mono text-[11px]">{row.value ?? '—'}</span>
+                  <Badge variant={HEALTH_BADGE[row.verdict].variant} title={row.why}>
+                    {HEALTH_BADGE[row.verdict].label}
+                  </Badge>
+                </span>
+              </div>
+              {row.detail ? (
+                <p className="text-[11px] text-muted mt-1">{row.detail}</p>
+              ) : null}
             </div>
           ))}
         </div>
@@ -269,13 +429,13 @@ export default function Overview({ status, refreshStatus, navigate, notify }) {
               <div className="font-mono text-[11px] text-zinc-400 mt-1">
                 {signal.direction} · entry {signal.entry_price} · R:R {signal.reward_risk}
               </div>
-              <div className="text-[11px] text-zinc-500 mt-1 font-mono">
+              <div className="text-[11px] text-muted mt-1 font-mono">
                 {titleCase(signal.strategy)} · {signal.data_source}
               </div>
             </div>
           ))}
           {!signals.data?.signals?.length ? (
-            <div className="text-zinc-500 col-span-full py-4 text-center">
+            <div className="text-muted col-span-full py-4 text-center">
               No signals have been evaluated yet. Run a scan from the Signals page.
             </div>
           ) : null}

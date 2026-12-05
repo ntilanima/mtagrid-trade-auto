@@ -14,7 +14,7 @@ function gateVariant(status) {
   return 'danger';
 }
 
-export default function Signals({ meta, notify, focus }) {
+export default function Signals({ meta, notify, focus, navigate }) {
   //: A handoff from another page can pre-select the symbol and timeframe, so
   //: "open these signals" lands on the same slice the operator was reading.
   const [timeframe, setTimeframe] = useState(
@@ -27,14 +27,16 @@ export default function Signals({ meta, notify, focus }) {
   const [scanError, setScanError] = useState(null);
   const [filter, setFilter] = useState('ALL');
 
-  const signals = useApi(() => endpoints.signals(200), []);
+  //: Signals appear when a scan runs or an engine evaluates. A page that only loads
+  //: once shows a stale decision table, so it re-reads while it is open.
+  const signals = useApi(() => endpoints.signals(200), [], { pollMs: 10000 });
   const rows = signals.data?.signals || [];
 
   const filtered = useMemo(
     () =>
       rows.filter(
         (row) =>
-          (filter === 'ALL' ? true : row.display_code === filter) &&
+          (filter === 'ALL' ? true : row.status === filter) &&
           (symbolFilter === 'ALL' ? true : row.symbol === symbolFilter)
       ),
     [rows, filter, symbolFilter]
@@ -47,7 +49,10 @@ export default function Signals({ meta, notify, focus }) {
     setScanning(true);
     setScanError(null);
     try {
-      const result = await endpoints.scan(undefined, timeframe, 400);
+      //: A scan of the symbol on screen is what the operator asked for when they set
+      //: the filter; without one, scan the configured watchlist.
+      const symbols = symbolFilter === 'ALL' ? undefined : [symbolFilter];
+      const result = await endpoints.scan(symbols, timeframe, 400);
       setScan(result);
       await signals.refresh();
       notify(`Scanned ${result.scanned} symbols: ${result.approved} approved, ${result.blocked} blocked`);
@@ -101,26 +106,49 @@ export default function Signals({ meta, notify, focus }) {
 
       <div className="flex flex-wrap items-center gap-2 text-xs">
         <span className="text-zinc-400">Filter:</span>
-        {['ALL', 'APPROVED', 'BLOCKED'].map((item) => (
+        {[
+          //: ``status`` is what the record actually holds: a persisted signal is either
+          //: APPROVED or BLOCKED. ``display_code`` is the first failing rule, so it can
+          //: never be used as a filter bucket.
+          { key: 'ALL', label: 'All', count: rows.length },
+          {
+            key: 'APPROVED',
+            label: 'Approved',
+            count: rows.filter((row) => row.status === 'APPROVED').length,
+          },
+          {
+            key: 'BLOCKED',
+            label: 'Blocked',
+            count: rows.filter((row) => row.status === 'BLOCKED').length,
+          },
+        ].map((item) => (
           <button
-            key={item}
+            key={item.key}
             type="button"
-            onClick={() => setFilter(item)}
-            className={`px-2.5 py-1 rounded-md border text-[11px] ${
-              filter === item ? 'bg-violet-600 text-white border-violet-500' : 'bg-[#0B0D12] text-zinc-400 border-[#1E2230]'
+            onClick={() => setFilter(item.key)}
+            className={`px-2.5 py-1 rounded-md border text-[11px] font-mono ${
+              filter === item.key
+                ? 'bg-violet-600 text-white border-violet-500'
+                : 'bg-[#0B0D12] text-zinc-400 border-[#1E2230]'
             }`}
           >
-            {item}
+            {item.label} {item.count}
           </button>
         ))}
-        <span className="text-zinc-500 ml-auto font-mono">{filtered.length} persisted</span>
+        <span className="text-muted ml-auto font-mono">{filtered.length} shown</span>
       </div>
+
+      <p className="text-[11px] text-muted">
+        Every row is an account-agnostic research decision: the gate sizes it against the{' '}
+        <span className="font-mono">paper</span> account and reports the outcome. Engines apply these
+        decisions per account at cycle time, so a signal here is not an order on any of the five scopes.
+      </p>
 
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
         <Card className="xl:col-span-8 overflow-hidden">
           {signals.loading && !rows.length ? <Loading /> : null}
           <div className="overflow-x-auto">
-            <table className="w-full text-xs text-left">
+            <table className="w-full min-w-[720px] text-xs text-left">
               <thead className="bg-[#0B0D12] text-[11px] uppercase text-zinc-400 border-b border-[#1E2230]">
                 <tr>
                   <th className="py-3 px-3">Symbol / TF</th>
@@ -141,7 +169,7 @@ export default function Signals({ meta, notify, focus }) {
                   >
                     <td className="py-2.5 px-3 font-sans">
                       <div className="font-semibold">{signal.symbol}</div>
-                      <div className="text-[11px] text-zinc-500">{signal.timeframe} · {signal.data_source}</div>
+                      <div className="text-[11px] text-muted">{signal.timeframe} · {signal.data_source}</div>
                     </td>
                     <td className={`py-2.5 px-2 font-semibold ${signal.direction === 'BUY' ? 'text-emerald-400' : 'text-rose-400'}`}>
                       {signal.direction}
@@ -157,8 +185,12 @@ export default function Signals({ meta, notify, focus }) {
                 ))}
                 {!filtered.length && !signals.loading ? (
                   <tr>
-                    <td colSpan="7" className="py-8 text-center text-zinc-500 font-sans">
-                      No signals stored yet. Run a scan to evaluate every symbol.
+                    <td colSpan="7" className="py-8 text-center text-muted font-sans max-w-xl">
+                      {rows.length
+                        ? 'No signal matches this filter.'
+                        : scan
+                          ? `The last scan found no qualifying setup, so nothing was stored. ${scan.no_signal} symbol(s) returned NO_SIGNAL — a scan only persists a row when a setup exists. Its full outcome is below.`
+                          : 'No signals stored yet. A scan persists a row only when a setup exists; if none does, the outcome is reported in the scan results instead.'}
                     </td>
                   </tr>
                 ) : null}
@@ -179,7 +211,7 @@ export default function Signals({ meta, notify, focus }) {
                   <div className="text-sm font-semibold">
                     {inspected.symbol} · {inspected.direction} ({inspected.timeframe})
                   </div>
-                  <div className="text-[11px] text-zinc-500 font-mono">
+                  <div className="text-[11px] text-muted font-mono">
                     {titleCase(inspected.strategy)} · bar {timestamp(inspected.bar_time)}
                   </div>
                 </div>
@@ -211,6 +243,32 @@ export default function Signals({ meta, notify, focus }) {
                 )}
               </div>
 
+              <div className="flex flex-wrap gap-2">
+                {/* "Inspect chart" must carry the symbol and timeframe — otherwise it
+                    opens the page's default and the operator checks the wrong market. */}
+                <Button
+                  variant="secondary"
+                  onClick={() =>
+                    navigate?.('intelligence', {
+                      symbol: inspected.symbol,
+                      timeframe: inspected.timeframe,
+                    })
+                  }
+                >
+                  Inspect chart
+                </Button>
+                <Button
+                  variant="ghost"
+                  onClick={() => {
+                    setSymbolFilter(inspected.symbol);
+                    setTimeframe(inspected.timeframe);
+                    notify?.(`Filtered to ${inspected.symbol} ${inspected.timeframe}`);
+                  }}
+                >
+                  Show only this pair
+                </Button>
+              </div>
+
               <div className="space-y-1">
                 <div className="text-[11px] uppercase tracking-wider text-zinc-400">Reasons</div>
                 <ul className="list-disc list-inside text-[11px] text-zinc-400 space-y-0.5">
@@ -221,7 +279,7 @@ export default function Signals({ meta, notify, focus }) {
               </div>
             </div>
           ) : (
-            <p className="text-xs text-zinc-500">Select a signal to inspect its gate audit.</p>
+            <p className="text-xs text-muted">Select a signal to inspect its gate audit.</p>
           )}
         </Card>
       </div>
@@ -233,7 +291,7 @@ export default function Signals({ meta, notify, focus }) {
             <Badge variant="purple">{scan.scanned} symbols</Badge>
           </div>
           <div className="overflow-x-auto">
-            <table className="w-full text-[11px] text-left font-mono">
+            <table className="w-full min-w-[680px] text-[11px] text-left font-mono">
               <thead className="bg-[#0B0D12] text-zinc-400 border-b border-[#1E2230]">
                 <tr>
                   <th className="p-2">Symbol</th>
@@ -266,7 +324,7 @@ export default function Signals({ meta, notify, focus }) {
               </tbody>
             </table>
           </div>
-          <p className="text-[11px] text-zinc-500 mt-2">
+          <p className="text-[11px] text-muted mt-2">
             Approved here means the risk gate would allow a paper simulation. It does not place an order, and it is
             not a prediction.
           </p>

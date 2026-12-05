@@ -94,7 +94,7 @@ notifier counts nothing as sent, and no trading decision reads a delivery result
 
 ### 2.5 Console
 
-A new **Command Centre** page (now the landing page) with:
+A new **Command Centre** page with:
 
 * six headline tiles — engines running, engine errors, accounts, orders today,
   realised 30-day P&L, win rate;

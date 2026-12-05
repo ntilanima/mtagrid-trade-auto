@@ -68,4 +68,17 @@ class Strategy(ABC):
         return self.evaluate(self.prepare(frame))
 
     def params(self) -> dict:
-        return {"name": self.name, "required_history": self.required_history}
+        """Every parameter that determined this strategy's signals.
+
+        The backtest record stores this so a run can be reproduced. A strategy that
+        reported only its name lost the configuration: ``rsi_reversal`` runs were
+        persisted with ``config: {}``, which makes a stored run impossible to repeat.
+        Any config exposing ``to_dict`` is included, so a new strategy inherits this.
+        """
+
+        payload = {"name": self.name, "required_history": self.required_history}
+        config = getattr(self, "config", None)
+        to_dict = getattr(config, "to_dict", None)
+        if callable(to_dict):
+            payload["config"] = to_dict()
+        return payload

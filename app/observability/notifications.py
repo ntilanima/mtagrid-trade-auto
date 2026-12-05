@@ -54,6 +54,10 @@ EVENTS = (
     "drawdown_warning",
     "kill_switch",
     "system_exception",
+    #: The Settings "send a test" button. It used to reuse ``system_exception``, which is
+    #: classified critical — so every connectivity test wrote a CRITICAL exception into the
+    #: durable log and a severity filter showed five false alarms.
+    "notification_test",
     # --- M6: one engine per account, so the events name the account ----------
     "engine_started",
     "engine_stopped",

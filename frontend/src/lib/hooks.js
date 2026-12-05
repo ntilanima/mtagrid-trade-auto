@@ -35,8 +35,12 @@ export function useApi(loader, deps = [], { pollMs = 0, enabled = true } = {}) {
     return () => {
       mounted.current = false;
     };
+    //: ``enabled`` belongs in the dependency list: a query that starts disabled and
+    //: becomes enabled later (a dialog opening, an operator pressing "Evaluate")
+    //: must fetch at that moment. Leaving it out meant the fetch simply never
+    //: happened, and the caller rendered its loading state forever.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, deps);
+  }, [...deps, enabled]);
 
   useEffect(() => {
     if (!pollMs || !enabled) return undefined;

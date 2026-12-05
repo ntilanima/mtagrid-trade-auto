@@ -14,7 +14,7 @@ declared complete — which the project's working rules forbid.
 
 | Piece | File | Behaviour |
 |---|---|---|
-| Manifest | `frontend/public/manifest.webmanifest` | `standalone`, scoped to `/app/`, two shortcuts |
+| Manifest | `frontend/public/manifest.webmanifest` | `standalone`, scoped to `/app/`, three shortcuts (Overview at `/app/`, Command Centre, Risk) |
 | Icons | `icon-192`, `icon-512`, `icon-maskable-512`, `apple-touch-icon` | real PNGs from `scripts/make_pwa_icons.py`, no image library |
 | Service worker | `frontend/public/sw.js` | network-first navigation, offline fallback, **never touches `/api`** |
 | Offline page | `frontend/public/offline.html` | says the engines run on the server, so losing signal is not losing trades |

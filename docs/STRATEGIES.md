@@ -1,8 +1,7 @@
 # Strategies
 
-**Status: two strategies registered and tested; nine candidates are still just
-candidate names.** This page describes what exists, how a strategy is assigned,
-and what the platform does *not* yet claim.
+**Status: seven strategies registered, tested and sweepable.** This page describes
+what exists, how a strategy is assigned, and what the platform does *not* yet claim.
 
 ---
 
@@ -15,7 +14,7 @@ prepare(frame)   -> frame with every column it needs
 evaluate(prepared, index) -> TradeSignal | None
 ```
 
-Two properties are non-negotiable and tested for both strategies:
+Two properties are non-negotiable and tested for every strategy:
 
 * **No look-ahead.** `evaluate(prepared, 400)` must equal evaluating a frame
   truncated at bar 400. `test_both_strategies_respect_the_no_look_ahead_contract`
@@ -48,21 +47,34 @@ Three refusals, all tested:
 `GET /api/strategies` returns the whole catalogue, which is what the console will
 render as a form.
 
-## 3. The two strategies
+## 3. The strategy library
 
 | Key | Version | Rules | Parameters |
 |---|---|---|---|
 | `ema_trend_rsi_adx` | 1.0.0 | EMA50/200 trend, pullback and reclaim of EMA50, RSI band, ADX floor. Stop 1.5×ATR, target 2R | 13 |
 | `ema_cross` | 1.0.0 | Fast/slow EMA cross with close confirmation. Stop 1.5×ATR, target 2R | 6 |
+| `rsi_reversal` | 1.0.0 | Mean reversion: RSI crosses back through an extreme while ADX is **below** a ceiling, so the extreme is exhaustion, not continuation. Stop 1.5×ATR, target 2R | 7 |
+| `macd_momentum` | 1.0.0 | Impulse: MACD histogram crosses zero, close on the trend side of the slow EMA. Fires while both averages keep their order, which a crossover rule cannot see | 7 |
+| `breakout` | 1.0.0 | Squeeze then expansion: bandwidth in the tightest quantile of its own recent distribution, then a close beyond the prior N-bar high/low | 6 |
+| `multi_confirmation` | 1.0.0 | Trend, momentum and strength must agree in **two** independent readings each (EMA stack *and* close, RSI band *and* histogram, ADX floor) | 14 |
+| `hybrid_regime` | 1.0.0 | ADX chooses the rule: trending follows the EMA stack on a fresh reclaim, ranging fades an RSI extreme. Both branches exist and the signal says which one fired | 10 |
 
-They are genuinely different: a test asserts their signal sets differ and that the
-crossover produces signals the trend strategy does not. A second name for the same
-rules would have been theatre.
+They are genuinely different, and the difference is asserted rather than claimed: each
+strategy has tests that its own condition holds on the bars it fires on, that it stays
+silent when the condition does not hold, that removing later bars changes nothing (no
+look-ahead), and that its signal rate is plausible. That last one is not decoration —
+`hybrid_regime`'s trending branch was a *state* test ("price above the fast EMA"), which
+fired on 38% of bars against 0.3% for `ema_trend_rsi_adx`; it is now an event test
+(a fresh reclaim) and the rate is guarded at under 10% for every strategy.
 
-Not implemented, and named as candidates only: MACD, Bollinger, ATR-volatility
-filters, multi-timeframe confirmation, mean reversion. Each would be a new module
-plus a registration — the registry is the part that makes adding them a small
-change rather than a refactor.
+Every one of them sweeps: `run_parameter_sweep` derives its grid from the strategy's own
+declarations, so a new strategy is sweepable and walk-forwardable the moment it is
+registered. That was verified for all seven against the same 1,500-bar sample.
+
+Adding a strategy is a new module plus a `StrategySpec` in
+`app/strategies/builtins.py`. Nothing else needs editing: the console lists whatever the
+registry serves, and the two lists that used to be hand-written literals — the
+`STRATEGIES` mapping and the account form's strategy vocabulary — now derive from it.
 
 
 ### The drift guard
@@ -157,8 +169,9 @@ window contains the bars that chose its parameters.
   it cannot pin an older one.
 * **No strategy comparison UI.** `backtests` can sweep parameters, but there is no
   side-by-side of two strategies over the same window — running both sweeps and
-  comparing reports by hand is the current workaround, and the two reports *are*
-  comparable now that both come from the same registry.
+  comparing reports by hand is the current workaround, and the reports *are*
+  comparable now that they all come from the same registry. Every strategy can be
+  swept and walk-forwarded, so the comparison is a rendering gap, not a data gap.
 * ~~No walk-forward harness~~ — **it already existed, and this page was wrong.**
   `app/backtest/sweep.py::run_walk_forward` plans non-overlapping folds, selects on
   an in-sample window and evaluates on the untouched window that follows, with

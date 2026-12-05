@@ -75,7 +75,7 @@ export function BrokersPanel({ document, notify }) {
                 )}
               </div>
 
-              <p className="text-[11px] text-zinc-500">{broker.note}</p>
+              <p className="text-[11px] text-muted">{broker.note}</p>
 
               <div className="flex flex-wrap items-center gap-2">
                 <Button variant="secondary" onClick={() => test(name)} disabled={busy === name}>
@@ -128,7 +128,7 @@ export function AccountsPanel({ notify, navigate }) {
               <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">open risk {money(paper.data.open_risk, paper.data.currency)}</div>
               <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">positions {paper.data.open_positions}</div>
             </div>
-            <p className="text-[11px] text-zinc-500">Starting balance {money(paper.data.starting_balance, paper.data.currency)} · simulated only</p>
+            <p className="text-[11px] text-muted">Starting balance {money(paper.data.starting_balance, paper.data.currency)} · simulated only</p>
           </Card>
         ) : (
           <Card className="p-4"><Loading label="Loading paper account…" /></Card>
@@ -236,14 +236,14 @@ export function TradingModePanel({ document, status, navigate }) {
             .filter(([key]) => key !== 'note')
             .map(([key, value]) => (
               <div key={key} className="p-2 rounded bg-[#0B0D12] border border-[#1E2230] flex justify-between gap-2">
-                <span className="text-zinc-500 truncate">{key}</span>
+                <span className="text-muted truncate">{key}</span>
                 <span className={String(value) === 'true' && key.includes('live') ? 'text-rose-300' : 'text-zinc-200'}>
                   {String(value)}
                 </span>
               </div>
             ))}
         </div>
-        <p className="text-[11px] text-zinc-500">{locked.note}</p>
+        <p className="text-[11px] text-muted">{locked.note}</p>
       </Card>
 
       <Card className="p-4 flex flex-wrap items-center justify-between gap-2">
@@ -332,7 +332,7 @@ export function SecurityPanel({ document, notify }) {
                 </tr>
               ))}
               {!entries.length ? (
-                <tr><td colSpan="5" className="p-4 text-center text-zinc-500">No settings changes recorded yet.</td></tr>
+                <tr><td colSpan="5" className="p-4 text-center text-muted">No settings changes recorded yet.</td></tr>
               ) : null}
             </tbody>
           </table>

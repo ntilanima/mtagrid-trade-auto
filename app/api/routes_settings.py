@@ -215,7 +215,7 @@ def test_notification(request: Request) -> dict[str, Any]:
 
     notifier = get_notifier()
     delivered = notifier.send(
-        "system_exception",
+        "notification_test",
         "Settings test message: notifications are configured correctly.",
         source="settings-console",
     )

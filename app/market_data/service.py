@@ -43,6 +43,10 @@ class MarketDataBundle:
     warnings: list[str] = field(default_factory=list)
     provider_verified: bool | None = None
     max_age_minutes: float | None = None
+    #: Set when the bars were read through one account's broker session rather than
+    #: from the shared stored series. ``meta`` reports it so a consumer can say whose
+    #: feed it is instead of implying a deployment-wide truth.
+    account_id: str | None = None
 
     @property
     def symbol(self) -> str:
@@ -69,6 +73,7 @@ class MarketDataBundle:
         return {
             "symbol": self.symbol,
             "timeframe": self.timeframe,
+            "account_id": self.account_id,
             "rows": int(len(self.frame)),
             "source": self.source,
             "is_synthetic": self.is_synthetic,

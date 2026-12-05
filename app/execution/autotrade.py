@@ -119,18 +119,22 @@ def run_cycle(
             "SYNTHETIC_DATA",
             f"the {bundle.source} feed is simulated; a broker order needs "
             "genuine market data",
+            broker=broker,
             provider=bundle.source,
         )
 
     age = bundle.quality.get("last_bar_age_minutes")
     if age is None:
-        return _refusal("STALE_DATA", "the newest closed bar has no measurable age")
+        return _refusal(
+            "STALE_DATA", "the newest closed bar has no measurable age", broker=broker
+        )
     allowed = cfg.max_bar_age_minutes(timeframe)
     if float(age) > allowed:
         return _refusal(
             "STALE_DATA",
             f"the newest {timeframe} bar is {float(age):.1f} minutes old, above "
             f"the {allowed:.0f}-minute limit",
+            broker=broker,
             last_bar_age_minutes=float(age),
             max_age_minutes=allowed,
         )
@@ -141,6 +145,7 @@ def run_cycle(
             "INSUFFICIENT_HISTORY",
             f"{len(frame)} bars is not enough for the strategy's "
             f"{strategy.required_history}-bar warm-up",
+            broker=broker,
         )
     signal = strategy.evaluate(strategy.prepare(frame))
     if signal is None:

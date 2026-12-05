@@ -67,6 +67,7 @@ _CLASSIFICATION: dict[str, tuple[str, str]] = {
     "bot_started": ("info", "system"),
     "bot_stopped": ("info", "system"),
     "system_exception": ("critical", "system"),
+    "notification_test": ("info", "system"),
     "daily_summary": ("info", "system"),
     "paper_trade_opened": ("info", "execution"),
     "paper_trade_closed": ("info", "execution"),

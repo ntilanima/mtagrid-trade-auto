@@ -247,5 +247,18 @@ class BrokerAdapter(ABC):
             "simulated": False,
             "environment": environment,
             "state": "connected" if connected else "disconnected",
+            #: The console renders ``detail`` when an adapter reports one. MT5 overrides
+            #: this method and always had one; cTrader inherited this version and reported
+            #: a bare state. The wording says **execution** on purpose: a deployment can
+            #: hold an open read-only account session while this adapter has none, and the
+            #: page shows both — "no broker session is open" contradicted itself there.
+            "detail": (
+                "this adapter holds an execution session"
+                if connected
+                else (
+                    "no execution session is open: this adapter sends nothing until one is "
+                    "opened (a read-only account session is a separate transport)"
+                )
+            ),
         }
 

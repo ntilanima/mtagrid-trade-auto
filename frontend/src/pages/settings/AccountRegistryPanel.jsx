@@ -29,7 +29,7 @@ const EMPTY_FORM = {
   currency: 'USD',
   account_number: '',
   execution_mode: 'paper',
-  strategy_key: 'ema_trend',
+  strategy_key: '',
   risk_profile: 'default',
   symbols: 'EURUSD,GBPUSD',
   timeframes: 'H1',
@@ -42,7 +42,14 @@ const splitList = (value) =>
     .filter(Boolean);
 
 function CreateAccountForm({ options, onCreated, notify }) {
-  const [form, setForm] = useState(EMPTY_FORM);
+  //: The key starts empty and is filled from the API's strategy list: the form used to
+  //: carry ``ema_trend``, which the registry has never known, so an untouched form
+  //: produced an account whose engine could never start.
+  const strategies = options?.strategies || [];
+  const [form, setForm] = useState(() => ({
+    ...EMPTY_FORM,
+    strategy_key: options?.default_strategy || '',
+  }));
   const [busy, setBusy] = useState(false);
   const [errors, setErrors] = useState({});
   const [error, setError] = useState(null);
@@ -121,8 +128,16 @@ function CreateAccountForm({ options, onCreated, notify }) {
             ))}
           </select>
         </Field>
-        <Field label="Strategy" hint={errors.strategy_key}>
-          <input className={inputClass} value={form.strategy_key} onChange={(e) => set('strategy_key', e.target.value)} />
+        <Field label="Strategy" hint={errors.strategy_key || 'registered strategies only'}>
+          <select className={inputClass} value={form.strategy_key} onChange={(e) => set('strategy_key', e.target.value)}>
+            {strategies.length === 0 ? (
+              <option value="">loading strategies…</option>
+            ) : (
+              strategies.map((key) => (
+                <option key={key} value={key}>{key}</option>
+              ))
+            )}
+          </select>
         </Field>
         <Field label="Risk profile" hint={errors.risk_profile}>
           <input className={inputClass} value={form.risk_profile} onChange={(e) => set('risk_profile', e.target.value)} />
@@ -136,7 +151,7 @@ function CreateAccountForm({ options, onCreated, notify }) {
       </div>
       <ErrorNote error={error} />
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <p className="text-[11px] text-zinc-500">
+        <p className="text-[11px] text-muted">
           Environment is part of the account identity: it cannot be edited later. A demo account can never run a live
           execution mode, and vice versa.
         </p>
@@ -221,7 +236,7 @@ function CredentialForm({ account, options, onSaved, notify }) {
       ) : null}
       <ErrorNote error={error} />
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <p className="text-[11px] text-zinc-500">
+        <p className="text-[11px] text-muted">
           Values are encrypted before storage and never returned by any endpoint. Only field names and a last-four hint are
           shown here.
         </p>
@@ -280,7 +295,7 @@ function AccountDetail({ account, options, onChanged, notify }) {
           <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">symbols {account.symbols.length}</div>
           <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">engines {account.engine ? account.engine.state : 'not registered'}</div>
         </div>
-        <p className="text-[11px] text-zinc-500">{account.verification_detail || 'No verification has been attempted.'}</p>
+        <p className="text-[11px] text-muted">{account.verification_detail || 'No verification has been attempted.'}</p>
 
         <div className="flex flex-wrap items-center gap-2">
           <Button
@@ -527,7 +542,7 @@ function EngineControlPanel({ account, notify, onChanged }) {
           </Button>
         )}
       </div>
-      <p className="text-[11px] text-zinc-500">
+      <p className="text-[11px] text-muted">
         Stopping closes this engine's broker session and stops new entries. It never closes a position the
         broker holds. An engine left running by a restart is reported as stopped and must be started again by
         hand.
@@ -628,7 +643,7 @@ function RiskPanel({ account, notify, onChanged }) {
           ))}
         </div>
       ) : (
-        <p className="text-[11px] text-zinc-500">
+        <p className="text-[11px] text-muted">
           No protective policy has fired today. Daily, weekly and monthly loss limits, drawdown from the
           high-water mark, the consecutive-loss limit, stale data and a lost session each pause the engine.
         </p>
@@ -672,7 +687,7 @@ function RiskPanel({ account, notify, onChanged }) {
           </div>
         ) : null}
       </div>
-      <p className="text-[11px] text-zinc-500">
+      <p className="text-[11px] text-muted">
         A halt refuses this account's orders and pauses its engine. It never closes a position. Releasing
         clears today's policy flags; if the loss that triggered them still stands, the engine pauses again on
         its next tick.
@@ -711,7 +726,7 @@ function ExposureTable({ payload }) {
 
       {currencies.length ? (
         <table className="w-full text-[11px] font-mono">
-          <thead className="text-zinc-500">
+          <thead className="text-muted">
             <tr>
               <th className="text-left font-normal">leg</th>
               <th className="text-right font-normal">notional</th>
@@ -733,7 +748,7 @@ function ExposureTable({ payload }) {
       ) : null}
 
       {symbols.length ? (
-        <p className="text-[11px] text-zinc-500 font-mono">
+        <p className="text-[11px] text-muted font-mono">
           by symbol:{' '}
           {symbols
             .map(([symbol, row]) => `${symbol} ${moneyOrDash(row.used, report.currency)}`)
@@ -747,7 +762,7 @@ function ExposureTable({ payload }) {
           excluded from the totals instead of being guessed.
         </p>
       ) : null}
-      <p className="text-[11px] text-zinc-500">{payload.spec_source}</p>
+      <p className="text-[11px] text-muted">{payload.spec_source}</p>
     </div>
   );
 }
@@ -882,7 +897,7 @@ function BrokerSessionPanel({ account, notify, onChanged }) {
           observed {account.last_snapshot_at ? timestamp(account.last_snapshot_at) : 'never'}
         </div>
       </div>
-      <p className="text-[11px] text-zinc-500">
+      <p className="text-[11px] text-muted">
         {account.last_snapshot_note || account.verification_detail || 'No broker reading has been taken yet.'} A dash means the
         broker did not publish the value; it is never filled in with zero.
       </p>
@@ -1084,7 +1099,7 @@ function BrokerSessionPanel({ account, notify, onChanged }) {
             </div>
           ))}
           {book.pending_orders.map((row) => (
-            <div key={row.order_id} className="text-zinc-500">
+            <div key={row.order_id} className="text-muted">
               pending {row.order_type} {row.side} {row.symbol || `#${row.symbol_id}`} at {row.price ?? '—'}
             </div>
           ))}
@@ -1109,7 +1124,7 @@ function BrokerSessionPanel({ account, notify, onChanged }) {
             {health.host}:{health.port} · authenticated {String(health.authenticated)} · order capable{' '}
             {String(health.order_capable)} · requests {health.requests_sent}
           </div>
-          <div className="text-zinc-500">
+          <div className="text-muted">
             allowed payload types: {(health.allowed_request_types || []).join(', ')}
           </div>
         </div>
@@ -1125,7 +1140,7 @@ function BrokerSessionPanel({ account, notify, onChanged }) {
               {gate.gate}: {gate.ok ? 'ok' : 'blocked'} — {gate.detail}
             </div>
           ))}
-          <div className="text-zinc-500">{readiness.note}</div>
+          <div className="text-muted">{readiness.note}</div>
         </div>
       ) : null}
 
@@ -1242,7 +1257,7 @@ export default function AccountRegistryPanel({ notify }) {
         <Card className="overflow-hidden">
           <div className="flex items-center justify-between px-4 py-3 border-b border-[#1E2230]">
             <h2 className="text-sm font-semibold">Registered accounts</h2>
-            <span className="text-[10px] font-mono text-zinc-500">select to inspect</span>
+            <span className="text-[10px] font-mono text-muted">select to inspect</span>
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-xs text-left">
@@ -1306,13 +1321,13 @@ export default function AccountRegistryPanel({ notify }) {
           {(connections.data?.connections || []).map((connection) => (
             <div key={connection.id} className="p-2.5 rounded bg-[#0B0D12] border border-[#1E2230]">
               <div className="text-zinc-200">{connection.name}</div>
-              <div className="text-zinc-500 mt-0.5">
+              <div className="text-muted mt-0.5">
                 {connection.broker}/{connection.environment} · {connection.status}
               </div>
             </div>
           ))}
           {!(connections.data?.connections || []).length ? (
-            <div className="text-zinc-500">No connection yet — the first account creates one.</div>
+            <div className="text-muted">No connection yet — the first account creates one.</div>
           ) : null}
         </div>
       </Card>

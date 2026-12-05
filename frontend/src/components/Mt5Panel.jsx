@@ -59,7 +59,7 @@ export default function Mt5Panel({ notify }) {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h3 className="text-sm font-semibold">MetaTrader 5 connector</h3>
-          <p className="text-[11px] text-zinc-500">
+          <p className="text-[11px] text-muted">
             Demo sessions only. A connection is reported only after the account proves it is a demo account.
           </p>
         </div>
@@ -97,7 +97,7 @@ export default function Mt5Panel({ notify }) {
 
       <div className="space-y-2">
         {accounts.length === 0 ? (
-          <p className="text-[11px] text-zinc-500">
+          <p className="text-[11px] text-muted">
             No MT5 account is registered. Add one in Settings → Account registry (broker <code>mt5</code>,
             environment <code>demo</code>), then store its login, password and server.
           </p>
@@ -167,7 +167,7 @@ export default function Mt5Panel({ notify }) {
         )}
       </div>
 
-      <p className="text-[10px] text-zinc-500">
+      <p className="text-[10px] text-muted">
         This panel reads and controls sessions only. It cannot place, modify or close a trade: order routes do not
         exist in this build, and the safety middleware refuses every order-shaped request.
       </p>
@@ -178,7 +178,7 @@ export default function Mt5Panel({ notify }) {
 function Detail({ label, value }) {
   return (
     <div className="rounded-lg border border-white/5 bg-white/[0.02] px-2 py-1.5">
-      <div className="uppercase tracking-wider text-zinc-500">{label}</div>
+      <div className="uppercase tracking-wider text-muted">{label}</div>
       <div className="text-zinc-200">{value}</div>
     </div>
   );

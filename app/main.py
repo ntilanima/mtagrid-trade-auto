@@ -26,6 +26,7 @@ from app.api import (
     routes_engines,
     routes_risk,
     routes_market,
+    routes_quotes,
     routes_mt5,
     routes_paper,
     routes_research,
@@ -55,6 +56,12 @@ def create_app() -> FastAPI:
     configure_logging(settings.log_level, settings.log_json)
     safety = validate_safety(settings)
     quarantined = prepare_database(engine)
+    #: A stored strategy key the registry does not know cannot build a strategy;
+    #: the known placeholder is rewritten here, on every boot, idempotently.
+    from app.db.bootstrap import normalise_strategy_keys
+
+    for table in normalise_strategy_keys(engine):
+        logger.warning("Normalised legacy strategy keys in %s", table)
     if quarantined:
         logger.warning("Legacy tables quarantined: %s", ", ".join(quarantined))
 
@@ -195,6 +202,7 @@ def create_app() -> FastAPI:
     application.include_router(routes_connections.router)
     application.include_router(routes_config_registry.router)
     application.include_router(routes_market.router)
+    application.include_router(routes_quotes.router)
     application.include_router(routes_research.router)
     application.include_router(routes_strategies.router)
     application.include_router(routes_paper.router)

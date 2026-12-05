@@ -22,11 +22,21 @@ from app.strategies.registry import (
 #: The default strategy an engine uses when its account names none.
 DEFAULT_STRATEGY = EmaTrendStrategy.name
 
+
+def strategy_classes() -> dict[str, type[Strategy]]:
+    """Every registered strategy key mapped to its class.
+
+    This used to be a literal with two entries, and callers that render a list — the
+    research API's ``strategy_options`` did — showed two strategies while the registry could
+    build five more. Deriving it means adding a strategy never leaves a list behind again.
+    """
+
+    register_builtins()
+    return {spec.key: type(spec.build()) for spec in registry.specs()}
+
+
 #: Kept for callers that imported the old mapping directly.
-STRATEGIES: dict[str, type[Strategy]] = {
-    EmaTrendStrategy.name: EmaTrendStrategy,
-    EmaCrossStrategy.name: EmaCrossStrategy,
-}
+STRATEGIES: dict[str, type[Strategy]] = strategy_classes()
 
 
 def get_strategy(name: str | None = None) -> Strategy:
@@ -52,4 +62,5 @@ __all__ = [
     "get_strategy",
     "register_builtins",
     "registry",
+    "strategy_classes",
 ]

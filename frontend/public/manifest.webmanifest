@@ -38,9 +38,15 @@
   ],
   "shortcuts": [
     {
+      "name": "Overview",
+      "short_name": "Overview",
+      "url": "/app/",
+      "description": "Every account, what each may do, and the server's health"
+    },
+    {
       "name": "Command Centre",
       "short_name": "Centre",
-      "url": "/app/",
+      "url": "/app/#command-centre",
       "description": "Engines, orders and activity at a glance"
     },
     {

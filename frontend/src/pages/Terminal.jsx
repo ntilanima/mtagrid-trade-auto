@@ -1,6 +1,6 @@
 /** Trade terminal: paper blotter plus the broker ledger the engine recorded. */
 import { useState } from 'react';
-import { Pause, Play, RotateCcw } from 'lucide-react';
+import { Play, RefreshCw, RotateCcw } from 'lucide-react';
 import { Badge, Button, ConfirmDialog, ErrorNote, Card, Loading, SectionHeader } from '../components/ui.jsx';
 import { endpoints } from '../lib/api.js';
 import { useApi } from '../lib/hooks.js';
@@ -18,6 +18,7 @@ export default function Terminal({ meta, notify, refreshStatus }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [tickResult, setTickResult] = useState(null);
   const [symbol, setSymbol] = useState(meta?.default_symbol || 'EURUSD');
   const [timeframe, setTimeframe] = useState(meta?.default_timeframe || 'H1');
 
@@ -34,16 +35,31 @@ export default function Terminal({ meta, notify, refreshStatus }) {
   const runTick = async () => {
     setBusy(true);
     setError(null);
+    setTickResult(null);
     try {
       const result = await endpoints.paperTick(symbol, timeframe);
+      setTickResult(result);
       await refreshAll();
-      notify(
-        result.opened
-          ? `Paper position opened on ${result.opened.symbol}`
-          : result.signal
-          ? `Signal evaluated: ${result.risk?.display_code || 'no action'}`
-          : 'Tick complete: no setup on the latest closed bar'
-      );
+      //: The old message said "no setup on the latest closed bar" whenever no position
+      //: opened — including when the risk gate refused a real signal, when the feed was
+      //: stale, and when the tick had just closed positions. Say what happened.
+      const closed = result.closed?.length || 0;
+      if (result.opened) {
+        notify(`Paper position opened on ${result.opened.symbol}`);
+      } else if (closed) {
+        notify(`Tick closed ${closed} paper position${closed === 1 ? '' : 's'}`);
+      } else if (result.risk && result.risk.approved === false) {
+        notify(`Paper tick refused: ${result.risk.display_code}`, 'warning');
+      } else if (result.signal) {
+        notify(`Signal ${result.signal.direction} on ${result.signal.symbol} — ${result.risk?.display_code || 'not sized'}`, 'warning');
+      } else {
+        const age = result.data?.data_age_minutes;
+        notify(
+          `No signal on the newest ${result.data?.timeframe || timeframe} bar` +
+            (age === null || age === undefined ? '' : ` (feed ${result.data?.source || '?'}, ${Number(age).toFixed(1)} min old)`),
+          'warning',
+        );
+      }
     } catch (err) {
       setError(err);
     } finally {
@@ -70,15 +86,21 @@ export default function Terminal({ meta, notify, refreshStatus }) {
   const brokerPositions = autotrader.data?.positions || [];
   const pending = autotrader.data?.pending || [];
   const ledger = autotrader.data?.history || [];
+  //: "nothing is connected" was printed whenever the pending list was empty, whether or
+  //: not a broker was connected.
+  const connectedBrokers = (autotrader.data?.brokers || []).filter((broker) => broker.connected);
 
   return (
     <div className="space-y-5">
       <SectionHeader
         title="Trade terminal"
-        subtitle="Simulated paper blotter plus whatever the execution engine actually recorded. Nothing here is a live fill."
+        subtitle={`Simulated paper blotter plus whatever the execution engine actually recorded. Nothing here is a live fill. Ticks evaluate the newest closed bar from the ${meta?.provider || 'configured'} feed; a bar past the gate's age limit is refused for new entries rather than filled at an old price.`}
         badge={<Badge variant="purple">PAPER / DEMO BLOTTER</Badge>}
         right={
-          <div className="flex items-center gap-2">
+          //: Without flex-wrap this group was 400px wide on a 390px viewport and made the
+          //: whole page scroll sideways; the tables below are inside their own scrollers
+          //: and were never the cause.
+          <div className="flex flex-wrap items-center gap-2">
             <select value={symbol} onChange={(e) => setSymbol(e.target.value)} className="bg-[#0B0D12] border border-[#252A3C] rounded-lg px-2 py-1 text-xs">
               {(meta?.symbols || ['EURUSD']).map((item) => (
                 <option key={item} value={item}>{item}</option>
@@ -89,10 +111,10 @@ export default function Terminal({ meta, notify, refreshStatus }) {
                 <option key={item} value={item}>{item}</option>
               ))}
             </select>
-            <Button onClick={runTick} disabled={busy}>
+            <Button className="whitespace-nowrap" onClick={runTick} disabled={busy}>
               <Play className="w-3.5 h-3.5" /> {busy ? 'Working…' : 'Paper tick'}
             </Button>
-            <Button variant="secondary" onClick={() => setConfirmReset(true)} disabled={busy}>
+            <Button className="whitespace-nowrap" variant="secondary" onClick={() => setConfirmReset(true)} disabled={busy}>
               <RotateCcw className="w-3.5 h-3.5" /> Reset paper
             </Button>
           </div>
@@ -112,11 +134,86 @@ export default function Terminal({ meta, notify, refreshStatus }) {
             ['Label', paper.label],
           ].map(([label, value]) => (
             <div key={label} className="p-2.5 rounded-lg bg-[#0D0F15] border border-[#1B1F2C]">
-              <div className="text-[10px] uppercase tracking-wider text-zinc-500">{label}</div>
+              <div className="text-[10px] uppercase tracking-wider text-muted">{label}</div>
               <div className="font-mono text-zinc-100 mt-1">{value}</div>
             </div>
           ))}
         </div>
+      ) : null}
+
+      {tickResult ? (
+        <Card className="p-3 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-sm font-semibold">Last paper tick</div>
+            <div className="flex flex-wrap items-center gap-2 text-[11px]">
+              <Badge
+                variant={
+                  tickResult.data?.is_synthetic ? 'warning' : tickResult.data?.stale ? 'danger' : 'success'
+                }
+              >
+                {tickResult.data?.is_synthetic
+                  ? 'SIMULATED FEED'
+                  : tickResult.data?.stale
+                  ? 'STALE BAR'
+                  : 'FRESH BAR'}
+              </Badge>
+              <span className="font-mono text-muted">
+                {tickResult.data?.symbol} {tickResult.data?.timeframe} ·{' '}
+                {tickResult.data?.source || 'unknown feed'}
+                {tickResult.data?.data_age_minutes !== null &&
+                tickResult.data?.data_age_minutes !== undefined
+                  ? ` · bar ${Number(tickResult.data.data_age_minutes).toFixed(1)} min old`
+                  : ''}
+              </span>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-2 text-[11px]">
+            <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">
+              <div className="text-[10px] uppercase tracking-wider text-muted mb-0.5">Signal</div>
+              {tickResult.signal ? (
+                <div className="font-mono text-zinc-200">
+                  {tickResult.signal.direction} {tickResult.signal.symbol} · {tickResult.signal.strategy}
+                  <div className="text-muted">bar {timestamp(tickResult.signal.bar_time)}</div>
+                </div>
+              ) : (
+                <div className="text-muted">none on the newest closed bar</div>
+              )}
+            </div>
+
+            <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">
+              <div className="text-[10px] uppercase tracking-wider text-muted mb-0.5">Risk gate</div>
+              {tickResult.risk ? (
+                <div>
+                  <Badge variant={tickResult.risk.approved ? 'success' : 'danger'}>
+                    {tickResult.risk.display_code || (tickResult.risk.approved ? 'APPROVED' : 'REFUSED')}
+                  </Badge>
+                  {(tickResult.risk.reasons || []).length ? (
+                    <div className="text-muted mt-1">{(tickResult.risk.reasons || []).join('; ')}</div>
+                  ) : null}
+                  {tickResult.risk.lots ? (
+                    <div className="font-mono text-zinc-300 mt-1">sized {tickResult.risk.lots} lots</div>
+                  ) : null}
+                </div>
+              ) : (
+                <div className="text-muted">not reached — no signal to size</div>
+              )}
+            </div>
+
+            <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">
+              <div className="text-[10px] uppercase tracking-wider text-muted mb-0.5">Positions</div>
+              <div className="font-mono text-zinc-200">
+                opened {tickResult.opened ? `${tickResult.opened.symbol} ${tickResult.opened.lots} @ ${tickResult.opened.entry_price}` : 0}
+                <div className="text-muted">
+                  closed {(tickResult.closed || []).length}
+                  {(tickResult.closed || []).length
+                    ? ` (${(tickResult.closed || []).map((trade) => trade.symbol).join(', ')})`
+                    : ''}
+                </div>
+              </div>
+            </div>
+          </div>
+        </Card>
       ) : null}
 
       <div className="flex flex-wrap gap-1.5 border-b border-[#1E2230] pb-3">
@@ -133,7 +230,7 @@ export default function Terminal({ meta, notify, refreshStatus }) {
           </button>
         ))}
         <Button variant="ghost" className="ml-auto" onClick={refreshAll}>
-          <Pause className="w-3.5 h-3.5" /> Refresh
+          <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} /> Refresh
         </Button>
       </div>
 
@@ -167,7 +264,7 @@ export default function Terminal({ meta, notify, refreshStatus }) {
                   </tr>
                 ))}
                 {!(positions.data?.open_positions || []).length ? (
-                  <tr><td colSpan="8" className="py-8 text-center text-zinc-500 font-sans">No open paper positions.</td></tr>
+                  <tr><td colSpan="8" className="py-8 text-center text-muted font-sans">No open paper positions.</td></tr>
                 ) : null}
               </tbody>
             </table>
@@ -201,7 +298,11 @@ export default function Terminal({ meta, notify, refreshStatus }) {
                   </tr>
                 ))}
                 {!pending.length ? (
-                  <tr><td colSpan="7" className="py-8 text-center text-zinc-500 font-sans">No pending broker orders (nothing is connected).</td></tr>
+                  <tr><td colSpan="7" className="py-8 text-center text-muted font-sans">
+                    {connectedBrokers.length
+                      ? `No pending broker orders on ${connectedBrokers.map((broker) => broker.name).join(', ')}.`
+                      : 'No pending broker orders: no broker adapter is connected.'}
+                  </td></tr>
                 ) : null}
               </tbody>
             </table>
@@ -237,7 +338,7 @@ export default function Terminal({ meta, notify, refreshStatus }) {
                   </tr>
                 ))}
                 {!(trades.data?.trades || []).length ? (
-                  <tr><td colSpan="7" className="py-8 text-center text-zinc-500 font-sans">No closed paper trades yet.</td></tr>
+                  <tr><td colSpan="7" className="py-8 text-center text-muted font-sans">No closed paper trades yet.</td></tr>
                 ) : null}
               </tbody>
             </table>
@@ -276,7 +377,7 @@ export default function Terminal({ meta, notify, refreshStatus }) {
                     </tr>
                   ))}
                   {!ledger.length ? (
-                    <tr><td colSpan="7" className="p-4 text-center text-zinc-500 font-sans">The execution ledger is empty.</td></tr>
+                    <tr><td colSpan="7" className="p-4 text-center text-muted font-sans">The execution ledger is empty.</td></tr>
                   ) : null}
                 </tbody>
               </table>
@@ -299,7 +400,7 @@ export default function Terminal({ meta, notify, refreshStatus }) {
             {autotrader.data?.validation?.consistent ? 'CONSISTENT' : 'REVIEW'}
           </Badge>
         </div>
-        <div className="mt-2 text-[11px] text-zinc-500 font-mono">
+        <div className="mt-2 text-[11px] text-muted font-mono">
           Broker positions tracked by the engine: {brokerPositions.length}
         </div>
       </Card>

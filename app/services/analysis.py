@@ -133,11 +133,29 @@ class AnalysisService:
         config: Settings | None = None,
         provider: MarketDataProvider | None = None,
         strategy_name: str | None = None,
+        account_id: str | None = None,
     ) -> None:
         self.session = session
         self.config = config or settings
         self.market = MarketDataService(session, self.config, provider)
         self.strategy = get_strategy(strategy_name)
+        #: When set, bars come from that account's own broker session instead of the
+        #: shared stored series. The pipeline below is identical either way.
+        self.account_id = account_id
+
+    def bundle(self, symbol: str, timeframe: str, limit: int = 400):
+        """Candles for this call: the shared series, or one account's own feed."""
+
+        from app.market_data.account_feed import bundle_for
+
+        return bundle_for(
+            self.session,
+            self.config,
+            symbol,
+            timeframe,
+            limit,
+            account_id=self.account_id,
+        )
 
     def risk_context(self, symbol: str, timeframe: str, spread_pips: float) -> RiskContext:
         account = self.session.execute(
@@ -190,7 +208,7 @@ class AnalysisService:
         limit: int = 400,
         persist: bool = True,
     ) -> dict:
-        bundle = self.market.get_candles(symbol, timeframe, limit=limit)
+        bundle = self.bundle(symbol, timeframe, limit)
         frame = bundle.frame
         prepared = self.strategy.prepare(frame)
 

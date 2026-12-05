@@ -321,6 +321,25 @@ def test_notification_test_endpoint_never_trades(client):
     assert "No trading action" in body["note"]
 
 
+def test_a_connectivity_test_is_not_recorded_as_a_critical_exception(client):
+    """A test message used to reuse ``system_exception``, which is classified critical.
+
+    The Notifications page showed five CRITICAL entries whose message was "settings test
+    message: notifications are configured correctly" — a false alarm written by the "check
+    notifications work" button, and one that would page somebody once a channel is enabled.
+    """
+
+    client.post("/api/settings/notifications/test")
+
+    events = client.get("/api/notifications/events?limit=1").json()["events"]
+    newest = events[0]
+
+    assert newest["event"] == "notification_test"
+    assert newest["severity"] == "info"
+    assert newest["category"] == "system"
+    assert "configured correctly" in newest["message"]
+
+
 def test_broker_test_connects_without_sending_an_order(client):
     body = client.post("/api/settings/brokers/mt5/test").json()
     assert body["orders_sent"] == 0

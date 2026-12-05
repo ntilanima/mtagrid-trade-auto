@@ -223,6 +223,11 @@ class CTraderWebSocketExecutionBackend:
         self,
         config: Settings | None = None,
         *,
+        #: A read-only session speaks the same protocol for spots and reads, and
+        #: refuses every order call. It exists so a quote feed does not need
+        #: ``CTRADER_EXECUTION_ENABLED`` — reading prices must not require
+        #: permission to trade.
+        read_only: bool = False,
         connection_factory: Callable[[], ExecutionConnection] | None = None,
         limiter: RateLimiter | None = None,
         clock: Callable[[], float] = time.monotonic,
@@ -234,8 +239,9 @@ class CTraderWebSocketExecutionBackend:
         quote_ttl: float = 5.0,
     ) -> None:
         self.config = config or settings
+        self.read_only = bool(read_only)
         cfg = self.config
-        if not cfg.ctrader_execution_enabled:
+        if not self.read_only and not cfg.ctrader_execution_enabled:
             raise BrokerNotConfigured(
                 "CTRADER_EXECUTION_ENABLED is required for the orders scope"
             )
@@ -970,7 +976,16 @@ class CTraderWebSocketExecutionBackend:
         raw = payload.get("payloadType")
         return default if raw is None else int(raw)
 
+    def _refuse_if_read_only(self) -> None:
+        """A read-only session cannot place, amend, close or cancel anything."""
+
+        if self.read_only:
+            raise BrokerRejected(
+                "this cTrader session is read-only (quote feed); it cannot place or change an order"
+            )
+
     def send_new_order(self, payload: Mapping[str, Any]) -> Mapping[str, Any]:
+        self._refuse_if_read_only()
         body = self._body(payload)
         return self._send(
             self._payload_type(payload, NEW_ORDER_REQ),
@@ -981,17 +996,20 @@ class CTraderWebSocketExecutionBackend:
     def amend_stop_take_profit(
         self, payload: Mapping[str, Any]
     ) -> Mapping[str, Any]:
+        self._refuse_if_read_only()
         return self._send(
             self._payload_type(payload, AMEND_POSITION_SLTP_REQ),
             self._body(payload),
         )
 
     def close_position(self, payload: Mapping[str, Any]) -> Mapping[str, Any]:
+        self._refuse_if_read_only()
         return self._send(
             self._payload_type(payload, CLOSE_POSITION_REQ), self._body(payload)
         )
 
     def cancel_order(self, payload: Mapping[str, Any]) -> Mapping[str, Any]:
+        self._refuse_if_read_only()
         return self._send(
             self._payload_type(payload, CANCEL_ORDER_REQ), self._body(payload)
         )

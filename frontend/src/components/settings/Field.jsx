@@ -113,7 +113,7 @@ export default function Field({ field, value, onChange, error, disabled = false 
               }
               className={`${control} font-mono ${ring}`}
             />
-            {field.unit ? <span className="text-[11px] text-zinc-500 shrink-0">{field.unit}</span> : null}
+            {field.unit ? <span className="text-[11px] text-muted shrink-0">{field.unit}</span> : null}
           </div>
         );
       default:
@@ -147,9 +147,9 @@ export default function Field({ field, value, onChange, error, disabled = false 
         </span>
       </div>
       <div data-setting={field.key}>{renderControl()}</div>
-      {field.help ? <p className="text-[11px] text-zinc-500 leading-snug">{field.help}</p> : null}
+      {field.help ? <p className="text-[11px] text-muted leading-snug">{field.help}</p> : null}
       {field.kind === 'number' && (field.min != null || field.max != null) ? (
-        <p className="text-[10px] text-zinc-600 font-mono">
+        <p className="text-[10px] text-muted font-mono">
           allowed {field.min ?? '−∞'} … {field.max ?? '+∞'}
         </p>
       ) : null}

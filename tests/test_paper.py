@@ -175,3 +175,30 @@ def test_paper_tick_keeps_planned_risk_inside_the_budget(session, clean_db, firs
     if result["opened"] is not None:
         position_risk = result["opened"]["risk_amount"]
         assert position_risk <= budget + 1e-9
+
+
+def test_a_tick_answers_with_everything_the_terminal_shows(
+    session, clean_db, first_signal_frame
+):
+    """The Trade Terminal renders the feed, the gate's reasons and the closures.
+
+    It used to keep only enough for a toast, so a tick that refused on a stale bar was
+    reported as "no setup on the latest closed bar" — the strategy blamed for a data
+    problem. These are the fields that answer the question, so they are asserted.
+    """
+
+    service = make_service(session, first_signal_frame)
+    result = service.tick("EURUSD", "H1")
+
+    # Feed provenance and freshness, with the fields the page reads by name.
+    data = result["data"]
+    assert {"source", "is_synthetic", "stale", "data_age_minutes", "symbol", "timeframe"} <= set(data)
+    assert data["symbol"] == "EURUSD" and data["timeframe"] == "H1"
+
+    # The gate's verdict carries a code and human reasons.
+    assert result["risk"]["approved"] is True
+    assert "display_code" in result["risk"]
+    assert isinstance(result["risk"]["reasons"], list)
+
+    # Closures are reported explicitly, because a tick can act without opening anything.
+    assert result["closed"] == [] or isinstance(result["closed"], list)

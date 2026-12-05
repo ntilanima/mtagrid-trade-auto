@@ -431,3 +431,180 @@ def test_a_live_row_stays_in_the_live_scope(client):
     assert body["accounts"]["ctrader_live"]["realised"]["closed_positions"] == 1
     assert body["accounts"]["ctrader_live"]["realised"]["net_realised"] == -13.0
     assert body["accounts"]["ctrader_demo"]["realised"]["closed_positions"] == 0
+
+
+# --- why a control is disabled -------------------------------------------
+#
+# The panel greys a button out; ``controls`` alone cannot say why. Measured live before
+# this existed: six disabled actions, one tooltip, and that tooltip offered a choice
+# ("the opt-in is off **or** no broker is connected") instead of the answer.
+
+def test_every_disabled_control_says_why_and_no_enabled_one_does(client, enabled):
+    client.post("/api/autotrader/connect")
+
+    body = client.get("/api/autotrader").json()
+    disabled = {name for name, allowed in body["controls"].items() if not allowed}
+
+    assert disabled <= set(body["control_reasons"]), "a greyed control with no explanation"
+    assert not set(body["control_reasons"]) - disabled, "a reason for a control that is offered"
+
+
+def test_the_connect_reason_names_the_layer_switch(client):
+    """This case runs with the execution layer disabled."""
+
+    body = client.get("/api/autotrader").json()
+
+    assert body["controls"]["connect"] is False
+    assert "EXECUTION_LAYER_ENABLED" in body["control_reasons"]["connect"]
+
+
+def test_an_unconnected_deployment_is_told_to_connect_first(client, enabled):
+    body = client.get("/api/autotrader").json()
+
+    for name in ("disconnect", "protect", "reconcile", "close", "cycle", "ticket"):
+        assert body["controls"][name] is False, name
+        assert "press Connect" in body["control_reasons"][name], name
+
+
+def test_the_cycle_reason_names_the_opt_in_when_that_is_the_only_obstacle(
+    client, enabled, monkeypatch
+):
+    """Connected, so the reason must not hedge between two causes."""
+
+    client.post("/api/autotrader/connect")
+    monkeypatch.setattr(settings, "ctrader_demo_autotrade_enabled", False)
+
+    body = client.get("/api/autotrader").json()
+
+    assert body["controls"]["cycle"] is False
+    assert "CTRADER_DEMO_AUTOTRADE_ENABLED" in body["control_reasons"]["cycle"]
+    for name in ("cycle", "ticket"):
+        assert " or " not in body["control_reasons"][name]
+
+
+def test_an_offered_cycle_has_no_reason_key(client, enabled):
+    client.post("/api/autotrader/connect")
+
+    body = client.get("/api/autotrader").json()
+
+    if body["controls"]["cycle"]:
+        assert "cycle" not in body["control_reasons"]
+
+
+def test_the_release_reason_says_the_switch_is_not_engaged(client, enabled):
+    body = client.get("/api/autotrader").json()
+
+    assert body["controls"]["release"] is False
+    assert "not engaged" in body["control_reasons"]["release"]
+
+
+def test_halt_and_release_reasons_follow_the_switch(client, enabled):
+    client.post("/api/autotrader/connect")
+    client.post("/api/autotrader/halt", json={"reason": "operator"})
+
+    body = client.get("/api/autotrader").json()
+
+    assert body["controls"]["halt"] is False
+    assert body["controls"]["release"] is True
+    assert "already halted" in body["control_reasons"]["halt"]
+    assert "release" not in body["control_reasons"]
+
+
+def test_there_is_never_a_manual_entry_control_and_it_says_so(client, enabled):
+    body = client.get("/api/autotrader").json()
+
+    assert body["controls"]["open_position"] is False
+    assert "no manual entry control" in body["control_reasons"]["open_position"]
+
+
+# --- choosing the cycle's target ------------------------------------------
+#
+# The cycle request used to carry no broker, so `run_cycle` required exactly one
+# connected adapter and the console's Cycle button was offered while the server would
+# answer BROKER_REQUIRED. The target is now the operator's explicit choice.
+
+def _demo_cycle_ready(monkeypatch, routing="mt5_only"):
+    monkeypatch.setattr(settings, "ctrader_demo_autotrade_enabled", True)
+    monkeypatch.setattr(settings, "ctrader_execution_enabled", True)
+    monkeypatch.setattr(settings, "ctrader_api_approved", True)
+    monkeypatch.setattr(settings, "ctrader_is_demo", True)
+    monkeypatch.setattr(settings, "execution_layer_enabled", True)
+    monkeypatch.setattr(settings, "execution_environment", "demo")
+    monkeypatch.setattr(settings, "mt5_simulated", True)
+    monkeypatch.setattr(settings, "broker_routing", routing)
+
+
+def test_a_cycle_target_names_the_broker_it_evaluated(client, monkeypatch):
+    """The refusal must identify the scope, so the console can say which one refused."""
+
+    _demo_cycle_ready(monkeypatch)
+    assert client.post("/api/autotrader/connect").status_code == 200
+
+    result = client.post("/api/autotrader/cycle", json={"broker": "mt5"}).json()
+
+    # The test deployment has no genuine feed, so the cycle refuses before any order —
+    # which is exactly the path that has to carry the target.
+    assert result["executed"] is False
+    assert result["reason"] in {"SYNTHETIC_DATA", "STALE_DATA", "INSUFFICIENT_HISTORY"}
+    assert result["broker"] == "mt5"
+
+
+def test_a_cycle_refuses_a_broker_the_routing_did_not_build(client, monkeypatch):
+    _demo_cycle_ready(monkeypatch, routing="mt5_only")
+    assert client.post("/api/autotrader/connect").status_code == 200
+
+    result = client.post("/api/autotrader/cycle", json={"broker": "ctrader"}).json()
+
+    assert result["reason"] == "BROKER_NOT_CONFIGURED"
+    assert "ctrader" in result["detail"]
+
+
+def test_two_adapters_no_longer_make_an_untargeted_cycle_impossible(client, monkeypatch):
+    """Hybrid routing builds both adapters; naming one is what the console now does."""
+
+    _demo_cycle_ready(monkeypatch, routing="hybrid")
+    connect = client.post("/api/autotrader/connect")
+    assert connect.status_code == 200
+    body = client.get("/api/autotrader").json()
+    configured = [entry["name"] for entry in body["brokers"]]
+    assert len(configured) > 1, "this case needs more than one configured adapter"
+
+    untargeted = client.post("/api/autotrader/cycle", json={}).json()
+    targeted = client.post("/api/autotrader/cycle", json={"broker": "mt5"}).json()
+
+    assert untargeted["reason"] == "BROKER_REQUIRED"
+    assert targeted["reason"] != "BROKER_REQUIRED", "naming a broker must satisfy the check"
+    assert targeted["broker"] == "mt5"
+
+
+def test_the_cycle_control_needs_a_connected_adapter_not_just_an_engine(monkeypatch):
+    """An engine whose sessions all dropped has no scope for a selector to target."""
+
+    from app.broker.models import Environment
+    from app.execution.authorisation import ExecutionAuthorisation
+
+    authorisation = ExecutionAuthorisation(
+        layer_enabled=True, environment=Environment.DEMO, acknowledgement_ok=False
+    )
+    reasons = routes_autotrader._control_reasons(
+        authorisation, object(), False, True, connected=False
+    )
+
+    assert "no connected adapter" in reasons["cycle"]
+    assert "no connected adapter" in reasons["ticket"]
+
+
+def test_a_paused_deployment_withdraws_the_cycle_and_says_why(client, enabled, monkeypatch):
+    """The pause refuses every submission with EXECUTION_PAUSED, so the control must be off."""
+
+    from app.runtime_config.service import runtime
+
+    assert client.post("/api/autotrader/connect").status_code == 200
+    monkeypatch.setattr(runtime, "execution_paused", lambda: True)
+
+    body = client.get("/api/autotrader").json()
+
+    assert body["controls"]["cycle"] is False
+    assert body["controls"]["ticket"] is False
+    assert "EXECUTION_PAUSED" in body["control_reasons"]["cycle"]
+    assert "Settings" in body["control_reasons"]["cycle"]

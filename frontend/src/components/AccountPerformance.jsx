@@ -153,13 +153,13 @@ function PaperPanel({ status, navigate }) {
             </div>
             <Badge variant="purple">PAPER</Badge>
           </div>
-          <EquityArea data={equitySeries} height={210} />
+          <EquityArea data={equitySeries} height={210} label="Paper equity, reconstructed from closed paper trades" />
         </Card>
 
         <Card className="lg:col-span-3 p-4">
           <h2 className="text-sm font-semibold mb-1">Daily realised P&amp;L</h2>
           <p className="text-xs text-zinc-400 mb-2">Grouped by close date (UTC).</p>
-          <SignedBars data={dailyPnl} height={200} />
+          <SignedBars data={dailyPnl} height={200} label="Daily realised paper P&L by close date" />
         </Card>
 
         <Card className="lg:col-span-3 p-4 flex flex-col justify-between">
@@ -181,7 +181,7 @@ function PaperPanel({ status, navigate }) {
                     }}
                   />
                 </div>
-                <p className="text-[11px] text-zinc-500 mt-1">Bar compares open risk with the 1% open-risk ceiling.</p>
+                <p className="text-[11px] text-muted mt-1">Bar compares open risk with the 1% open-risk ceiling.</p>
               </div>
               <div className="flex justify-between">
                 <span className="text-zinc-400">Kill switch</span>
@@ -242,7 +242,7 @@ function PaperPanel({ status, navigate }) {
               ))}
               {!openPositions.length ? (
                 <tr>
-                  <td colSpan="7" className="py-6 text-center text-zinc-500 font-sans">
+                  <td colSpan="7" className="py-6 text-center text-muted font-sans">
                     No open paper positions.
                   </td>
                 </tr>
@@ -293,12 +293,12 @@ function LockedNotice({ scope }) {
           enforces are demo-tuned.
         </li>
       </ul>
-      <p className="text-[11px] text-zinc-500">
+      <p className="text-[11px] text-muted">
         Ledger check: this scope reads only rows recorded in{' '}
         <span className="font-mono">{environment}</span> mode, which is why it holds {count} closed
         position{count === 1 ? '' : 's'}. A demo result can never appear here.
       </p>
-      <p className="text-[11px] text-zinc-500">{LIVE_NOTE}</p>
+      <p className="text-[11px] text-muted">{LIVE_NOTE}</p>
     </Card>
   );
 }
@@ -458,9 +458,14 @@ function BrokerPanel({ scope, health, status }) {
             <Badge variant="neutral">{String(environment).toUpperCase()}</Badge>
           </div>
           {equitySeries.length ? (
-            <EquityArea data={equitySeries} height={200} colour="#34D399" />
+            <EquityArea
+              data={equitySeries}
+              height={200}
+              colour="#34D399"
+              label={`Equity the ${name} ${environment} broker published at each reconciliation`}
+            />
           ) : (
-            <div className="h-48 grid place-items-center text-xs text-zinc-500 text-center px-4">
+            <div className="h-48 grid place-items-center text-xs text-muted text-center px-4">
               {locked
                 ? 'No live session, so no equity can be recorded for this scope.'
                 : 'No equity readings recorded yet. One is written per reconciliation, so the curve starts filling the next time the engine syncs this account.'}
@@ -480,9 +485,14 @@ function BrokerPanel({ scope, health, status }) {
             <Badge variant="neutral">{String(name).toUpperCase()}</Badge>
           </div>
           {curve.length ? (
-            <EquityArea data={curve} height={200} colour="#38BDF8" />
+            <EquityArea
+              data={curve}
+              height={200}
+              colour="#38BDF8"
+              label={`Cumulative realised P&L for ${name} ${environment}, from ledger records`}
+            />
           ) : (
-            <div className="h-48 grid place-items-center text-xs text-zinc-500 text-center px-4">
+            <div className="h-48 grid place-items-center text-xs text-muted text-center px-4">
               {locked
                 ? 'No live session, so there is no realised history for this scope.'
                 : 'No closed position with a broker-reported result yet, so there is nothing to plot.'}
@@ -494,9 +504,13 @@ function BrokerPanel({ scope, health, status }) {
           <h2 className="text-sm font-semibold mb-1">Realised P&amp;L by close date</h2>
           <p className="text-xs text-zinc-400 mb-2">Grouped by close date (UTC), from the ledger.</p>
           {dailyBars.length ? (
-            <SignedBars data={dailyBars} height={160} />
+            <SignedBars
+              data={dailyBars}
+              height={160}
+              label={`Realised P&L by close date for ${name} ${environment}`}
+            />
           ) : (
-            <div className="h-40 grid place-items-center text-xs text-zinc-500 text-center px-4">
+            <div className="h-40 grid place-items-center text-xs text-muted text-center px-4">
               {locked
                 ? 'No live session, so no daily realised P&L exists for this scope.'
                 : 'No realised P&L to chart: no closed position has a broker-reported result.'}
@@ -559,7 +573,7 @@ function BrokerPanel({ scope, health, status }) {
               ))}
               {!openPositions.length ? (
                 <tr>
-                  <td colSpan="7" className="py-6 text-center text-zinc-500 font-sans">
+                  <td colSpan="7" className="py-6 text-center text-muted font-sans">
                     {locked
                       ? 'No live session, so no positions can be read.'
                       : connected
@@ -574,7 +588,7 @@ function BrokerPanel({ scope, health, status }) {
       </Card>
 
       <div className="space-y-1.5">
-        {realised.note ? <p className="text-[11px] text-zinc-500">{realised.note}</p> : null}
+        {realised.note ? <p className="text-[11px] text-muted">{realised.note}</p> : null}
         {Number(realised.unreported_positions || 0) > 0 ? (
           <p className="text-[11px] text-amber-200/85">
             {realised.unreported_positions} closed position
@@ -590,7 +604,7 @@ function BrokerPanel({ scope, health, status }) {
           </p>
         ) : null}
         {!connected && !locked ? (
-          <p className="text-[11px] text-zinc-500">{LIVE_NOTE}</p>
+          <p className="text-[11px] text-muted">{LIVE_NOTE}</p>
         ) : null}
       </div>
     </div>
@@ -686,7 +700,7 @@ export default function AccountPerformance({ status, navigate }) {
             </Button>
           </div>
         </div>
-        <p className="text-[11px] text-zinc-500 mt-1.5">
+        <p className="text-[11px] text-muted mt-1.5">
           Five accounts, one at a time: the paper ledger, and demo and live for each broker. No figure is
           added across them, and a live scope is reported as a refusal rather than a number.
         </p>

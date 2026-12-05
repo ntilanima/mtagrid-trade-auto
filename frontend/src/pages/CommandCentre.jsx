@@ -42,47 +42,191 @@ const STATE_TONE = {
   STOPPED: 'neutral',
 };
 
-function EngineRow({ account }) {
-  const engine = account.engine;
-  const halted = account.halted?.halted;
+//: The console's five account scopes, in the order every other page uses: the
+//: internal paper ledger, then demo and live for each broker.
+//:
+//: This page used to render only the accounts that had a registry row, so four of
+//: the five scopes — including both live ones, whose entire purpose is to be
+//: visibly refused — were simply absent. An operator reading "Accounts 1" had no
+//: way to know the console tracks five.
+const SCOPES = [
+  { id: 'paper', label: 'Paper account', kind: 'paper' },
+  { id: 'ctrader_demo', label: 'cTrader demo', broker: 'ctrader', environment: 'demo' },
+  { id: 'ctrader_live', label: 'cTrader live', broker: 'ctrader', environment: 'live' },
+  { id: 'mt5_demo', label: 'MT5 demo', broker: 'mt5', environment: 'demo' },
+  { id: 'mt5_live', label: 'MT5 live', broker: 'mt5', environment: 'live' },
+];
+
+//: How a readiness reason reads. ``LIVE_TRADING_LOCKED`` is neutral rather than a
+//: warning: it is this build's intended posture, not something to fix.
+const READINESS_TONE = {
+  READY: 'success',
+  NO_SESSION: 'warning',
+  NO_ROUTED_ACCOUNT: 'warning',
+  LIVE_TRADING_LOCKED: 'neutral',
+  LEDGER_ONLY: 'neutral',
+  NOT_REGISTERED: 'neutral',
+};
+
+function readableReason(reason) {
+  if (!reason) return '—';
+  return String(reason).replace(/_/g, ' ');
+}
+
+/**
+ * One row per account scope, from three sources that answer different questions.
+ *
+ * The durable snapshot knows which engines exist and what they have done;
+ * ``/api/status`` knows whether an account may take an order *right now* and why
+ * not; the paper ledger supplies the only simulated balance shown here. Nothing
+ * is inferred: a scope with no registry row says so, and a scope with no session
+ * reports the reason the server gave rather than an assumed one.
+ */
+function buildAccountRows(snapshotAccounts, automation, paper) {
+  const registered = new Map(
+    (snapshotAccounts || []).map((account) => [
+      `${account.broker}_${account.environment}`,
+      account,
+    ])
+  );
+  const ready = new Set(automation?.accounts?.ready || []);
+  const blocked = automation?.accounts?.blocked || {};
+
+  return SCOPES.map((scope) => {
+    const account = scope.kind === 'paper' ? null : registered.get(scope.id) || null;
+    const engine = account?.engine || null;
+    const halted = Boolean(account?.halted?.halted);
+
+    let readiness;
+    if (scope.kind === 'paper') {
+      readiness = {
+        text: 'LEDGER ONLY',
+        tone: READINESS_TONE.LEDGER_ONLY,
+        why: 'The paper ledger never places a broker order, so it is not part of automation readiness.',
+      };
+    } else if (ready.has(scope.id)) {
+      readiness = { text: 'READY', tone: READINESS_TONE.READY, why: 'This account can take an order now.' };
+    } else if (blocked[scope.id]) {
+      readiness = {
+        text: readableReason(blocked[scope.id]),
+        tone: READINESS_TONE[blocked[scope.id]] || 'warning',
+        why: `The server reports ${blocked[scope.id]} for this account.`,
+      };
+    } else {
+      readiness = {
+        text: 'NOT REPORTED',
+        tone: 'warning',
+        why: 'The status payload reported neither ready nor blocked for this scope.',
+      };
+    }
+
+    return {
+      id: scope.id,
+      label: scope.label,
+      //: The registry's own account name is kept (the old table showed it), but the
+      //: execution mode is only printed when it differs from the environment:
+      //: "demo · demo" told an operator nothing.
+      sub:
+        scope.kind === 'paper'
+          ? `${paper?.currency || 'USD'} · internal ledger, no broker order`
+          : account
+            ? [
+                account.name,
+                account.execution_mode && account.execution_mode !== account.environment
+                  ? `${account.environment} · ${account.execution_mode}`
+                  : account.environment,
+                account.currency,
+              ]
+                .filter(Boolean)
+                .join(' · ')
+            : `${scope.broker.toUpperCase()} · ${scope.environment} · no registered account`,
+      registered: Boolean(account),
+      engine,
+      stateLabel: engine ? engine.state : scope.kind === 'paper' ? 'LEDGER' : 'NO ACCOUNT',
+      stateTone: engine ? STATE_TONE[engine.state] || 'neutral' : 'neutral',
+      readiness,
+      ticks: engine ? engine.ticks : null,
+      orders: engine ? `${engine.orders_submitted}/${engine.orders_rejected}` : null,
+      heartbeat: engine?.heartbeat_at || null,
+      risk: halted
+        ? { text: 'halted', tone: 'danger' }
+        : Object.keys(account?.policies || {}).length
+          ? { text: Object.keys(account.policies).join(', '), tone: 'warning' }
+          : { text: account ? 'clear' : '—', tone: 'neutral' },
+      balance:
+        scope.kind === 'paper'
+          ? paper
+            ? money(paper.balance, paper.currency)
+            : '—'
+          : null,
+    };
+  });
+}
+
+/**
+ * One cell of the account matrix.
+ *
+ * Below ``md`` the grid collapses to two columns, so each cell carries its own
+ * label; from ``md`` up the labels live in the header row and the matrix reads as
+ * a table. Same markup both ways: no duplicated content, and no 6-column table
+ * squeezed to 332 px on a phone.
+ */
+function Cell({ label, children, className = '' }) {
   return (
-    <tr className="border-t border-[#1B1F2C]">
-      <td className="py-1.5 pr-2">
-        <div className="text-zinc-200">{account.name}</div>
-        <div className="text-[10px] text-zinc-500 font-mono">
-          {account.broker.toUpperCase()} · {account.environment} · {account.execution_mode}
-        </div>
-      </td>
-      <td className="py-1.5 pr-2">
-        {engine ? (
-          <Badge variant={STATE_TONE[engine.state] || 'neutral'}>{engine.state}</Badge>
-        ) : (
-          <span className="text-zinc-500">not registered</span>
-        )}
-      </td>
-      <td className="py-1.5 pr-2 text-right font-mono">{engine ? engine.ticks : '—'}</td>
-      <td className="py-1.5 pr-2 text-right font-mono">
-        {engine ? `${engine.orders_submitted}/${engine.orders_rejected}` : '—'}
-      </td>
-      <td className="py-1.5 pr-2 text-right font-mono text-[10px]">
-        {engine?.heartbeat_at ? timestamp(engine.heartbeat_at) : '—'}
-      </td>
-      <td className="py-1.5 pr-2">
-        {halted ? (
-          <span className="text-rose-300 text-[11px]">halted</span>
-        ) : Object.keys(account.policies || {}).length ? (
-          <span className="text-amber-300 text-[11px]">
-            {Object.keys(account.policies).join(', ')}
-          </span>
-        ) : (
-          <span className="text-zinc-500 text-[11px]">clear</span>
-        )}
-      </td>
-    </tr>
+    <div className={`min-w-0 ${className}`}>
+      <span className="text-[10px] uppercase tracking-wide text-muted mr-1.5 xl:hidden">
+        {label}
+      </span>
+      {children}
+    </div>
   );
 }
 
-
+function AccountMatrixRow({ row }) {
+  return (
+    <div className="grid grid-cols-2 gap-x-4 gap-y-1 border-t border-[#1B1F2C] py-2 text-[11px] xl:grid-cols-[1.6fr_0.85fr_1.2fr_0.4fr_0.6fr_0.85fr_0.9fr] xl:items-center">
+      <div className="col-span-2 xl:col-span-1 min-w-0">
+        <div className="text-zinc-200">
+          {row.label}
+          {row.balance ? <span className="text-muted font-mono ml-1.5">{row.balance}</span> : null}
+        </div>
+        <div className="text-[10px] text-muted font-mono truncate" title={row.sub}>
+          {row.sub}
+        </div>
+      </div>
+      <Cell label="engine">
+        <Badge variant={row.stateTone}>{row.stateLabel}</Badge>
+      </Cell>
+      <Cell label="readiness">
+        <Badge variant={row.readiness.tone} title={row.readiness.why}>
+          {row.readiness.text}
+        </Badge>
+      </Cell>
+      <Cell label="ticks" className="xl:text-right font-mono">
+        {row.ticks ?? '—'}
+      </Cell>
+      <Cell label="orders" className="xl:text-right font-mono">
+        {row.orders ?? '—'}
+      </Cell>
+      <Cell label="heartbeat" className="xl:text-right font-mono text-[10px]">
+        {row.heartbeat ? timestamp(row.heartbeat) : '—'}
+      </Cell>
+      <Cell label="risk">
+        <span
+          className={`text-[11px] ${
+            row.risk.tone === 'danger'
+              ? 'text-rose-300'
+              : row.risk.tone === 'warning'
+                ? 'text-amber-300'
+                : 'text-muted'
+          }`}
+        >
+          {row.risk.text}
+        </span>
+      </Cell>
+    </div>
+  );
+}
 
 function OrdersTable({ orders }) {
   if (!orders.length) {
@@ -93,8 +237,8 @@ function OrdersTable({ orders }) {
     );
   }
   return (
-    <table className="w-full text-[11px] font-mono">
-      <thead className="text-zinc-500">
+    <table className="w-full min-w-[620px] text-[11px] font-mono">
+      <thead className="text-muted">
         <tr>
           <th className="text-left font-normal pb-1">account</th>
           <th className="text-left font-normal pb-1">symbol</th>
@@ -128,6 +272,11 @@ function OrdersTable({ orders }) {
 
 export default function CommandCentre({ navigate }) {
   const snapshot = useApi(() => endpoints.commandCentre(), [], { pollMs: 5000 });
+  //: Readiness ("why can't this account trade?") and the paper balance are not in
+  //: the durable snapshot: the snapshot is built from the platform's records, and
+  //: readiness is a property of the current session. /api/status opens no broker
+  //: session either, so this page still touches nothing external.
+  const status = useApi(() => endpoints.status(), [], { pollMs: 15000 });
   const data = snapshot.data;
 
   if (snapshot.loading && !data) return <Loading label="Reading the command centre…" />;
@@ -144,12 +293,19 @@ export default function CommandCentre({ navigate }) {
     net: point.net,
   }));
   const currency = 'USD';
+  const automation = status.data?.automation || null;
+  const accountRows = buildAccountRows(
+    accounts.items,
+    automation,
+    status.data?.paper?.account
+  );
+  const readyCount = (automation?.accounts?.ready || []).length;
 
   return (
     <div className="space-y-5">
       <SectionHeader
         title="Command centre"
-        subtitle="Engines, accounts, orders, risk and realised performance in one durable snapshot. This page opens no broker session."
+        subtitle="All five account scopes with their engines and readiness, the order ledger, risk and realised performance. The snapshot is built from the platform’s own records; readiness comes from /api/status. This page opens no broker session."
         badge={
           <Badge variant={deployment.global_halt?.halted ? 'danger' : 'success'}>
             {deployment.global_halt?.halted ? 'GLOBAL HALT' : 'KILL SWITCH CLEAR'}
@@ -178,9 +334,13 @@ export default function CommandCentre({ navigate }) {
           tone={engines.errors ? 'danger' : 'neutral'}
         />
         <StatTile
-          label="Accounts"
-          value={accounts.total ?? 0}
-          sub={`${accounts.blocked ?? 0} blocked`}
+          label="Account scopes"
+          value={accountRows.length}
+          sub={`${accounts.total ?? 0} registered · ${readyCount} ready`}
+          title={
+            automation?.detail ||
+            'Five scopes: the paper ledger, and demo and live for each broker. Readiness comes from /api/status.'
+          }
         />
         <StatTile
           label="Orders today"
@@ -189,7 +349,13 @@ export default function CommandCentre({ navigate }) {
         />
         <StatTile
           label="Realised (30d)"
-          value={signedMoney(performance.net ?? 0, currency)}
+          //: A signed formatter puts a '+' on zero, which reads as a move that did
+          //: not happen. An exact zero is just zero.
+          value={
+            performance.net
+              ? signedMoney(performance.net, currency)
+              : money(0, currency)
+          }
           sub={`${performance.trades ?? 0} settled`}
           tone={(performance.net ?? 0) >= 0 ? 'success' : 'danger'}
         />
@@ -206,38 +372,50 @@ export default function CommandCentre({ navigate }) {
       </div>
 
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
-        <Card className="xl:col-span-7 p-4 space-y-3">
-          <div className="flex items-center justify-between">
-            <h2 className="text-sm font-semibold flex items-center gap-2">
-              <Gauge className="w-4 h-4 text-violet-300" /> Engines
-            </h2>
-            <span className="text-[10px] text-zinc-500 font-mono">{engines.runner || ''}</span>
-          </div>
-          {accounts.items?.length ? (
-            <div className="overflow-x-auto">
-              <table className="w-full text-[11px]">
-                <thead className="text-zinc-500">
-                  <tr>
-                    <th className="text-left font-normal pb-1">account</th>
-                    <th className="text-left font-normal pb-1">state</th>
-                    <th className="text-right font-normal pb-1">ticks</th>
-                    <th className="text-right font-normal pb-1">orders</th>
-                    <th className="text-right font-normal pb-1">heartbeat</th>
-                    <th className="text-left font-normal pb-1">risk</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {accounts.items.map((account) => (
-                    <EngineRow key={account.id} account={account} />
-                  ))}
-                </tbody>
-              </table>
+        <Card className="xl:col-span-12 p-4 space-y-3">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold flex items-center gap-2">
+                <Gauge className="w-4 h-4 text-violet-300" /> Accounts &amp; engines
+              </h2>
+              <p className="text-[11px] text-muted max-w-xl">
+                All five scopes, registered or not: the paper ledger, and demo and live for each broker.
+                <span className="font-mono"> engine</span> comes from the durable snapshot,
+                <span className="font-mono"> readiness</span> from
+                <span className="font-mono"> /api/status</span>. A live scope is refused by policy, which is a
+                posture, not a fault.
+              </p>
             </div>
-          ) : (
-            <EmptyState title="No accounts yet">
-              Register an account in Settings → Account registry, then register and start its engine.
-            </EmptyState>
-          )}
+            {/* On a phone this is secondary detail, so it takes its own line
+                left-aligned instead of wrapping against the right edge. */}
+            <span className="w-full xl:w-auto text-[10px] text-muted font-mono text-left xl:text-right">
+              {engines.runner || ''}
+            </span>
+          </div>
+
+          {/* A header row from md up; below md each cell labels itself, so the
+              matrix never squeezes six columns into a phone's width. */}
+          <div className="hidden xl:grid grid-cols-[1.6fr_0.85fr_1.2fr_0.4fr_0.6fr_0.85fr_0.9fr] gap-x-4 text-[10px] uppercase tracking-wide text-muted border-b border-[#1B1F2C] pb-1">
+            <span>account</span>
+            <span>engine</span>
+            <span>readiness</span>
+            <span className="text-right">ticks</span>
+            <span className="text-right">orders</span>
+            <span className="text-right">heartbeat</span>
+            <span>risk</span>
+          </div>
+          <div>
+            {accountRows.map((row) => (
+              <AccountMatrixRow key={row.id} row={row} />
+            ))}
+          </div>
+
+          {!accounts.total ? (
+            <p className="text-[11px] text-muted">
+              No account is registered yet, so four of these five scopes have nothing to run. Register one in
+              Settings → Account registry, then register and start its engine.
+            </p>
+          ) : null}
           <div className="flex flex-wrap gap-2 pt-1">
             <Button variant="ghost" onClick={() => navigate('accounts')}>
               <Wallet className="w-3.5 h-3.5" /> Accounts
@@ -251,12 +429,37 @@ export default function CommandCentre({ navigate }) {
           </div>
         </Card>
 
+      </div>
+
+
+
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
+        <Card className="xl:col-span-7 p-4 space-y-3">
+          <h2 className="text-sm font-semibold">Open orders (ledger)</h2>
+          <p className="text-[11px] text-muted">
+            What the platform reserved and submitted. Broker positions can differ — they are read from the
+            account page, not from this poll.
+          </p>
+          <div className="overflow-x-auto">
+            <OrdersTable orders={orders.open || []} />
+          </div>
+        </Card>
+
         <Card className="xl:col-span-5 p-4 space-y-3">
           <h2 className="text-sm font-semibold">Realised P&amp;L by day</h2>
           {series.length ? (
             <div className="h-48">
               <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={series} margin={{ top: 4, right: 8, bottom: 0, left: -18 }}>
+                <AreaChart
+                  data={series}
+                  margin={{ top: 4, right: 8, bottom: 0, left: -18 }}
+                  //: Named, and out of the tab order: the same figures are on
+                  //: screen as text, so the chart is a restatement, not the only
+                  //: copy of the data.
+                  role="img"
+                  aria-label="Realised P&L by day over the last 30 days"
+                  accessibilityLayer={false}
+                >
                   <defs>
                     <linearGradient id="pnl" x1="0" y1="0" x2="0" y2="1">
                       <stop offset="0%" stopColor="#8b5cf6" stopOpacity={0.5} />
@@ -284,28 +487,13 @@ export default function CommandCentre({ navigate }) {
               incomplete, never as zero.
             </EmptyState>
           )}
-          <p className="text-[11px] text-zinc-500">
+          <p className="text-[11px] text-muted">
             {performance.trades ?? 0} settled · {performance.incomplete ?? 0} without a reported profit ·{' '}
             {performance.max_consecutive_losses ?? 0} worst loss streak
           </p>
         </Card>
-      </div>
 
-
-
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
-        <Card className="xl:col-span-7 p-4 space-y-3">
-          <h2 className="text-sm font-semibold">Open orders (ledger)</h2>
-          <p className="text-[11px] text-zinc-500">
-            What the platform reserved and submitted. Broker positions can differ — they are read from the
-            account page, not from this poll.
-          </p>
-          <div className="overflow-x-auto">
-            <OrdersTable orders={orders.open || []} />
-          </div>
-        </Card>
-
-        <Card className="xl:col-span-5 p-4 space-y-3">
+        <Card className="xl:col-span-12 p-4 space-y-3">
           <h2 className="text-sm font-semibold flex items-center gap-2">
             <Activity className="w-4 h-4 text-emerald-300" /> Activity
           </h2>
@@ -330,7 +518,7 @@ export default function CommandCentre({ navigate }) {
                     </span>
                     {event.symbol || ''} {event.code || ''} {event.message || ''}
                   </span>
-                  <span className="text-[10px] text-zinc-500 shrink-0">
+                  <span className="text-[10px] text-muted shrink-0">
                     {timestamp(event.created_at)}
                   </span>
                 </li>

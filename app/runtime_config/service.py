@@ -113,6 +113,26 @@ class RuntimeConfig:
         self.pending_restart: set[str] = set()
         self.pending_reconnect: set[str] = set()
         self.load_error: str = ""
+        #: Fields whose schema default is a placeholder, captured before anything can
+        #: mutate the live ``Settings`` object. ``_apply`` writes runtime values back
+        #: onto that object, so reading it later would report the last *applied*
+        #: value as the deployment's, which is how a reset ends up on synthetic bars.
+        self._deployment: dict[str, dict[str, Any]] = {
+            "general": {
+                "default_symbol": self.config.default_symbol,
+                "default_timeframe": self.config.default_timeframe,
+                "watchlist": self.config.symbol_list,
+            },
+            "market_data": {
+                "provider": self.config.market_data_provider,
+                "max_data_age_multiple": self.config.max_data_age_multiple,
+            },
+        }
+
+    def deployment_baseline(self, section: str) -> dict[str, Any]:
+        """The values a section follows when the deployment has no override."""
+
+        return dict(self._deployment.get(section, {}))
 
     # --- lifecycle ----------------------------------------------------
     def load(self) -> RuntimeSettings:
@@ -125,16 +145,11 @@ class RuntimeConfig:
             # schema defaults are placeholders, not a policy: without this a
             # deployment with MARKET_DATA_PROVIDER=ctrader would silently be
             # reset to the synthetic feed on every start.
-            cfg = self.config
-            general = raw.setdefault("general", {})
-            if isinstance(general, dict):
-                general.setdefault("default_symbol", cfg.default_symbol)
-                general.setdefault("default_timeframe", cfg.default_timeframe)
-                general.setdefault("watchlist", cfg.symbol_list)
-            market = raw.setdefault("market_data", {})
-            if isinstance(market, dict):
-                market.setdefault("provider", cfg.market_data_provider)
-                market.setdefault("max_data_age_multiple", cfg.max_data_age_multiple)
+            for section, values in self._deployment.items():
+                stored = raw.setdefault(section, {})
+                if isinstance(stored, dict):
+                    for key, value in values.items():
+                        stored.setdefault(key, value)
             document: dict[str, Any] = {}
             rejected: list[str] = []
             for section in SECTION_MODELS:
@@ -305,12 +320,27 @@ class RuntimeConfig:
             old_values = getattr(self._doc, section).model_dump()
             version = self.store.delete_section(section, actor=actor)
             candidate = self._doc.model_copy(deep=True)
-            setattr(candidate, section, SECTION_MODELS[section]())
+            #: A reset removes the override; it does not impose the schema
+            #: placeholder. Seeding the deployment's own values keeps a ctrader
+            #: deployment on ctrader bars instead of silently switching the feed
+            #: every account scope reads to generated data.
+            seed = {**getattr(self._doc, section).model_dump(), **self.deployment_baseline(section)}
+            reset_values = SECTION_MODELS[section].model_validate(
+                {
+                    name: (
+                        seed[name]
+                        if name in self._deployment.get(section, {})
+                        else field.get_default(call_default_factory=True)
+                    )
+                    for name, field in SECTION_MODELS[section].model_fields.items()
+                }
+            )
+            setattr(candidate, section, reset_values)
             candidate.version = version
             self.store.record(
                 setting=section,
                 old_value=old_values,
-                new_value=getattr(candidate, section).model_dump(),
+                new_value=reset_values.model_dump(),
                 actor=actor,
                 source=source,
                 validation="ok",

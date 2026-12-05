@@ -34,6 +34,11 @@ from app.db import models  # noqa: F401  (register metadata)
 logger = logging.getLogger(__name__)
 
 LEGACY_SUFFIX = "_legacy_v0"
+
+#: The placeholder ``strategy_key`` seeded by migration 0010. It names no
+#: registered strategy, so an engine carrying it cannot start.
+LEGACY_STRATEGY_KEY = "ema_trend"
+DEFAULT_STRATEGY_KEY = "ema_trend_rsi_adx"
 REPAIR_SUFFIX = "_repair_tmp"
 
 
@@ -190,6 +195,58 @@ def repair_dangling_foreign_keys(engine: Engine) -> list[str]:
         )
 
     return repaired
+
+
+def normalise_strategy_keys(engine: Engine) -> list[str]:
+    """Point ``strategy_key`` at a registered strategy.
+
+    ``strategy_key`` was seeded with the placeholder ``ema_trend``, which the registry has
+    never known — so a registered engine carrying it could never start: building the
+    strategy raises ``StrategyError``. The known placeholder is rewritten to the
+    registered default; any *other* unknown key is left alone and logged, because guessing
+    which strategy an operator meant is worse than saying the key is wrong.
+
+    Idempotent: a healthy database has nothing to fix. Returns the tables changed.
+    """
+
+    from app.strategies.registry import registry
+
+    known = set(registry.keys())
+    legacy = {LEGACY_STRATEGY_KEY: DEFAULT_STRATEGY_KEY} if LEGACY_STRATEGY_KEY not in known else {}
+    changed: list[str] = []
+    inspector = inspect(engine)
+    existing = set(inspector.get_table_names())
+
+    for name in ("trading_accounts", "trading_engine_records"):
+        if name not in existing:
+            continue
+        with engine.begin() as connection:
+            rows = connection.execute(
+                text(f'SELECT DISTINCT strategy_key FROM "{name}"')
+            ).fetchall()
+            values = {str(row[0]) for row in rows if row[0] is not None}
+            unknown = {value for value in values if value not in known}
+            for value in sorted(unknown):
+                target = legacy.get(value)
+                if target:
+                    connection.execute(
+                        text(
+                            f'UPDATE "{name}" SET strategy_key = :new WHERE strategy_key = :old'
+                        ),
+                        {"new": target, "old": value},
+                    )
+                    changed.append(name)
+                    logger.warning(
+                        "Rewrote legacy strategy key %r to %r in %s", value, target, name
+                    )
+                else:
+                    logger.error(
+                        "Table %s stores strategy key %r, which is not registered; "
+                        "that engine cannot build a strategy until it is corrected",
+                        name,
+                        value,
+                    )
+    return changed
 
 
 def prepare_database(engine: Engine) -> list[str]:

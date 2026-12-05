@@ -1,152 +1,205 @@
 /**
- * Strategy centre.
+ * Strategy centre, read from the registry.
  *
- * The backend exposes exactly one implemented strategy. This page shows that
- * fact, its documented parameters, and the prototype concepts clearly separated
- * as NOT implemented. Toggles that cannot change server behaviour are not shown.
+ * This page used to describe one strategy from memory — "One deterministic strategy is
+ * implemented", with parameters typed into the file. The registry serves two now, with
+ * their bounds, defaults, versions and timeframes, so prose is the wrong source: it said
+ * "1" when the engine could build "2", and nothing here could tell you whether the value
+ * an engine actually uses matches what the strategy declares.
+ *
+ * What the page shows, all of it from the server:
+ *
+ *  - every registered strategy, with the parameters it declares (bounds, defaults, kind);
+ *  - the *active* runtime value beside each declared default, so a difference is visible;
+ *  - which accounts have an engine registered against each strategy, and in what state;
+ *  - any stored strategy key the registry does not know — an engine with one cannot start.
+ *
+ * There is no separate roadmap list any more. It used to carry five concepts marked "not
+ * implemented" — RSI reversal, MACD momentum, breakout, multi-indicator confirmation and
+ * hybrid regime switching — which are now registered strategies with parameters, tests and
+ * an assignment path, so they appear in the list above like any other. Prose claiming a
+ * strategy does not exist is as misleading as prose claiming it does.
  */
 import { useApi } from '../lib/hooks.js';
 import { endpoints } from '../lib/api.js';
-import { Badge, Button, Callout, Card, ErrorNote, SectionHeader } from '../components/ui.jsx';
-import { titleCase } from '../lib/format.js';
+import { Badge, Button, Card, Callout, ErrorNote, Loading, SectionHeader } from '../components/ui.jsx';
 
-const CONCEPTS = [
-  {
-    name: 'RSI Reversal',
-    description: 'Mean reversion at RSI extremes near structure, inside a range regime.',
-    indicators: ['RSI 14', 'Bollinger Bands', 'Support / resistance'],
-    blocked: 'No implementation or tests in this repository.',
-  },
-  {
-    name: 'MACD Momentum',
-    description: 'Impulse shifts via MACD histogram expansion and zero-line crossings.',
-    indicators: ['MACD 12/26/9', 'EMA 200', 'ATR 14'],
-    blocked: 'No implementation or tests in this repository.',
-  },
-  {
-    name: 'Breakout',
-    description: 'Volatility expansion out of a tight consolidation range.',
-    indicators: ['Bollinger bandwidth', 'ATR 14', 'Session high/low'],
-    blocked: 'Concept only; requires a session calendar that the backend does not model yet.',
-  },
-  {
-    name: 'Trend pullback',
-    description: 'Controlled counter-trend retracement inside an established trend.',
-    indicators: ['EMA 20', 'EMA 50', 'Stochastic RSI'],
-    blocked: 'Not implemented; the implemented trend strategy is EMA/RSI/ADX only.',
-  },
-  {
-    name: 'Multi-indicator confirmation',
-    description: 'Requires trend, momentum and volatility to agree on the signal bar.',
-    indicators: ['EMA 50', 'RSI 14', 'MACD', 'ADX 14'],
-    blocked: 'Concept only; scoring exists but is not wired into an execution path.',
-  },
-  {
-    name: 'Hybrid regime switch',
-    description: 'Switches between trend following and mean reversion on ADX.',
-    indicators: ['ADX 14', 'EMA 50', 'RSI 14', 'ATR 14'],
-    blocked: 'Concept only; no regime classifier in the codebase.',
-  },
-];
+/** A declared bound rendered honestly: "2 – 400 (step 1)", or "unbounded". */
+function describeBounds(parameter) {
+  const { min, max, step } = parameter;
+  if (min == null && max == null) return 'unbounded';
+  const range = `${min ?? '−∞'} – ${max ?? '∞'}`;
+  return step ? `${range} (step ${step})` : range;
+}
 
-export default function Strategies({ meta, navigate, notify }) {
-  const backtests = useApi(() => endpoints.backtests(), []);
-  const latest = (backtests.data?.runs || [])[0] || null;
-  const params = latest?.params?.config || null;
+function ParameterRow({ parameter, active }) {
+  const configured = active != null && String(active) !== String(parameter.default);
+  return (
+    <div className="grid grid-cols-2 sm:grid-cols-[1.4fr_0.8fr_1fr_1fr_1fr] gap-x-3 gap-y-0.5 py-1.5 border-t border-[#181C28] text-[11px]">
+      <span className="col-span-2 sm:col-span-1">
+        <span className="text-zinc-200">{parameter.label}</span>
+        <span className="block text-[10px] text-muted font-mono">{parameter.name}</span>
+      </span>
+      <span className="text-muted font-mono">
+        <span className="text-[10px] uppercase mr-1 sm:hidden">type</span>
+        {parameter.kind}
+      </span>
+      <span className="font-mono text-zinc-300">
+        <span className="text-[10px] uppercase text-muted mr-1 sm:hidden">default</span>
+        {String(parameter.default)}
+      </span>
+      <span className="font-mono">
+        <span className="text-[10px] uppercase text-muted mr-1 sm:hidden">active</span>
+        {active == null ? (
+          <span className="text-muted">—</span>
+        ) : (
+          <span className={configured ? 'text-amber-300' : 'text-zinc-300'}>
+            {String(active)}
+            {configured ? ' ·' : ''}
+          </span>
+        )}
+      </span>
+      <span className="text-muted font-mono col-span-2 sm:col-span-1">
+        <span className="text-[10px] uppercase mr-1 sm:hidden">bounds</span>
+        {describeBounds(parameter)}
+      </span>
+    </div>
+  );
+}
+
+export default function Strategies({ navigate, notify }) {
+  const registry = useApi(() => endpoints.strategies(), []);
+  const settings = useApi(() => endpoints.settings(), []);
+  const engineSnapshot = useApi(() => endpoints.commandCentre(), [], { pollMs: 20000 });
+
+  const strategies = registry.data?.strategies || [];
+  //: The runtime section holds one value per parameter, interpreted by whichever
+  //: strategy the account names — so it is shown beside the declared default, not as a
+  //: second source of truth.
+  const activeValues = Object.fromEntries(
+    (settings.data?.sections?.strategy?.fields || []).map((field) => [field.name, field.value])
+  );
+  const engines = engineSnapshot.data?.engines?.items || [];
+  const registeredKeys = new Set(strategies.map((item) => item.key));
+  const unregistered = engines.filter((engine) => !registeredKeys.has(engine.strategy_key));
+
+  const usersOf = (key) =>
+    engines.filter((engine) => engine.strategy_key === key).map((engine) => ({
+      name: engine.account?.name || engine.account_id,
+      state: engine.state,
+    }));
 
   return (
     <div className="space-y-5">
       <SectionHeader
         title="Strategy centre"
-        subtitle="One deterministic strategy is implemented and tested. Everything else on this page is an unevaluated concept."
-        badge={<Badge variant="success">1 IMPLEMENTED</Badge>}
+        subtitle="Every strategy the engine can build, with the parameters each one declares and the value the runtime currently holds. Read from the registry, not from prose."
+        badge={<Badge variant={strategies.length ? 'success' : 'warning'}>{strategies.length || '—'} REGISTERED</Badge>}
         right={
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Button variant="secondary" onClick={() => navigate('settings')}>
               Configure in settings
             </Button>
             <Button variant="secondary" onClick={() => navigate('backtesting')}>
-              Open backtesting lab
+              Backtesting lab
             </Button>
           </div>
         }
       />
 
-      <ErrorNote error={backtests.error} onRetry={backtests.refresh} />
+      <ErrorNote error={registry.error || settings.error} onRetry={registry.refresh} />
+      {registry.loading && !strategies.length ? <Loading label="Reading the strategy registry…" /> : null}
 
-      <Card className="p-4 border-violet-500/40 space-y-3">
-        <div className="flex flex-wrap items-start justify-between gap-2">
-          <div>
-            <div className="flex items-center gap-2 flex-wrap">
-              <h2 className="text-sm font-semibold">{titleCase(meta?.strategy || 'ema_trend_rsi_adx')}</h2>
-              <Badge variant="success">IMPLEMENTED</Badge>
-              <Badge variant="purple">DETERMINISTIC</Badge>
-            </div>
-            <p className="text-xs text-zinc-400 mt-1 max-w-3xl">
-              EMA 50/200 trend filter with an EMA50 reclaim trigger, RSI(14) momentum window, ADX(14) strength floor,
-              1.5 × ATR stop and a 2R target. Evaluated on closed bars only; the same inputs always produce the same
-              signal.
-            </p>
-          </div>
-          <Button variant="secondary" onClick={() => navigate('intelligence')}>Inspect indicators</Button>
-        </div>
-
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
-          {[
-            ['EMA fast / slow', `${params?.ema_fast ?? 50} / ${params?.ema_slow ?? 200}`],
-            ['RSI window (buy)', params ? `${params.rsi_buy_range?.[0]}–${params.rsi_buy_range?.[1]}` : '50–68'],
-            ['ADX floor', params?.adx_min ?? 20],
-            ['ATR stop multiple', params?.atr_stop_mult ?? 1.5],
-            ['Reward target', `${params?.reward_risk_target ?? 2.0}R`],
-            ['Pullback lookback', `${params?.pullback_lookback ?? 8} bars`],
-            ['Required history', `${meta?.strategy ? 260 : 260} bars`],
-            ['Parameter source', params ? 'latest backtest run' : 'documented defaults'],
-          ].map(([label, value]) => (
-            <div key={label} className="p-2.5 rounded bg-[#0B0D12] border border-[#1E2230]">
-              <div className="text-[10px] uppercase text-zinc-500">{label}</div>
-              <div className="font-mono text-zinc-200 mt-0.5">{value}</div>
-            </div>
+      {unregistered.length ? (
+        <Callout tone="danger" title="An engine names a strategy the registry does not have">
+          {unregistered.map((engine) => (
+            <span key={engine.engine_id} className="block font-mono text-[11px]">
+              {engine.account?.name || engine.account_id}: strategy_key {JSON.stringify(engine.strategy_key)} — it
+              cannot build a strategy, so it cannot start.
+            </span>
           ))}
-        </div>
-
-        <Callout tone="warning" title="Changing parameters is a code change, not a toggle">
-          The API has no endpoint that mutates strategy parameters, so this console deliberately offers no such
-          control. Parameter experiments belong in the backtesting lab, and a result there is not evidence of edge.
         </Callout>
-      </Card>
+      ) : null}
 
-      <div>
-        <div className="flex items-center justify-between mb-2">
-          <h2 className="text-sm font-semibold">Prototype concepts (not implemented)</h2>
-          <Badge variant="neutral">{CONCEPTS.length} entries</Badge>
-        </div>
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-          {CONCEPTS.map((concept) => (
-            <Card key={concept.name} className="p-4 space-y-2">
-              <div className="flex items-start justify-between gap-2">
-                <h3 className="text-sm font-semibold">{concept.name}</h3>
-                <Badge variant="warning">NOT IMPLEMENTED</Badge>
+      {strategies.map((spec) => {
+        const users = usersOf(spec.key);
+        return (
+          <Card key={spec.key} className="p-4 space-y-3">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h2 className="text-sm font-semibold">{spec.name}</h2>
+                  <Badge variant="success">IMPLEMENTED</Badge>
+                  <Badge variant="purple" className="font-mono">v{spec.version}</Badge>
+                  {(spec.tags || []).map((tag) => (
+                    <Badge key={tag} variant="neutral">
+                      {tag}
+                    </Badge>
+                  ))}
+                </div>
+                <p className="text-[11px] text-muted font-mono mt-0.5">{spec.key}</p>
+                <p className="text-xs text-zinc-400 mt-1 max-w-3xl">{spec.description}</p>
               </div>
-              <p className="text-xs text-zinc-400">{concept.description}</p>
-              <div className="text-[11px] text-zinc-500">
-                <span className="text-zinc-400">Indicators:</span> {concept.indicators.join(', ')}
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  variant="secondary"
+                  onClick={() => navigate('intelligence')}
+                >
+                  Inspect indicators
+                </Button>
               </div>
-              <div className="text-[11px] text-amber-200/80 bg-amber-500/10 border border-amber-500/25 rounded p-2">
-                {concept.blocked}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-muted">
+              <span>
+                timeframes{' '}
+                <span className="font-mono text-zinc-300">{(spec.supported_timeframes || []).join(', ') || '—'}</span>
+              </span>
+              <span>
+                needs <span className="font-mono text-zinc-300">{spec.min_history}</span> bars of history
+              </span>
+              <span>
+                reads <span className="font-mono text-zinc-300">{(spec.required_data || []).join(', ') || '—'}</span>
+              </span>
+              <span>
+                in use by{' '}
+                {users.length ? (
+                  users.map((user) => (
+                    <span key={user.name} className="font-mono text-zinc-300">
+                      {user.name} ({user.state})
+                    </span>
+                  ))
+                ) : (
+                  <span className="text-zinc-300">no engine</span>
+                )}
+              </span>
+            </div>
+
+            <div>
+              <div className="hidden sm:grid grid-cols-[1.4fr_0.8fr_1fr_1fr_1fr] gap-x-3 text-[10px] uppercase tracking-wide text-muted border-b border-[#1B1F2C] pb-1">
+                <span>parameter</span>
+                <span>type</span>
+                <span>declared default</span>
+                <span>active value</span>
+                <span>bounds</span>
               </div>
-              <Button
-                variant="secondary"
-                className="w-full"
-                onClick={() =>
-                  notify('Not implemented: this concept cannot be enabled from the console', 'warning')
-                }
-              >
-                Why can&apos;t I enable it?
-              </Button>
-            </Card>
-          ))}
-        </div>
-      </div>
+              {(spec.parameters || []).map((parameter) => (
+                <ParameterRow
+                  key={parameter.name}
+                  parameter={parameter}
+                  active={activeValues[parameter.name]}
+                />
+              ))}
+            </div>
+
+            <p className="text-[11px] text-muted">
+              An amber active value differs from the declared default. The runtime holds one value per
+              parameter and each strategy reads only the ones it declares, so a field belonging to another
+              strategy is ignored rather than applied.
+            </p>
+          </Card>
+        );
+      })}
     </div>
   );
 }

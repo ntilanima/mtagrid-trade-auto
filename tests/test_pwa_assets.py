@@ -117,3 +117,64 @@ def test_the_worker_is_registered_only_in_a_production_build():
     assert "import.meta.env.PROD" in entry
     assert "serviceWorker" in entry
     assert "/app/sw.js" in entry
+
+
+# --- the shortcuts have to open a page that exists -----------------------
+APP = ROOT / "frontend" / "src" / "App.jsx"
+
+
+def nav_page_ids() -> list[str]:
+    """The console's pages, in sidebar order, read from ``NAV_ITEMS``."""
+
+    source = APP.read_text()
+    block = re.search(r"const NAV_ITEMS = \[(.*?)\n\];", source, re.S)
+    assert block is not None, "NAV_ITEMS not found in App.jsx"
+    return re.findall(r"id: '([^']+)'", block.group(1))
+
+
+def test_every_shortcut_opens_a_page_the_console_implements(manifest):
+    """A shortcut advertising a route the console cannot open lands on the home page.
+
+    That is silent rather than broken-looking, which is worse: the operator asked
+    for Risk and got Overview. ``#risk`` was exactly this before hash navigation
+    existed.
+    """
+
+    pages = set(nav_page_ids())
+    assert pages, "no pages found in NAV_ITEMS"
+
+    for shortcut in manifest.get("shortcuts", []):
+        url = shortcut["url"]
+        assert url.startswith("/app/"), url
+        fragment = url.split("#", 1)[1] if "#" in url else ""
+        if not fragment:
+            # No fragment means the home page, which by definition exists.
+            continue
+        assert fragment in pages, (
+            f"shortcut {shortcut['name']!r} points at #{fragment}, "
+            f"which is not one of {sorted(pages)}"
+        )
+
+
+def test_the_console_home_is_the_first_sidebar_entry():
+    """The home page and the top of the sidebar are the same page, by construction."""
+
+    source = APP.read_text()
+
+    assert "const DEFAULT_PAGE = NAV_ITEMS[0].id;" in source
+    assert "useState(pageFromHash)" in source, "the opening page must honour the URL hash"
+    pages = nav_page_ids()
+    assert pages[0] == "overview", f"sidebar starts with {pages[0]!r}"
+
+
+def test_the_bare_install_url_is_the_home_page(manifest):
+    """Opening the installed app must not deep-link somewhere the operator did not ask for."""
+
+    assert manifest["start_url"] == "/app/"
+    home = next(
+        (item for item in manifest.get("shortcuts", []) if item["url"] == manifest["start_url"]),
+        None,
+    )
+    assert home is not None, "no shortcut opens the install URL, so its label is a guess"
+    assert home["name"].lower() == "overview"
+

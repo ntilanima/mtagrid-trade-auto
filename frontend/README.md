@@ -52,6 +52,27 @@ never a stack trace.
 `frontend/dist` and `frontend/node_modules` are git-ignored; the Docker image
 builds the bundle in a Node stage (see the root `Dockerfile`).
 
+## Check that it renders — not just that it builds
+
+```bash
+npm run smoke -- --url http://127.0.0.1:8020/app/ --routes overview,risk
+```
+
+`vite build` validates the module graph and nothing else. It cannot see a temporal
+dead zone, a hook reading a `const` declared below it, or a component that throws on
+first render — each of which produces a **successful build and a blank page**. The
+smoke script loads the built bundle in headless Chrome over the DevTools protocol
+(no npm packages), waits for React to mount, and fails on any uncaught exception,
+`console.error` or 4xx/5xx response.
+
+It has already earned its place: a drawer accessibility change put a `useEffect`
+above the `useState`/`useRef` it read, which built cleanly and threw
+`ReferenceError: Cannot access 'f' before initialization` on every route.
+
+`tests/test_console_smoke.py` runs the same check as part of the Python suite,
+serving the bundle itself, and skips with the reason when node, a Chrome binary or
+a build is absent.
+
 ## What each page reads
 
 | Page | Source |

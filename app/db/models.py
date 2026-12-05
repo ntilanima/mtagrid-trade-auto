@@ -622,7 +622,10 @@ class TradingAccount(Base):
         DateTime(timezone=True), nullable=True
     )
     live_authorised_by: Mapped[str] = mapped_column(String(64), default="")
-    strategy_key: Mapped[str] = mapped_column(String(64), default="ema_trend")
+    #: The registered default. A stored key that the registry does not know fails
+    #: the moment an engine is built, so the placeholder must never drift from
+    #: ``DEFAULT_STRATEGY`` — ``tests/test_strategy_keys.py`` guards that.
+    strategy_key: Mapped[str] = mapped_column(String(64), default="ema_trend_rsi_adx")
     risk_profile: Mapped[str] = mapped_column(String(64), default="default")
     symbols: Mapped[list] = mapped_column(JSON, default=list)
     timeframes: Mapped[list] = mapped_column(JSON, default=list)
@@ -705,7 +708,10 @@ class TradingEngineRecord(Base):
     )
     #: STOPPED | STARTING | RUNNING | PAUSED | STOPPING | ERROR | RECOVERING
     state: Mapped[str] = mapped_column(String(16), default="STOPPED", index=True)
-    strategy_key: Mapped[str] = mapped_column(String(64), default="ema_trend")
+    #: The registered default. A stored key that the registry does not know fails
+    #: the moment an engine is built, so the placeholder must never drift from
+    #: ``DEFAULT_STRATEGY`` — ``tests/test_strategy_keys.py`` guards that.
+    strategy_key: Mapped[str] = mapped_column(String(64), default="ema_trend_rsi_adx")
     risk_profile: Mapped[str] = mapped_column(String(64), default="default")
     symbols: Mapped[list] = mapped_column(JSON, default=list)
     timeframes: Mapped[list] = mapped_column(JSON, default=list)

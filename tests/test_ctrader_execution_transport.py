@@ -912,3 +912,30 @@ def test_no_credential_reaches_an_order_frame_or_an_error():
         )
     assert SECRET not in str(error.value)
     assert TOKEN not in str(error.value)
+
+
+def test_a_disconnected_adapter_explains_itself():
+    """Broker Connections renders ``detail`` when an adapter reports one.
+
+    MT5 overrides ``health()`` and always explained itself; cTrader inherited the base
+    version, so the page showed "DISCONNECTED" beside a card with a full explanation and no
+    reason for the asymmetry. The base implementation now says why it is disconnected —
+    asserted here on the real cTrader adapter, which is the one that inherited it.
+    """
+
+    adapter = CTraderExecutionAdapter(config())
+    health = adapter.health()
+
+    assert health["state"] == "disconnected"
+    assert health["connected"] is False
+    assert "no execution session is open" in health["detail"]
+
+
+def test_a_connected_adapter_does_not_claim_more_than_a_session():
+    adapter = CTraderExecutionAdapter(config(), backend=session(FakeServer()))
+    adapter.connect()
+
+    health = adapter.health()
+
+    assert health["state"] == "connected"
+    assert health["detail"] == "this adapter holds an execution session"

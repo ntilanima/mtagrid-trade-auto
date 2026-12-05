@@ -56,13 +56,20 @@ export function StatTile({ label, value, sub, tone = 'neutral', mono = true, tit
     accent: 'text-violet-400',
     neutral: 'text-zinc-100',
   }[tone];
+  //: A paired value ("1.08227 / 1.08275") is twice as wide as a single number. At
+  //: one fixed size it wrapped mid-value in a six-column grid, which reads as two
+  //: unrelated numbers rather than one comparison — so long values drop a step at
+  //: every width. Measured: 17 characters of mono text needs ~143 px, and a tile in
+  //: the 6-column layout offers ~155 px of inner width.
+  const dense = String(value ?? '').length > 12;
+  const valueSize = dense ? 'text-sm' : 'text-base sm:text-lg';
   return (
     <div className="bg-[#0D0F15] border border-[#1B1F2C] rounded-lg p-3.5" title={title}>
       <div className="text-[11px] uppercase tracking-wider text-zinc-400 font-medium">{label}</div>
-      <div className={`text-base sm:text-lg font-semibold mt-1 ${toneClass} ${mono ? 'font-mono tabular' : ''}`}>
+      <div className={`${valueSize} font-semibold mt-1 ${toneClass} ${mono ? 'font-mono tabular' : ''}`}>
         {value}
       </div>
-      {sub ? <div className="text-[11px] text-zinc-500 mt-0.5 font-mono tabular">{sub}</div> : null}
+      {sub ? <div className="text-[11px] text-muted mt-0.5 font-mono tabular">{sub}</div> : null}
     </div>
   );
 }
@@ -72,7 +79,7 @@ export function Field({ label, hint, children }) {
     <label className="block text-xs">
       <span className="block text-zinc-400 mb-1">{label}</span>
       {children}
-      {hint ? <span className="block text-[11px] text-zinc-500 mt-1">{hint}</span> : null}
+      {hint ? <span className="block text-[11px] text-muted mt-1">{hint}</span> : null}
     </label>
   );
 }
@@ -123,7 +130,7 @@ export function Callout({ tone = 'info', title, children }) {
 
 export function EmptyState({ title, children }) {
   return (
-    <div className="py-8 px-4 text-center text-xs text-zinc-500">
+    <div className="py-8 px-4 text-center text-xs text-muted">
       <div className="font-semibold text-zinc-300 mb-1">{title}</div>
       {children}
     </div>
@@ -131,7 +138,7 @@ export function EmptyState({ title, children }) {
 }
 
 export function Loading({ label = 'Loading from the server…' }) {
-  return <div className="py-10 text-center text-xs text-zinc-500">{label}</div>;
+  return <div className="py-10 text-center text-xs text-muted">{label}</div>;
 }
 
 export function ErrorNote({ error, onRetry }) {

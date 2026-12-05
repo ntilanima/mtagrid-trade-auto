@@ -229,7 +229,7 @@ function MarketDataExtra({ status, meta, notify }) {
           <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">source {quality.data.source}</div>
         </div>
       ) : null}
-      <p className="text-[11px] text-zinc-500">
+      <p className="text-[11px] text-muted">
         A stale or invalid feed blocks entries; it is never replaced with fabricated candles. Synthetic data is always
         labelled as such.
       </p>
@@ -262,7 +262,7 @@ function NotificationsExtra({ notify }) {
           {sending ? 'Sending…' : 'Send test'}
         </Button>
       </div>
-      <p className="text-[11px] text-zinc-500">
+      <p className="text-[11px] text-muted">
         The test sends a monitoring message only. It cannot place, close or resize a trade. The bot token stays in the
         deployment and is never requested here.
       </p>
@@ -335,7 +335,7 @@ function RestrictionsExtra({ document, status, navigate }) {
             </Badge>
           </div>
         ))}
-        <p className="text-[11px] text-zinc-500">
+        <p className="text-[11px] text-muted">
           Permissions come from the deployment and its approvals. The runtime pause on this tab can only remove
           permission, never add it.
         </p>
