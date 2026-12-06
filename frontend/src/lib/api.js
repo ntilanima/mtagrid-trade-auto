@@ -473,6 +473,10 @@ export const endpoints = {
   authLinkStart: (payload) => api.post('/api/auth/telegram/link/start', payload),
   authLinkStatus: (token) =>
     api.get(`/api/auth/telegram/link/status?token=${encodeURIComponent(token)}`),
+  //: Account recovery is delivered through the linked Telegram chat.
+  authPasswordForgot: (payload) => api.post('/api/auth/password/forgot', payload),
+  authPasswordReset: (payload) => api.post('/api/auth/password/reset', payload),
+  authEmailRecover: (payload) => api.post('/api/auth/email/recover', payload),
   //: Public: the console must know whether a login exists before it holds a
   //: credential, so it is told rather than left to infer it from a 401.
   authPosture: () => api.get('/api/auth/status'),

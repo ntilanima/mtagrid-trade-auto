@@ -38,6 +38,7 @@ const CODE_MESSAGES = {
   PHONE_REQUIRED: 'Enter your phone number with its country code.',
   PHONE_INVALID: 'Enter a phone number with its country code, e.g. +254712345678.',
   PHONE_MISMATCH: 'The number Telegram shared does not match the one on this account.',
+  RECOVERY_UNAVAILABLE: 'Account recovery is not available here; ask an operator to reset the password.',
 };
 
 function defaultDeviceName() {
@@ -68,6 +69,8 @@ const TITLE = {
   register: 'Create a MtaaGrid Auto account',
   link: 'Link your Telegram',
   verify: 'Enter your Telegram code',
+  forgot: 'Reset your password',
+  recover: 'Recover your email',
 };
 
 function Notice({ children }) {
@@ -78,13 +81,15 @@ function Notice({ children }) {
   );
 }
 
-export default function LoginDialog({ open, posture, onSignedIn, onUseApiKey, notify }) {
-  const [mode, setMode] = useState('login');
+export default function LoginDialog({ open, posture, onSignedIn, onUseApiKey, onClose, initialMode = 'login', notify }) {
+  const [mode, setMode] = useState(initialMode);
   const [codeKind, setCodeKind] = useState('register');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [phone, setPhone] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [forgotStep, setForgotStep] = useState('email');
   const [deviceName, setDeviceName] = useState(defaultDeviceName);
   const [code, setCode] = useState('');
   const [linkToken, setLinkToken] = useState('');
@@ -100,11 +105,13 @@ export default function LoginDialog({ open, posture, onSignedIn, onUseApiKey, no
   const canRegister = Boolean(posture?.registration_available);
   const needsVerification = Boolean(posture?.telegram_verification_required);
   const loginNeedsTelegram = Boolean(posture?.telegram_login_required);
+  const recoveryAvailable = Boolean(posture?.password_reset_available);
 
   const switchTo = (next) => {
     setMode(next);
     setError('');
     setNotice('');
+    if (next === 'forgot') setForgotStep('email');
   };
 
   const fail = (err, fallback) =>
@@ -364,9 +371,85 @@ export default function LoginDialog({ open, posture, onSignedIn, onUseApiKey, no
     }
   };
 
+  const requestReset = async () => {
+    if (!email.trim()) {
+      setError('Enter the email address on the account.');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      await endpoints.authPasswordForgot({ email: email.trim() });
+      setForgotStep('reset');
+      setNotice(
+        'If that account is linked to Telegram, a reset code was sent to its chat.'
+      );
+    } catch (err) {
+      fail(err, 'Could not start the reset.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitReset = async () => {
+    if (!code.trim() || !newPassword) {
+      setError('Enter the code Telegram sent and choose a new password.');
+      return;
+    }
+    if (newPassword.length < 12) {
+      setError('Choose a password of at least 12 characters.');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      await endpoints.authPasswordReset({
+        email: email.trim(),
+        code: code.trim(),
+        password: newPassword,
+      });
+      setCode('');
+      setNewPassword('');
+      setPassword('');
+      setMode('login');
+      setNotice(
+        'Password reset. Sign in with the new password; Telegram will send a login code.'
+      );
+      notify?.('Password reset');
+    } catch (err) {
+      fail(err, 'Could not reset the password.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitRecover = async () => {
+    if (!phone.trim()) {
+      setError('Enter the phone number on the account.');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      await endpoints.authEmailRecover({ phone: phone.trim() });
+      setNotice(
+        'If that number belongs to a linked account, its email was sent to the Telegram chat.'
+      );
+    } catch (err) {
+      fail(err, 'Could not start email recovery.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const submit = () => {
     if (mode === 'register') return submitRegister();
     if (mode === 'verify') return submitVerify();
+    if (mode === 'forgot') return forgotStep === 'email' ? requestReset() : submitReset();
+    if (mode === 'recover') return submitRecover();
     return submitLogin();
   };
 
@@ -376,14 +459,20 @@ export default function LoginDialog({ open, posture, onSignedIn, onUseApiKey, no
       ? 'Create account'
       : mode === 'verify'
         ? 'Verify code'
-        : 'Sign in';
+        : mode === 'forgot'
+          ? forgotStep === 'email'
+            ? 'Send reset code'
+            : 'Reset password'
+          : mode === 'recover'
+            ? 'Send my email'
+            : 'Sign in';
 
   const onEnter = (event) => {
     if (event.key === 'Enter' && usable) submit();
   };
 
   return (
-    <Modal open={open} title={TITLE[mode] || TITLE.login} onClose={() => onUseApiKey?.()}>
+    <Modal open={open} title={TITLE[mode] || TITLE.login} onClose={() => (onClose ? onClose() : onUseApiKey?.())}>
       <div className="space-y-3">
         {!usable ? (
           <Callout tone="warning" title="No user login on this deployment">
@@ -418,9 +507,24 @@ export default function LoginDialog({ open, posture, onSignedIn, onUseApiKey, no
           </p>
         ) : null}
 
+        {mode === 'forgot' ? (
+          <p className="text-[11px] text-zinc-400">
+            {forgotStep === 'email'
+              ? 'Enter the email on the account. If it is linked to Telegram, a reset code is sent to that chat.'
+              : 'Enter the reset code from Telegram and choose a new password. Every existing session is revoked.'}
+          </p>
+        ) : null}
+
+        {mode === 'recover' ? (
+          <p className="text-[11px] text-zinc-400">
+            Enter the phone number on the account. If it belongs to a linked account, its registered email is sent to
+            the Telegram chat.
+          </p>
+        ) : null}
+
         {notice ? <Notice>{notice}</Notice> : null}
 
-        {mode !== 'link' ? (
+        {mode !== 'link' && mode !== 'recover' && !(mode === 'forgot' && forgotStep === 'reset') ? (
           <Field label="Email">
             <input
               className={inputClass}
@@ -499,6 +603,63 @@ export default function LoginDialog({ open, posture, onSignedIn, onUseApiKey, no
           </>
         ) : null}
 
+        {mode === 'forgot' && forgotStep === 'reset' ? (
+          <>
+            <p className="text-[11px] text-muted">
+              Reset code sent to <span className="font-mono">{email}</span> if that account is linked to
+              Telegram.
+            </p>
+            <Field label="Reset code">
+              <input
+                className={inputClass}
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                maxLength={6}
+                value={code}
+                onChange={(event) => setCode(event.target.value.replace(/\D/g, ''))}
+                onKeyDown={onEnter}
+                placeholder="000000"
+                autoFocus
+              />
+            </Field>
+            <Field label="New password" hint="At least 12 characters">
+              <input
+                className={inputClass}
+                type="password"
+                autoComplete="new-password"
+                value={newPassword}
+                onChange={(event) => setNewPassword(event.target.value)}
+                onKeyDown={onEnter}
+                placeholder="at least 12 characters"
+              />
+            </Field>
+            <div>
+              <Button variant="ghost" onClick={requestReset} disabled={busy}>
+                Send a new code
+              </Button>
+            </div>
+          </>
+        ) : null}
+
+        {mode === 'recover' ? (
+          <Field
+            label="Phone number"
+            hint="The number on the account, with country code. The email is sent to the linked Telegram chat."
+          >
+            <input
+              className={inputClass}
+              type="tel"
+              inputMode="tel"
+              autoComplete="tel"
+              value={phone}
+              onChange={(event) => setPhone(event.target.value)}
+              onKeyDown={onEnter}
+              placeholder="+254712345678"
+              autoFocus
+            />
+          </Field>
+        ) : null}
+
         {mode === 'link' ? (
           <>
             <p className="text-[11px] text-zinc-300">
@@ -570,6 +731,16 @@ export default function LoginDialog({ open, posture, onSignedIn, onUseApiKey, no
             <Button variant="ghost" onClick={() => switchTo('register')}>
               <UserPlus className="w-3.5 h-3.5" /> Create an account
             </Button>
+          ) : null}
+          {mode === 'login' && recoveryAvailable ? (
+            <>
+              <Button variant="ghost" onClick={() => switchTo('forgot')}>
+                Forgot password?
+              </Button>
+              <Button variant="ghost" onClick={() => switchTo('recover')}>
+                Forgot email?
+              </Button>
+            </>
           ) : null}
           {mode !== 'login' ? (
             <Button

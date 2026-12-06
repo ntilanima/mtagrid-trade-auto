@@ -73,9 +73,16 @@ cTrader stays refused while MT5 is permitted, and an unknown broker is refused.
 `deny_reason()` returns a stable code (`EXECUTION_LAYER_DISABLED`,
 `CTRADER_EXECUTION_DISABLED`, …) for logs and the dashboard.
 
-**Live trading is not authorised in this build.** `LIVE_TRADING_ENABLED=true`
-and `EXECUTION_ENABLED=true` are rejected at configuration time, the live phrase
-is absent, and the adapters refuse a live account.
+**Live trading is authorised only by the AM-1 conjunction.** `LIVE_TRADING_ENABLED=true`
+alone is not enough: `APP_ENV` must be `staging`/`production`,
+`EXECUTION_LAYER_ENABLED=true`, `EXECUTION_ENVIRONMENT=live`, the acknowledgement
+phrase must match, the API must be authenticated, and the retired
+`EXECUTION_ENABLED` switch must stay false (see `Settings.live_blocking_reasons`).
+`EXECUTION_ENABLED=true` is still rejected at configuration time. Each account
+then needs its own recorded live authorisation and a released kill switch; an
+MT5 live session additionally needs `MT5_BRIDGE_ALLOW_LIVE=true` on the Windows
+gateway, and every adapter refuses an account whose reported environment
+disagrees with the declaration.
 
 ---
 

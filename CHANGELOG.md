@@ -5,6 +5,112 @@ where something is unproven it says so.
 
 ---
 
+## [Unreleased] — Console data provenance, and engine scope enforcement
+
+Every console surface was audited for the two ways it could stop showing the
+account holder's data: reading a figure from the browser, or inventing one. **No
+data page renders mock, fixture, browser-local or hard-coded account figures.**
+Balances, positions, engines, executions and performance come from `/api/...`;
+browser storage holds only the credentials (`lib/api.js`), the device label
+(`LoginDialog.jsx`) and the selected account tab (`Accounts.jsx`). The public lock
+screen and the calendar carry no account data; the calendar says so and shows no
+invented rows.
+
+The audit also found and fixed a real isolation gap. `AccountService` filters
+`TradingAccount.owner_scope`; `EngineService` did not, so `list()`, `get()`,
+`for_account()` and every control method could reach an engine in another owner
+scope on a shared database. Engine reads and controls now resolve through a
+scoped helper; `release` stays silent for another scope's row. This does **not**
+add per-user isolation: `docs/AUTH.md` §7 still applies — a user sees every
+account in the deployment `owner_scope`, and there is no per-account ACL.
+
+### Fixed
+* `Automation` rendered a false `$0.00` when the paper balance was absent; the
+  formatter's em dash is now used, matching the rest of the console.
+* The public lock screen claimed "live trading locked" on a deployment that is
+  live-authorised; the copy is now "gated" and the stale-claim guard covers it.
+
+### Verified
+* `tests/test_console_data_provenance.py` (5) and
+  `tests/test_console_live_copy.py` (7).
+* 181 targeted engine, account, command-centre and autotrader tests, including a
+  new cross-tenant engine regression; frontend build green.
+* Live: `/api/accounts` 2 = database 2; `/api/paper/account` 5000.0 = database
+  5000.0; `/api/engines` 2 = database 2.
+
+---
+
+## [Unreleased] — The safety strip quotes the server, not a retired capability
+
+`SafetyPanel` no longer says *“This build does not support live execution and the
+adapters refuse a live account.”* That sentence was true before AM-1/AM-2 and
+false after them. The live banner now renders `/api/status.live_trading.notice`,
+which names the remaining conditions (the account's own recorded authorisation
+and a released kill switch) instead of denying a capability the platform has.
+
+`tests/test_console_live_copy.py` now lists both retired sentences in
+`STALE_CLAIMS`, and a new check pins the banner to `live?.notice`, so the copy
+cannot drift from the server again. `docs/SECURITY_MODEL.md` and
+`docs/EXECUTION.md` were corrected to the AM-1 conjunction and the two-host MT5
+rule (`MT5_BRIDGE_ALLOW_LIVE`).
+
+### Verified
+* `tests/test_console_live_copy.py` (7 cases) and the frontend build.
+
+---
+
+## [Unreleased] — Forgot password / forgot email, through the linked Telegram chat
+
+Recovery now works without an email provider: the **linked Telegram chat** is the
+verified channel. `password/forgot` sends a reset code, `password/reset` changes
+the password and revokes every session, and `email/recover` sends the registered
+address to the chat linked to a phone number. All three give **uniform** answers,
+so they cannot be used to discover which accounts exist.
+
+### Added
+* `POST /api/auth/password/forgot`, `/api/auth/password/reset`,
+  `/api/auth/email/recover` (public, but rate-limited and enumeration-safe).
+* Purpose-scoped `password_reset` codes (cannot be used as login/registration).
+* `password_reset_available` in `/api/auth/status`.
+* Console: **Forgot password?** and **Forgot email?** in the sign-in dialog, with
+  a reset-code + new-password step and a phone-based email recovery step.
+
+### Verified
+* `tests/test_auth_recovery.py` (8 cases): full reset flow (old password refused,
+  new password + login code accepted), uniform unknown-address/number answers,
+  wrong code, a short password not consuming the code, email delivery to the
+  linked chat, `RECOVERY_UNAVAILABLE` without a bot token, and the HTTP flow.
+* Live: posture `password_reset_available: true`; unknown email/phone → generic
+  `200`; a bad reset code → `400 VERIFICATION_INVALID`; the lock-screen dialog
+  renders both “Forgot …?” links.
+
+---
+
+## [Unreleased] — The console is a public lock screen until you sign in
+
+`/app` now renders a full-screen **public page** (what the platform is, plus
+**Sign in**, **Create account** and **Use an API key**) whenever the browser holds
+no credential. The console shell and its data pages do not mount behind it, and
+`/api/status` / `/api/meta` are not polled while locked, so a signed-out tab no
+longer produces 401 noise. `/` already redirects to `/app/`, so this is the front
+door. It is presentation only: the API still enforces every rule, and nothing on
+the lock screen can trade.
+
+### Added
+* `frontend/src/components/LockScreen.jsx` — the public landing/lock page.
+* `App.jsx` gates the shell behind `if (locked)`; the protected queries run with
+  `enabled: !locked`.
+* `LoginDialog` accepts `initialMode` and `onClose`, so the lock screen can open
+  the sign-in or create-account form, and closing it returns to the public page.
+
+### Verified
+* Headless Chrome against the live server: the DOM shows `LOCKED`,
+  “Automated FX trading”, `Sign in`, `Create an account`, `Use an API key`, and
+  the console nav (Command Centre, Engine Fleet, …) is **absent**.
+* `tests/test_console_auth.py` asserts the lock gate and the disabled polling.
+
+---
+
 ## [Unreleased] — Telegram is the second factor on every login, and linking is in the UI
 
 Human login is now **password + a Telegram one-time code**, not password alone.

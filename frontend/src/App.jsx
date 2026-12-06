@@ -35,12 +35,14 @@ import {
   X,
 } from 'lucide-react';
 import LoginDialog from './components/LoginDialog.jsx';
+import LockScreen from './components/LockScreen.jsx';
 import SafetyPanel from './components/SafetyPanel.jsx';
 import { Badge, Button, Card, Modal, inputClass } from './components/ui.jsx';
 import {
   api,
   clearTokens,
   endpoints,
+  getApiKey,
   getRefreshToken,
   getStoredUser,
   hasUserToken,
@@ -238,12 +240,33 @@ export default function App() {
   const [authEpoch, setAuthEpoch] = useState(0);
   const [session, setSession] = useState(() => (hasUserToken() ? getStoredUser() : null));
   const [loginDialog, setLoginDialog] = useState(false);
+  //: Whether this tab holds the deployment API key (machine authority). It is a
+  //: separate credential from a user token and keeps the console unlocked.
+  const [apiKeyPresent, setApiKeyPresent] = useState(() => Boolean(getApiKey()));
+  //: Which form the lock screen should open: 'login' or 'register'.
+  const [authIntent, setAuthIntent] = useState('login');
 
-  const status = useApi(() => endpoints.status(), [authEpoch], { pollMs: 15000 });
-  const meta = useApi(() => endpoints.meta(), [authEpoch]);
   //: Public and unauthenticated on purpose: the console cannot decide which
   //: sign-in surface to draw from a 401 it has not yet received.
   const posture = useApi(() => endpoints.authPosture(), [authEpoch]);
+  const signedIn = Boolean(session && hasUserToken());
+  const postureReady = !posture.loading;
+  const postureFailed = Boolean(posture.error);
+  const apiKeyRequired = Boolean(posture.data?.api_key_required);
+  //: Locked until a credential is present. While locked the protected queries are
+  //: disabled, so a signed-out browser does not poll /api/status for 401s behind
+  //: the lock screen.
+  const credentialPresent = signedIn || apiKeyPresent;
+  const locked = credentialPresent
+    ? false
+    : postureReady
+      ? apiKeyRequired || postureFailed
+      : true;
+  const status = useApi(() => endpoints.status(), [authEpoch], {
+    pollMs: 15000,
+    enabled: !locked,
+  });
+  const meta = useApi(() => endpoints.meta(), [authEpoch], { enabled: !locked });
 
   const notify = useCallback((message, tone = 'info') => {
     logEvent(tone === 'error' ? 'error' : 'console', message);
@@ -252,10 +275,9 @@ export default function App() {
     notify._timer = window.setTimeout(() => setToast(null), 3600);
   }, []);
 
-  const authRequired = status.authRequired || meta.authRequired;
+  const authRequired = apiKeyRequired || status.authRequired || meta.authRequired;
   const authPosture = posture.data || meta.data?.auth || status.data?.security || {};
   const userLoginAvailable = Boolean(authPosture.user_login_available);
-  const signedIn = Boolean(session && hasUserToken());
 
   //: Two sign-in surfaces, never both: a deployment with user accounts gets the
   //: password form, one without gets the API-key prompt. Wait for the public
@@ -297,7 +319,10 @@ export default function App() {
     clearTokens();
     setSession(null);
     setAuthEpoch((value) => value + 1);
-    if (userLoginAvailable) setLoginDialog(true);
+    if (userLoginAvailable) {
+      setAuthIntent('login');
+      setLoginDialog(true);
+    }
     notify('Signed out');
   }, [notify, userLoginAvailable]);
 
@@ -319,9 +344,12 @@ export default function App() {
   const applyKey = async () => {
     if (!keyDraft.trim()) return;
     setApiKey(keyDraft.trim());
+    setApiKeyPresent(true);
     setKeyDialog(false);
     setKeyDraft('');
-    await Promise.all([status.refresh(), meta.refresh()]);
+    //: Flipping ``enabled`` re-runs the protected queries; refreshing the public
+    //: posture keeps the lock decision honest.
+    await posture.refresh();
     notify('API key applied for this session');
   };
 
@@ -332,7 +360,7 @@ export default function App() {
     notify,
     navigate,
     focus,
-    apiKeyPresent: !authRequired,
+    apiKeyPresent: apiKeyPresent || !authRequired,
   };
 
   const renderPage = () => {
@@ -379,6 +407,101 @@ export default function App() {
         return <Overview {...pageProps} />;
     }
   };
+
+  const toastNode = toast ? (
+    <div
+      //: Announced rather than only drawn: the toast is the sole confirmation
+      //: that a click did something, so a screen-reader user must hear it.
+      role="status"
+      aria-live="polite"
+      className="fixed bottom-4 right-4 z-50 px-3.5 py-2.5 rounded-xl bg-[#151924] border border-violet-500/40 shadow-xl text-xs text-zinc-100 flex items-center gap-2 max-w-sm"
+    >
+      <span className={`w-2 h-2 rounded-full ${toast.tone === 'warning' ? 'bg-amber-400' : toast.tone === 'error' ? 'bg-rose-400' : 'bg-violet-400'}`} />
+      <span>{toast.message}</span>
+    </div>
+  ) : null;
+
+  const loginNode = (
+    <LoginDialog
+      key={authIntent}
+      open={loginDialog}
+      initialMode={authIntent}
+      posture={authPosture}
+      onSignedIn={signIn}
+      onClose={() => setLoginDialog(false)}
+      onUseApiKey={() => {
+        setLoginDialog(false);
+        setKeyDialog(true);
+      }}
+      notify={notify}
+    />
+  );
+
+  const keyNode = (
+    <Modal open={keyDialog} title="API key required" onClose={() => setKeyDialog(false)}>
+      <div className="space-y-3">
+        <p>
+          This deployment requires <span className="font-mono">X-API-Key</span> authentication. The key is held only
+          in this browser tab&apos;s session storage and is sent with each request to the same origin.
+        </p>
+        <input
+          type="password"
+          value={keyDraft}
+          onChange={(event) => setKeyDraft(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') applyKey();
+          }}
+          placeholder="paste the API key"
+          className={inputClass}
+          autoFocus
+        />
+        <div className="flex justify-between gap-2">
+          <Button
+            variant="ghost"
+            onClick={() => {
+              clearApiKey();
+              setApiKeyPresent(false);
+              setKeyDialog(false);
+            }}
+          >
+            Clear stored key
+          </Button>
+          <Button variant="primary" onClick={applyKey}>
+            Use key
+          </Button>
+        </div>
+        <p className="text-[11px] text-muted">
+          Health and readiness probes stay public; every <span className="font-mono">/api</span> route does not.
+        </p>
+      </div>
+    </Modal>
+  );
+
+  //: The console is a lock screen until a credential exists. No data page mounts
+  //: behind it, and the protected queries stay disabled while it is shown.
+  if (locked) {
+    return (
+      <div className="min-h-screen bg-[#090A0F] text-zinc-100">
+        <LockScreen
+          posture={authPosture}
+          loading={posture.loading}
+          error={posture.error}
+          onSignIn={() => {
+            setAuthIntent('login');
+            setLoginDialog(true);
+          }}
+          onRegister={() => {
+            setAuthIntent('register');
+            setLoginDialog(true);
+          }}
+          onUseApiKey={() => setKeyDialog(true)}
+        />
+        {toastNode}
+        {loginNode}
+        {keyNode}
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#090A0F] text-zinc-100 flex flex-col">
@@ -498,7 +621,10 @@ ${accountsSummary(automation)}`}
           ) : userLoginAvailable ? (
             <button
               type="button"
-              onClick={() => setLoginDialog(true)}
+              onClick={() => {
+                setAuthIntent('login');
+                setLoginDialog(true);
+              }}
               className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-violet-600/20 hover:bg-violet-600/30 border border-violet-500/40 text-[11px] text-violet-200"
               title="Sign in with your own account instead of the deployment API key"
             >
@@ -640,72 +766,11 @@ ${accountsSummary(automation)}`}
         </main>
       </div>
 
-      {toast ? (
-        <div
-          //: Announced rather than only drawn: the toast is the sole confirmation
-          //: that a click did something, so a screen-reader user must hear it.
-          role="status"
-          aria-live="polite"
-          className="fixed bottom-4 right-4 z-50 px-3.5 py-2.5 rounded-xl bg-[#151924] border border-violet-500/40 shadow-xl text-xs text-zinc-100 flex items-center gap-2 max-w-sm"
-        >
-          <span className={`w-2 h-2 rounded-full ${toast.tone === 'warning' ? 'bg-amber-400' : toast.tone === 'error' ? 'bg-rose-400' : 'bg-violet-400'}`} />
-          <span>{toast.message}</span>
-        </div>
-      ) : null}
+      {toastNode}
 
-      <LoginDialog
-        open={loginDialog}
-        posture={authPosture}
-        onSignedIn={signIn}
-        onUseApiKey={() => {
-          //: A deployment that offers users still accepts the host key: a
-          //: script, or an operator on the machine itself, keeps working.
-          setLoginDialog(false);
-          setKeyDialog(true);
-        }}
-        notify={notify}
-      />
+      {loginNode}
 
-      <Modal
-        open={keyDialog}
-        title="API key required"
-        onClose={() => setKeyDialog(false)}
-      >
-        <div className="space-y-3">
-          <p>
-            This deployment requires <span className="font-mono">X-API-Key</span> authentication. The key is held only
-            in this browser tab&apos;s session storage and is sent with each request to the same origin.
-          </p>
-          <input
-            type="password"
-            value={keyDraft}
-            onChange={(event) => setKeyDraft(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter') applyKey();
-            }}
-            placeholder="paste the API key"
-            className={inputClass}
-            autoFocus
-          />
-          <div className="flex justify-between gap-2">
-            <Button
-              variant="ghost"
-              onClick={() => {
-                clearApiKey();
-                setKeyDialog(false);
-              }}
-            >
-              Clear stored key
-            </Button>
-            <Button variant="primary" onClick={applyKey}>
-              Use key
-            </Button>
-          </div>
-          <p className="text-[11px] text-muted">
-            Health and readiness probes stay public; every <span className="font-mono">/api</span> route does not.
-          </p>
-        </div>
-      </Modal>
+      {keyNode}
     </div>
   );
 }

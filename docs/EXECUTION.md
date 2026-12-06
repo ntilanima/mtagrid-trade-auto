@@ -507,11 +507,13 @@ money the broker reported (`profit + commission + swap`), filtered by the row's
    broker-side stop is hit, computed with the same `pip_value_per_lot` the sizer
    uses, and a position without a stop is flagged rather than counted as safe.
 
-A live scope is `available: false` with `reason: LIVE_TRADING_LOCKED` in this
-build. The panel states what would have to change — `EXECUTION_ENVIRONMENT=live`
-with the acknowledgement phrase, a live-capable adapter, and a code change,
-because the adapters refuse a live account — rather than showing zeros, which
-would claim a live account is flat.
+A live scope is `available: false` with `reason: LIVE_TRADING_LOCKED` while the
+AM-1 conjunction is incomplete. The panel states what would have to change —
+`EXECUTION_ENVIRONMENT=live` with the acknowledgement phrase, the account's
+recorded live authorisation and a released kill switch (and, for MT5,
+`MT5_BRIDGE_ALLOW_LIVE=true` on the Windows gateway) — rather than showing
+zeros, which would claim a live account is flat. An adapter refuses an account
+whose reported environment disagrees with the declaration, in both directions.
 
 ### A broker equity curve, recorded rather than reconstructed
 

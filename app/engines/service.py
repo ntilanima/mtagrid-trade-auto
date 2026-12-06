@@ -24,6 +24,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.db.database import SessionLocal
+from app.config import settings
 from app.db.models import TradingAccount, TradingEngineRecord
 from app.engines.state import (
     ALLOWED_TRANSITIONS,
@@ -60,9 +61,34 @@ class EngineService:
         session_factory: sessionmaker[Session] | None = None,
         *,
         owner: str | None = None,
+        owner_scope: str | None = None,
     ) -> None:
         self._db = session_factory or SessionLocal
         self.owner = owner or default_owner()
+        self.owner_scope = (
+            owner_scope or settings.owner_scope or "default"
+        ).strip().lower()
+
+    def _row(self, session: Session, engine_id: str) -> TradingEngineRecord:
+        """Fetch an engine only when its account belongs to this owner scope.
+
+        ``TradingAccount`` documents that a lookup outside the caller's scope
+        returns nothing; ``AccountService`` enforces that. Engine reads and
+        controls must enforce it too, or a shared database would let one
+        deployment list or stop another owner's engines.
+        """
+
+        row = session.get(TradingEngineRecord, engine_id)
+        if row is None:
+            raise EngineStateError(f"engine {engine_id!r} does not exist")
+        account = session.get(TradingAccount, row.account_id)
+        if (
+            account is None
+            or account.owner_scope != self.owner_scope
+            or account.is_deleted
+        ):
+            raise EngineStateError(f"engine {engine_id!r} does not exist")
+        return row
 
     # --- reads ---------------------------------------------------------
     def _public(
@@ -113,7 +139,7 @@ class EngineService:
     def get(self, engine_id: str) -> dict[str, Any]:
         session = self._db()
         try:
-            row = session.get(TradingEngineRecord, engine_id)
+            row = self._row(session, engine_id)
             if row is None:
                 raise EngineStateError(f"engine {engine_id!r} does not exist")
             account = session.get(TradingAccount, row.account_id)
@@ -124,6 +150,13 @@ class EngineService:
     def for_account(self, account_id: str) -> dict[str, Any] | None:
         session = self._db()
         try:
+            account = session.get(TradingAccount, account_id)
+            if (
+            account is None
+            or account.owner_scope != self.owner_scope
+            or account.is_deleted
+        ):
+                return None
             row = session.execute(
                 select(TradingEngineRecord).where(
                     TradingEngineRecord.account_id == account_id
@@ -131,7 +164,6 @@ class EngineService:
             ).scalars().first()
             if row is None:
                 return None
-            account = session.get(TradingAccount, row.account_id)
             return self._public(row, account)
         finally:
             session.close()
@@ -142,6 +174,10 @@ class EngineService:
             rows = session.execute(
                 select(TradingEngineRecord, TradingAccount)
                 .join(TradingAccount, TradingAccount.id == TradingEngineRecord.account_id)
+                .where(
+                    TradingAccount.owner_scope == self.owner_scope,
+                    TradingAccount.is_deleted.is_(False),
+                )
                 .order_by(TradingEngineRecord.state, TradingAccount.name)
             ).all()
             return [self._public(row, account) for row, account in rows]
@@ -152,7 +188,7 @@ class EngineService:
     def set_desired(self, engine_id: str, desired: str) -> None:
         session = self._db()
         try:
-            row = session.get(TradingEngineRecord, engine_id)
+            row = self._row(session, engine_id)
             if row is None:
                 raise EngineStateError(f"engine {engine_id!r} does not exist")
             row.desired_state = desired
@@ -176,7 +212,7 @@ class EngineService:
 
         session = self._db()
         try:
-            row = session.get(TradingEngineRecord, engine_id)
+            row = self._row(session, engine_id)
             if row is None:
                 raise EngineStateError(f"engine {engine_id!r} does not exist")
             if row.owner and row.owner != self.owner and is_active(row.state):
@@ -212,7 +248,7 @@ class EngineService:
             raise EngineTransitionError(f"unknown engine state {state!r}")
         session = self._db()
         try:
-            row = session.get(TradingEngineRecord, engine_id)
+            row = self._row(session, engine_id)
             if row is None:
                 raise EngineStateError(f"engine {engine_id!r} does not exist")
             current = (row.state or EngineState.STOPPED).upper()
@@ -252,7 +288,7 @@ class EngineService:
 
         session = self._db()
         try:
-            row = session.get(TradingEngineRecord, engine_id)
+            row = self._row(session, engine_id)
             if row is not None:
                 row.owner = ""
                 session.commit()
@@ -271,7 +307,7 @@ class EngineService:
     ) -> None:
         session = self._db()
         try:
-            row = session.get(TradingEngineRecord, engine_id)
+            row = self._row(session, engine_id)
             if row is None:
                 return
             now = _utc_now()
@@ -295,7 +331,7 @@ class EngineService:
             return
         session = self._db()
         try:
-            row = session.get(TradingEngineRecord, engine_id)
+            row = self._row(session, engine_id)
             if row is None:
                 return
             row.orders_submitted = int(row.orders_submitted or 0) + int(submitted)
@@ -309,7 +345,7 @@ class EngineService:
             return None
         session = self._db()
         try:
-            row = session.get(TradingEngineRecord, engine_id)
+            row = self._row(session, engine_id)
             if row is None:
                 return None
             peak = max(float(row.peak_equity or 0.0), float(equity))
@@ -322,7 +358,7 @@ class EngineService:
     def record_reconcile(self, engine_id: str, status: str) -> None:
         session = self._db()
         try:
-            row = session.get(TradingEngineRecord, engine_id)
+            row = self._row(session, engine_id)
             if row is None:
                 return
             row.reconcile_status = status[:240]
@@ -344,7 +380,11 @@ class EngineService:
         session = self._db()
         try:
             rows = session.execute(
-                select(TradingEngineRecord).where(
+                select(TradingEngineRecord)
+                .join(TradingAccount, TradingAccount.id == TradingEngineRecord.account_id)
+                .where(
+                    TradingAccount.owner_scope == self.owner_scope,
+                    TradingAccount.is_deleted.is_(False),
                     TradingEngineRecord.state.in_(list((
                         EngineState.STARTING,
                         EngineState.RUNNING,
@@ -396,6 +436,13 @@ class EngineService:
         try:
             row = session.get(TradingEngineRecord, engine_id)
             if row is None:
+                return
+            account = session.get(TradingAccount, row.account_id)
+            if (
+            account is None
+            or account.owner_scope != self.owner_scope
+            or account.is_deleted
+        ):
                 return
             row.state = state
             row.desired_state = state

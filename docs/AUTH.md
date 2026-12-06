@@ -156,6 +156,14 @@ The device fingerprint is a random label stored in `localStorage` so an operator
 can revoke **this browser** without rotating a key shared by every client. It is
 not a security factor and the server treats it as a name.
 
+**The console is a lock screen until a credential exists.** `/app` renders a
+public page (what the platform is, plus *Sign in*, *Create account* and *Use an
+API key*); the console shell and its pages do not mount behind it. `/api/status`
+and `/api/meta` are not polled while locked, so a signed-out tab produces no 401
+noise. Signing in — or applying the API key — reveals the shell; signing out
+returns to the lock screen. The lock screen is presentation only: the API still
+enforces every rule, and no control there can trade.
+
 ---
 
 ## 6. Lockout and enumeration
@@ -169,8 +177,9 @@ exist.
 
 ## 7. What is still missing
 
-* **No password self-service** — an operator resets a password from the CLI
-  (`--reset`), which also revokes every session.
+* **Password reset is Telegram-only.** Forgot-password and forgot-email are
+  delivered to the linked chat (§8.7). A deployment without a bot token, or an
+  account that is not linked, still needs an operator (`--reset`).
 * **No MFA.** The token is the only second factor. Telegram verifies an
   *account* once (M1b); it is not asked for on every login.
 * **No per-account authorisation.** A user sees every account in their
@@ -309,6 +318,37 @@ returns `422` without it. The number Telegram shares is compared with it:
 
 `phone` and `telegram_phone` are stored as digits and returned only masked, with
 `phone_verified: true` when they match (`migrations/versions/0020_user_phone.py`).
+
+### 8.7 Forgot password and forgot email
+
+Recovery uses the **linked Telegram chat**, because that is the verified second
+factor and there is no email/SMTP provider in the tree. It is available when
+`password_reset_available` is true (human login exists and a bot token is set);
+otherwise the routes answer `503 RECOVERY_UNAVAILABLE` and an operator resets the
+password from the CLI.
+
+| Method | Path | Body | Effect |
+|---|---|---|---|
+| `POST` | `/api/auth/password/forgot` | `{email}` | a **reset code** is sent to the chat linked to that account |
+| `POST` | `/api/auth/password/reset` | `{email, code, password}` | consumes the code, replaces the password, revokes every session |
+| `POST` | `/api/auth/email/recover` | `{phone}` | sends the **registered email** to the chat linked to that number |
+
+Design rules:
+
+* **Uniform answers.** `forgot` and `recover` return the same generic body whether
+  or not the address/number exists, is active or is linked, so they cannot be used
+  to enumerate accounts.
+* **A reset never logs you in.** It replaces the hash and revokes every session;
+  the person then signs in with the new password and a fresh Telegram login code.
+* **The password is validated first.** A too-short new password is refused
+  (`PASSWORD_REJECTED`) without consuming the reset code.
+* **Codes are purpose-scoped.** `password_reset` codes cannot be used as a login
+  or registration code, and issuing a new one invalidates the previous one.
+* **Email is only revealed to the chat.** `email/recover` sends the address to the
+  linked Telegram chat; it never returns it to the caller, so knowing a phone
+  number is not enough to learn the email.
+* **Unlinked accounts** cannot receive either message; an operator uses
+  `python scripts/create_user.py --email … --reset --ask`.
 
 `getUpdates` is read **only** to complete a link. It is not a command channel: a
 received message cannot place, close or resize an order, change a setting or

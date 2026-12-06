@@ -37,6 +37,7 @@ def test_the_auth_posture_route_is_public_and_says_nothing_personal(client):
         "registration_available",
         "telegram_verification_required",
         "telegram_login_required",
+        "password_reset_available",
         "roles",
         "note",
     }
@@ -91,3 +92,20 @@ def test_signing_in_never_becomes_a_way_to_enable_live_trading():
     dialog = (SRC / "components" / "LoginDialog.jsx").read_text(encoding="utf-8")
     assert "cannot enable" in dialog
     assert "LIVE_TRADING" not in dialog  # no flag is even named as reachable
+
+
+def test_the_console_is_a_lock_screen_until_a_credential_exists():
+    """The public page is the gate: no data page mounts before authentication."""
+
+    app = (SRC / "App.jsx").read_text(encoding="utf-8")
+    lock = SRC / "components" / "LockScreen.jsx"
+
+    assert lock.is_file(), "the lock screen is missing"
+    assert "LockScreen" in app
+    #: The shell is behind an explicit lock branch, and the protected queries are
+    #: disabled while it is shown (no 401 polling behind a signed-out screen).
+    assert "if (locked)" in app
+    assert "enabled: !locked" in app
+    #: The lock screen offers sign-in and account creation, never a trading action.
+    assert "onSignIn" in lock.read_text(encoding="utf-8")
+    assert "registration_available" in lock.read_text(encoding="utf-8")

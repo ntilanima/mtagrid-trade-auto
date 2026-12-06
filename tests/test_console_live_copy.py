@@ -31,6 +31,10 @@ STALE_CLAIMS = (
     "No live account is read or traded by this build",
     "Hard-locked by policy and by build capability",
     "No live account is read, connected or traded by this deployment",
+    "does not support live execution",
+    "adapters refuse a live account",
+    "live trading stays locked",
+    "live trading locked",
 )
 
 
@@ -62,6 +66,7 @@ def test_every_page_that_speaks_about_live_reads_the_servers_posture():
         "pages/Automation.jsx",
         "pages/settings/panels.jsx",
         "pages/settings/AccountRegistryPanel.jsx",
+        "components/SafetyPanel.jsx",
     }
     for relative in sorted(pages):
         text = (SRC / relative).read_text(encoding="utf-8")
@@ -118,3 +123,14 @@ def test_the_console_can_edit_an_account_without_retiring_it():
     assert "endpoints.updateAccount(" in panel
     # Identity fields stay fixed: the server refuses them and the form says so.
     assert "environment and broker are fixed" in panel
+
+
+def test_the_safety_strip_quotes_the_servers_live_notice():
+    """The strip must quote `/api/status.live_trading`, never assert a capability.
+
+    It used to say the build could not execute live at all, which was false from
+    AM-2 onward.  The text now comes from the server's ``notice``.
+    """
+
+    text = (SRC / "components" / "SafetyPanel.jsx").read_text(encoding="utf-8")
+    assert "live?.notice" in text

@@ -83,8 +83,10 @@ would create a second, unvalidated price path. MT5 bars belong in a
   reported by `token_status()`; an expired token fails closed instead of
   silently re-authenticating as another account. Tokens appear in no `repr`, log
   line, `health()` payload or API response.
-* **Environment identification:** `CTRADER_IS_DEMO` must be true. The adapter and
-  the configuration layer both refuse a live account, independently.
+* **Environment identification:** the cTrader host and `CTRADER_IS_DEMO` must
+  agree in both directions. `CTRADER_IS_DEMO=false` (a live account) is accepted
+  only with the AM-1 conjunction and `CTRADER_EXECUTION_SIMULATED=false`; the
+  adapter and the configuration layer check independently.
 * **Symbol mapping:** `CTRADER_SYMBOL_IDS` (`EURUSD=1,…`); an unmapped symbol is
   an explicit error, never a guess.
 * **Execution backend:** `SimulatedCTraderExecutionBackend` by default

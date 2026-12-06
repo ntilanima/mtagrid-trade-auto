@@ -154,8 +154,8 @@ export default function SafetyPanel({ status, error, loading, onRefresh }) {
 
       {liveAuthorised ? (
         <div className="mt-2.5 p-2.5 rounded-lg border border-rose-500/40 bg-rose-500/15 text-[11px] text-rose-100 font-semibold">
-          LIVE TRADING IS AUTHORISED by server configuration. This build does not support live execution and the
-          adapters refuse a live account — stop and review before continuing.
+          {live?.notice ||
+            'LIVE TRADING IS AUTHORISED by server configuration. Each account still needs its own recorded authorisation and a released kill switch.'}
         </div>
       ) : null}
     </Card>

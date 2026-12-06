@@ -83,6 +83,20 @@ class LinkStartRequest(BaseModel):
     password: str = Field(min_length=1, max_length=256)
 
 
+class ForgotPasswordRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=190)
+
+
+class ResetPasswordRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=190)
+    code: str = Field(min_length=4, max_length=12)
+    password: str = Field(min_length=12, max_length=256)
+
+
+class RecoverEmailRequest(BaseModel):
+    phone: str = Field(min_length=6, max_length=32)
+
+
 #: HTTP status per failure code.  A wrong password is 401, a disabled account is
 #: 403, a replay is 401 because the client must sign in again.
 _STATUS = {
@@ -125,6 +139,7 @@ _STATUS = {
     "PHONE_REQUIRED": 400,
     "PHONE_INVALID": 400,
     "PHONE_MISMATCH": 409,
+    "RECOVERY_UNAVAILABLE": 503,
 }
 
 
@@ -227,6 +242,38 @@ def telegram_link_status(token: str = Query(min_length=8, max_length=128)) -> di
         raise _http(exc) from exc
 
 
+@router.post("/password/forgot")
+def password_forgot(payload: ForgotPasswordRequest) -> dict:
+    """Send a reset code to the linked Telegram chat (uniform response)."""
+
+    try:
+        return _service().request_password_reset(payload.email)
+    except AuthError as exc:
+        raise _http(exc) from exc
+
+
+@router.post("/password/reset")
+def password_reset(payload: ResetPasswordRequest) -> dict:
+    """Consume the reset code, replace the password and revoke every session."""
+
+    try:
+        return _service().reset_password(
+            payload.email, payload.code, payload.password
+        )
+    except AuthError as exc:
+        raise _http(exc) from exc
+
+
+@router.post("/email/recover")
+def email_recover(payload: RecoverEmailRequest) -> dict:
+    """Send the registered email to the Telegram chat linked to that number."""
+
+    try:
+        return _service().recover_email(payload.phone)
+    except AuthError as exc:
+        raise _http(exc) from exc
+
+
 @router.post("/register", status_code=201)
 def register(payload: RegisterRequest) -> dict:
     """Create an account. Off unless the deployment allows self-registration.
@@ -287,6 +334,7 @@ def auth_status() -> dict[str, Any]:
             settings.telegram_verification_required
         ),
         "telegram_login_required": bool(settings.telegram_login_required),
+        "password_reset_available": bool(settings.password_reset_available),
         "roles": list(ROLES),
         "note": (
             "A user token carries identity and a role; it cannot enable live "

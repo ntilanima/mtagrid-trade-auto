@@ -133,3 +133,33 @@ def test_release_clears_the_owner_and_stops(clean_db):
     assert record["owner"] == ""
     assert record["state"] == EngineState.STOPPED
     assert record["desired_state"] == "STOPPED"
+
+
+def test_an_engine_is_invisible_outside_its_account_owner_scope(clean_db):
+    """The registry partitions by ``owner_scope``; engine reads must too.
+
+    ``AccountService`` already refuses a lookup outside the caller's scope, but
+    ``EngineService`` used to list and fetch every engine record.  A shared
+    database would then let one deployment read or stop another owner's engines.
+    """
+
+    engine = _engine(AccountService())
+    mine = EngineService(owner_scope="default")
+    other = EngineService(owner_scope="another-tenant")
+
+    # The owner still sees its own engine through every read path.
+    assert mine.get(engine["engine_id"])["engine_id"] == engine["engine_id"]
+    assert mine.for_account(engine["account_id"])["engine_id"] == engine["engine_id"]
+    assert [row["engine_id"] for row in mine.list()] == [engine["engine_id"]]
+
+    # Another owner sees nothing, and cannot claim it.
+    assert other.for_account(engine["account_id"]) is None
+    assert other.list() == []
+    with pytest.raises(EngineStateError):
+        other.get(engine["engine_id"])
+    with pytest.raises(EngineStateError):
+        other.claim(engine["engine_id"])
+
+    # ``release`` is silent by design; it must not touch the other owner's row.
+    other.release(engine["engine_id"])
+    assert mine.get(engine["engine_id"])["state"] == EngineState.STOPPED

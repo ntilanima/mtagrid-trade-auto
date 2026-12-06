@@ -46,7 +46,12 @@ class TelegramCodeSender:
         """The exact text that would be sent (kept small and scrubbable)."""
 
         minutes = max(1, int(self.config.auth_verification_code_ttl_seconds) // 60)
-        label = "verification" if purpose == "registration" else purpose
+        labels = {
+            "registration": "verification",
+            "login": "login",
+            "password_reset": "password reset",
+        }
+        label = labels.get(purpose, purpose.replace("_", " "))
         return scrub_text(
             f"[MtaaGrid Auto] Your {label} code is {code}. "
             f"It expires in {minutes} minute(s). Nobody will ever ask you for it. "
@@ -148,3 +153,29 @@ class TelegramCodeSender:
             )
             return False
         return True
+
+    def send_notice(self, chat_id: str, text: str) -> bool:
+        """Send one plain informational message (e.g. the registered email)."""
+
+        token = self.config.verification_bot_token
+        destination = (chat_id or "").strip()
+        if not token or not destination:
+            return False
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        try:
+            with httpx.Client(timeout=self._timeout) as client:
+                response = client.post(
+                    url,
+                    json={
+                        "chat_id": destination,
+                        "text": scrub_text(text),
+                        "disable_web_page_preview": True,
+                    },
+                )
+        except Exception as exc:  # delivery is best effort
+            logger.warning(
+                "Telegram notice failed",
+                extra={"event": "auth_notice_failed", "reason": type(exc).__name__},
+            )
+            return False
+        return response.status_code < 300

@@ -26,7 +26,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.auth.passwords import (
@@ -60,6 +60,7 @@ ROLE_RANK = {name: rank for rank, name in enumerate(ROLES)}
 VERIFICATION_PURPOSE = "registration"
 LOGIN_PURPOSE = "login"
 LINK_PURPOSE = "link"
+PASSWORD_RESET_PURPOSE = "password_reset"
 _CHAT_ID_PATTERN = re.compile(r"-?[0-9]{1,20}\Z")
 
 #: Telegram refuses concurrent long polls, and several browsers may poll the link
@@ -309,6 +310,14 @@ class AuthService:
                 code="TELEGRAM_NOT_CONFIGURED",
             )
 
+    def _require_recovery(self) -> None:
+        if not self.config.password_reset_available:
+            raise AuthError(
+                "account recovery is not available on this deployment; ask an "
+                "operator to reset the password",
+                code="RECOVERY_UNAVAILABLE",
+            )
+
     def register(
         self,
         email: str,
@@ -536,6 +545,147 @@ class AuthService:
             "expires_in": int(self.config.auth_verification_code_ttl_seconds),
             "retry_after": int(self.config.auth_verification_resend_seconds),
         }
+
+    # --- password / email recovery -------------------------------------
+    def request_password_reset(self, email: str) -> dict[str, Any]:
+        """Send a reset code to the linked Telegram chat.
+
+        The response is deliberately uniform: it says nothing about whether the
+        address exists, is active or is linked.
+        """
+
+        self._require_enabled()
+        self._require_recovery()
+        address = normalise_email(email)
+        generic = {
+            "requested": True,
+            "expires_in": int(self.config.auth_verification_code_ttl_seconds),
+            "retry_after": int(self.config.auth_verification_resend_seconds),
+        }
+        with self._session() as session:
+            user = session.execute(
+                select(User).where(
+                    User.owner_scope == (self.config.owner_scope or "default"),
+                    User.email == address,
+                )
+            ).scalar_one_or_none()
+            if user is None or not user.is_active or not user.telegram_chat_id:
+                return generic
+            now = _utcnow()
+            last = (
+                session.execute(
+                    select(AuthVerification)
+                    .where(
+                        AuthVerification.user_id == user.id,
+                        AuthVerification.purpose == PASSWORD_RESET_PURPOSE,
+                    )
+                    .order_by(AuthVerification.created_at.desc())
+                )
+                .scalars()
+                .first()
+            )
+            created = as_aware(last.created_at) if last is not None else None
+            if created is not None and (now - created).total_seconds() < int(
+                self.config.auth_verification_resend_seconds
+            ):
+                return generic
+            code = self._issue_code(session, user, purpose=PASSWORD_RESET_PURPOSE)
+            chat = user.telegram_chat_id
+            user_id = user.id
+            session.commit()
+        self._deliver(chat, code, purpose=PASSWORD_RESET_PURPOSE)
+        logger.info(
+            "password reset code requested",
+            extra={"event": "password_reset_requested", "user": user_id},
+        )
+        return generic
+
+    def reset_password(self, email: str, code: str, password: str) -> dict[str, Any]:
+        """Consume a reset code, replace the password and revoke every session."""
+
+        self._require_enabled()
+        self._require_recovery()
+        address = normalise_email(email)
+        supplied = (code or "").strip()
+        if not supplied:
+            raise AuthError("a reset code is required", code="VERIFICATION_REQUIRED")
+        try:
+            digest = hash_password(password)
+        except PasswordError as exc:
+            raise AuthError(str(exc), code="PASSWORD_REJECTED") from exc
+        with self._session() as session:
+            user = session.execute(
+                select(User).where(
+                    User.owner_scope == (self.config.owner_scope or "default"),
+                    User.email == address,
+                )
+            ).scalar_one_or_none()
+            if user is None:
+                _hash_code(supplied)
+                raise AuthError(
+                    "that reset code is not valid", code="VERIFICATION_INVALID"
+                )
+            if not user.is_active:
+                raise AuthError("this account is disabled", code="ACCOUNT_DISABLED")
+            self._consume_code(session, user, PASSWORD_RESET_PURPOSE, supplied)
+            user.password_hash = digest
+            user.failed_logins = 0
+            user.locked_until = None
+            revoked = self._revoke_all(session, user.id)
+            email_value = user.email
+            user_id = user.id
+            session.commit()
+        logger.info(
+            "password reset",
+            extra={"event": "password_reset", "user": user_id, "revoked": revoked},
+        )
+        return {"reset": True, "email": email_value, "sessions_revoked": revoked}
+
+    def recover_email(self, phone: str) -> dict[str, Any]:
+        """Send the registered email to the Telegram chat linked to that number.
+
+        The number identifies the account; the chat is the factor that proves the
+        person. The response is uniform, so it cannot be used to test whether a
+        number is registered.
+        """
+
+        self._require_enabled()
+        self._require_recovery()
+        digits = _normalise_phone(phone)
+        generic = {"requested": True}
+        with self._session() as session:
+            user = (
+                session.execute(
+                    select(User)
+                    .where(
+                        User.owner_scope == (self.config.owner_scope or "default"),
+                        or_(User.phone == digits, User.telegram_phone == digits),
+                    )
+                    .order_by(User.created_at)
+                )
+                .scalars()
+                .first()
+            )
+            if user is None or not user.is_active or not user.telegram_chat_id:
+                return generic
+            email_value = user.email
+            chat = user.telegram_chat_id
+            user_id = user.id
+        try:
+            self._sender.send_notice(
+                chat,
+                f"[MtaaGrid Auto] The email for this account is {email_value}.",
+            )
+        except Exception:  # delivery is best effort
+            logger.warning(
+                "email recovery notice failed",
+                extra={"event": "email_recovery_failed", "user": user_id},
+            )
+        logger.info(
+            "email recovery requested",
+            extra={"event": "email_recovery_requested", "user": user_id},
+        )
+        return generic
 
     # --- Telegram linking (no manual chat id) --------------------------
     def start_link(self, email: str, password: str) -> dict[str, Any]:

@@ -128,7 +128,8 @@ class Settings(BaseSettings):
         "/api/auth/login,/api/auth/refresh,/api/auth/register,"
         "/api/auth/verify-telegram,/api/auth/verification/resend,"
         "/api/auth/login/verify,/api/auth/telegram/link/start,"
-        "/api/auth/telegram/link/status"
+        "/api/auth/telegram/link/status,/api/auth/password/forgot,"
+        "/api/auth/password/reset,/api/auth/email/recover"
     )
     #: Per-client fixed-window rate limit.  ``0`` disables it (development);
     #: staging and production refuse to boot with it disabled.
@@ -1189,6 +1190,12 @@ class Settings(BaseSettings):
         """Self-registration is on *and* the resulting account could sign in."""
 
         return bool(self.auth_registration_enabled and self.user_login_available)
+
+    @property
+    def password_reset_available(self) -> bool:
+        """A reset code can be delivered: human login exists and a bot is set."""
+
+        return bool(self.user_login_available and self.verification_bot_token)
 
     @property
     def mt5_connector_ready(self) -> bool:
