@@ -116,12 +116,17 @@ class CTraderVerifier:
         self, account: Mapping[str, Any], credentials: Mapping[str, str]
     ) -> VerificationResult:
         environment = str(account.get("environment") or "").lower()
-        if environment == "live":
+        if environment == "live" and not self.config.live_trading_permitted:
+            # AM-2: the refusal is the *conjunction*, not the broker. Once the
+            # deployment permits live and this account is authorised, the
+            # read-only session is opened exactly like a demo one (a read places
+            # no order — Article 1.11).
             return _failure(
                 account,
                 "LIVE_ACCOUNT_LOCKED",
-                "Live cTrader accounts are locked in this build; verify with a demo "
-                "account and keep the live one registered but disabled.",
+                "A live cTrader account needs the AM-1 conjunction and its own "
+                "recorded authorisation before a session is opened: "
+                + "; ".join(self.config.live_blocking_reasons),
                 attempted=False,
             )
         try:
@@ -206,12 +211,17 @@ class MT5Verifier:
         self, account: Mapping[str, Any], credentials: Mapping[str, str]
     ) -> VerificationResult:
         environment = str(account.get("environment") or "").lower()
-        if environment == "live":
+        if environment == "live" and not self.config.live_trading_permitted:
+            # AM-2: the refusal is the conjunction, not the broker. A live read
+            # places no order, so once the deployment permits live it opens like
+            # a demo one (Article 1.11) — and the gateway still re-verifies the
+            # environment in both directions.
             return _failure(
                 account,
                 "LIVE_ACCOUNT_LOCKED",
-                "Live MT5 accounts are locked in this build; verify with a demo "
-                "account and keep the live one registered but disabled.",
+                "A live MT5 account needs the AM-1 conjunction and its own "
+                "recorded authorisation before a session is opened: "
+                + "; ".join(self.config.live_blocking_reasons),
                 attempted=False,
             )
         if not gateway_configured(self.config):
@@ -243,7 +253,10 @@ class MT5Verifier:
                 login=str(credentials["login"]),
                 password=str(credentials["password"]),
                 server=str(credentials["server"]),
-                environment="demo",
+                environment=environment or "demo",
+                # AM-2: a live declaration must also claim its authorisation;
+                # the gateway checks that claim against its own permission.
+                live_authorised=bool(account.get("live_trading_authorised")),
                 symbols=symbols or None,
             )
             raw = client.account(str(account.get("id") or ""))
@@ -270,7 +283,7 @@ class MT5Verifier:
             "account": self._mask(login),
             "account_id": login,
             "broker": "mt5",
-            "environment": "demo",
+            "environment": environment or "demo",
             "currency": raw.get("currency"),
             "balance": balance,
             "equity": equity,

@@ -16,6 +16,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from app.auth.service import ROLES, AuthError, AuthService
+from app.config import settings
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -123,6 +124,28 @@ def login(payload: LoginRequest) -> dict:
         return _service().login(payload.email, payload.password, device=device)
     except AuthError as exc:
         raise _http(exc) from exc
+
+
+@router.get("/status")
+def auth_status() -> dict[str, Any]:
+    """What a client may present. Public, and deliberately uninformative.
+
+    The console cannot draw the right sign-in surface from a 401: a deployment
+    with user accounts must be offered a password form, and one without must be
+    offered an API key. So it is told — three booleans about the deployment, and
+    nothing about any person, any address or any lockout.
+    """
+
+    return {
+        "api_key_required": bool(settings.auth_required),
+        "users_enabled": bool(settings.auth_users_enabled),
+        "user_login_available": bool(settings.user_login_available),
+        "roles": list(ROLES),
+        "note": (
+            "A user token carries identity and a role; it cannot enable live "
+            "trading, which is read from the process environment."
+        ),
+    }
 
 
 @router.post("/refresh")

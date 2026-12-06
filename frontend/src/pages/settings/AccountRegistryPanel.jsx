@@ -331,6 +331,14 @@ function AccountDetail({ account, options, onChanged, notify }) {
         ) : null}
       </Card>
 
+      <AccountEditForm
+        key={account.id}
+        account={account}
+        options={options}
+        onSaved={onChanged}
+        notify={notify}
+      />
+
       {account.environment === 'live' ? (
         <Card className="p-4 space-y-2">
           <div className="flex items-center gap-2">
@@ -339,9 +347,18 @@ function AccountDetail({ account, options, onChanged, notify }) {
           </div>
           <p className="text-[11px] text-zinc-400">
             State: <span className="font-mono">{account.live_authorisation_state}</span>. The acknowledgement is checked
-            server-side, and this deployment does not permit live activation
-            ({options?.live_trading_permitted_by_deployment ? 'it does' : 'LIVE_TRADING_ENABLED is false'}).
+            server-side. Activation needs this deployment to permit live trading:{' '}
+            {options?.live_trading_permitted_by_deployment
+              ? 'it does, so this request activates the account.'
+              : 'it does not, so this request is recorded without activating.'}
           </p>
+          {!options?.live_trading_permitted_by_deployment && (options?.live_blocking_reasons || []).length ? (
+            <ul className="text-[11px] font-mono text-amber-200/80 space-y-0.5 pl-4 list-disc">
+              {(options.live_blocking_reasons || []).map((reason) => (
+                <li key={reason}>{reason}</li>
+              ))}
+            </ul>
+          ) : null}
           <div className="flex flex-wrap items-center gap-2">
             <input
               className={`${inputClass} flex-1 min-w-[16rem] font-mono`}
@@ -366,7 +383,7 @@ function AccountDetail({ account, options, onChanged, notify }) {
 
       <RiskPanel account={account} notify={notify} onChanged={onChanged} />
 
-      <BrokerSessionPanel account={account} notify={notify} onChanged={onChanged} />
+      <BrokerSessionPanel account={account} options={options} notify={notify} onChanged={onChanged} />
 
       <Card className="p-4 space-y-2">
         <h3 className="text-sm font-semibold">Retire this account</h3>
@@ -391,6 +408,223 @@ function AccountDetail({ account, options, onChanged, notify }) {
         </div>
       </Card>
     </div>
+  );
+}
+
+
+/**
+ * Editing an account after it exists.
+ *
+ * The registry could create, verify, authorise and retire an account but never
+ * change one — so "point this account at another strategy" meant retiring it and
+ * creating a replacement, losing its history in the console. The PATCH route and
+ * its immutable-field rule already existed; this form is the missing surface.
+ *
+ * Broker and environment are part of the account's identity and are shown, not
+ * edited: the server refuses them (``IMMUTABLE_FIELD``) because a demo record
+ * silently becoming a live one is exactly the accident the constitution bans.
+ */
+function AccountEditForm({ account, options, onSaved, notify }) {
+  const [form, setForm] = useState(() => ({
+    name: account.name,
+    account_number: account.account_number || '',
+    currency: account.currency || 'USD',
+    leverage: account.leverage ?? 0,
+    strategy_key: account.strategy_key || '',
+    risk_profile: account.risk_profile || 'default',
+    symbols: (account.symbols || []).join(','),
+    timeframes: (account.timeframes || []).join(','),
+    execution_mode: account.execution_mode || 'disabled',
+    is_enabled: Boolean(account.is_enabled),
+  }));
+  const [busy, setBusy] = useState(false);
+  const [errors, setErrors] = useState({});
+  const [error, setError] = useState(null);
+
+  const set = (key, value) => setForm((prev) => ({ ...prev, [key]: value }));
+  const modes = (options?.execution_modes || ['disabled', 'paper']).filter((mode) =>
+    account.environment === 'demo' ? mode !== 'live' : mode !== 'demo'
+  );
+  const strategies = options?.strategies || [];
+
+  const submit = async () => {
+    const currentSymbols = (account.symbols || []).join(',');
+    const currentTimeframes = (account.timeframes || []).join(',');
+    const patch = {};
+    if (form.name.trim() !== account.name) patch.name = form.name.trim();
+    if (form.account_number.trim() !== (account.account_number || '')) {
+      patch.account_number = form.account_number.trim();
+    }
+    if (form.currency.toUpperCase() !== account.currency) {
+      patch.currency = form.currency.toUpperCase();
+    }
+    if (Number(form.leverage || 0) !== Number(account.leverage || 0)) {
+      patch.leverage = Number(form.leverage || 0);
+    }
+    if (form.strategy_key && form.strategy_key !== account.strategy_key) {
+      patch.strategy_key = form.strategy_key;
+    }
+    if (form.risk_profile.trim() !== account.risk_profile) {
+      patch.risk_profile = form.risk_profile.trim();
+    }
+    const symbols = splitList(form.symbols);
+    if (symbols.join(',') !== currentSymbols) patch.symbols = symbols;
+    const timeframes = splitList(form.timeframes);
+    if (timeframes.join(',') !== currentTimeframes) patch.timeframes = timeframes;
+    if (form.execution_mode !== account.execution_mode) {
+      patch.execution_mode = form.execution_mode;
+    }
+    if (Boolean(form.is_enabled) !== Boolean(account.is_enabled)) {
+      patch.is_enabled = Boolean(form.is_enabled);
+    }
+
+    if (!Object.keys(patch).length) {
+      notify('Nothing changed', 'warning');
+      return;
+    }
+
+    setBusy(true);
+    setErrors({});
+    setError(null);
+    try {
+      const updated = await endpoints.updateAccount(account.id, patch);
+      notify(
+        `Saved ${(updated.changed || Object.keys(patch)).join(', ') || Object.keys(patch).join(', ')}`
+      );
+      await onSaved();
+    } catch (err) {
+      if (err.errors?.length) {
+        const mapped = {};
+        err.errors.forEach((row) => {
+          mapped[String(row.field).split('.').pop()] = row.message;
+        });
+        setErrors(mapped);
+        notify(err.message || 'The change was rejected', 'warning');
+      } else {
+        setError(err);
+        notify(err.message || 'Could not update the account', 'error');
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Card className="p-4 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-sm font-semibold">Edit this account</h3>
+        <Badge variant="neutral">environment and broker are fixed</Badge>
+      </div>
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+        <Field label="Name" hint={errors.name}>
+          <input className={inputClass} value={form.name} onChange={(e) => set('name', e.target.value)} />
+        </Field>
+        <Field label="Broker account number" hint={errors.account_number}>
+          <input
+            className={`${inputClass} font-mono`}
+            value={form.account_number}
+            onChange={(e) => set('account_number', e.target.value)}
+            placeholder="stored masked"
+          />
+        </Field>
+        <Field label="Currency" hint={errors.currency}>
+          <input
+            className={`${inputClass} font-mono`}
+            maxLength={5}
+            value={form.currency}
+            onChange={(e) => set('currency', e.target.value.toUpperCase())}
+          />
+        </Field>
+        <Field label="Leverage" hint={errors.leverage || '0 = broker default'}>
+          <input
+            type="number"
+            min="0"
+            step="1"
+            className={`${inputClass} font-mono`}
+            value={form.leverage}
+            onChange={(e) => set('leverage', e.target.value)}
+          />
+        </Field>
+        <Field label="Strategy" hint={errors.strategy_key || 'registered strategies only'}>
+          <select
+            className={inputClass}
+            value={form.strategy_key}
+            onChange={(e) => set('strategy_key', e.target.value)}
+          >
+            {strategies.length === 0 ? <option value="">loading strategies…</option> : null}
+            {strategies.map((key) => (
+              <option key={key} value={key}>
+                {key}
+              </option>
+            ))}
+          </select>
+        </Field>
+        <Field label="Risk profile" hint={errors.risk_profile}>
+          <input
+            className={inputClass}
+            value={form.risk_profile}
+            onChange={(e) => set('risk_profile', e.target.value)}
+          />
+        </Field>
+        <Field label="Execution mode" hint={errors.execution_mode || 'what this engine may do'}>
+          <select
+            className={inputClass}
+            value={form.execution_mode}
+            onChange={(e) => set('execution_mode', e.target.value)}
+          >
+            {modes.map((mode) => (
+              <option key={mode} value={mode}>
+                {mode}
+              </option>
+            ))}
+          </select>
+        </Field>
+        <Field label="Enabled" hint="Disabling also sets the execution mode to disabled">
+          <label className="flex items-center gap-2 text-[11px] text-zinc-300">
+            <input
+              type="checkbox"
+              className="accent-violet-500"
+              checked={Boolean(form.is_enabled)}
+              onChange={(e) => set('is_enabled', e.target.checked)}
+            />
+            this account may be started
+          </label>
+        </Field>
+        <Field label="Symbols" hint={errors.symbols || 'comma separated'}>
+          <input
+            className={`${inputClass} font-mono`}
+            value={form.symbols}
+            onChange={(e) => set('symbols', e.target.value)}
+          />
+        </Field>
+        <Field label="Timeframes" hint={errors.timeframes || 'comma separated'}>
+          <input
+            className={`${inputClass} font-mono`}
+            value={form.timeframes}
+            onChange={(e) => set('timeframes', e.target.value)}
+          />
+        </Field>
+      </div>
+
+      {account.environment === 'live' ? (
+        <Callout tone="warning" title="A live execution mode needs two separate things">
+          This deployment&apos;s live conjunction <em>and</em> this account&apos;s own recorded authorisation. Choosing{' '}
+          <span className="font-mono">live</span> without them is refused by the server, and the refusal names the
+          condition that is missing.
+        </Callout>
+      ) : null}
+
+      <ErrorNote error={error} />
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="text-[11px] text-muted">
+          Only changed fields are sent, the server validates the result and every write is audited. Starting or
+          stopping the engine is a separate control: changing a strategy does not restart one.
+        </p>
+        <Button onClick={submit} disabled={busy}>
+          {busy ? 'Saving…' : 'Save changes'}
+        </Button>
+      </div>
+    </Card>
   );
 }
 
@@ -774,12 +1008,17 @@ function moneyOrDash(value, currency) {
 }
 
 /** The account's own broker session: OAuth, snapshot, symbols, reconcile. */
-function BrokerSessionPanel({ account, notify, onChanged }) {
+function BrokerSessionPanel({ account, options, notify, onChanged }) {
   const [busy, setBusy] = useState(null);
   const [error, setError] = useState(null);
   const [status, setStatus] = useState(null);
   const [link, setLink] = useState(null);
   const [code, setCode] = useState('');
+  //: A live account's first credential blob is written by the exchange itself,
+  //: so the risk acknowledgement has to travel with *this* call. Without it the
+  //: server answers LIVE_ACKNOWLEDGEMENT_REQUIRED and live onboarding stops at
+  //: the last step.
+  const [acknowledgeLive, setAcknowledgeLive] = useState(false);
   const [exchange, setExchange] = useState(null);
   const [snapshot, setSnapshot] = useState(null);
   const [discovery, setDiscovery] = useState(null);
@@ -820,12 +1059,22 @@ function BrokerSessionPanel({ account, notify, onChanged }) {
 
   const sendCode = async () => {
     if (!code.trim()) return;
+    if (account.environment === 'live' && !acknowledgeLive) {
+      notify('Tick the live risk acknowledgement before exchanging a live code', 'warning');
+      return;
+    }
     setBusy('exchange');
     setError(null);
     try {
-      const result = await endpoints.oauthExchange(account.id, code.trim(), true);
+      const result = await endpoints.oauthExchange(
+        account.id,
+        code.trim(),
+        true,
+        acknowledgeLive
+      );
       setExchange(result);
       setCode('');
+      setAcknowledgeLive(false);
       notify(
         result.verification?.verified
           ? 'Tokens stored and the session verified'
@@ -903,10 +1152,42 @@ function BrokerSessionPanel({ account, notify, onChanged }) {
       </p>
 
       {account.broker === 'mt5' ? (
-        <Callout tone="info" title="Read through the Windows gateway">
-          This account is read by the MT5 gateway, which runs one terminal process per account. If the server says
-          <span className="font-mono"> MT5_GATEWAY_NOT_CONFIGURED</span>, set <span className="font-mono">MT5_BRIDGE_URL</span> and
-          <span className="font-mono"> MT5_BRIDGE_TOKEN</span> to the gateway first. Live MT5 accounts are refused.
+        <Callout
+          tone={
+            account.environment === 'live' && !options?.live_trading_permitted_by_deployment
+              ? 'warning'
+              : 'info'
+          }
+          title="Read through the Windows gateway"
+        >
+          <p>
+            This account is read by the MT5 gateway, which runs one terminal process per account. If the server says{' '}
+            <span className="font-mono">MT5_GATEWAY_NOT_CONFIGURED</span>, set{' '}
+            <span className="font-mono">MT5_BRIDGE_URL</span> and{' '}
+            <span className="font-mono">MT5_BRIDGE_TOKEN</span> to the gateway first.
+          </p>
+          {account.environment === 'live' ? (
+            <p className="mt-1">
+              A live session needs four things together:{' '}
+              <span className="font-mono">MT5_LIVE_TRADING_ENABLED</span>, this deployment&apos;s live conjunction,{' '}
+              <span className="font-mono">MT5_BRIDGE_ALLOW_LIVE=true</span> on the Windows host, and a recorded
+              authorisation for <em>this</em> account.{' '}
+              {options?.live_trading_permitted_by_deployment
+                ? 'This deployment permits live trading; the account-level items above still decide it.'
+                : 'This deployment does not permit live trading yet, so the session is refused by policy rather than by the gateway.'}
+            </p>
+          ) : (
+            <p className="mt-1">A demo session opens without any of the live switches.</p>
+          )}
+          {account.environment === 'live' &&
+          !options?.live_trading_permitted_by_deployment &&
+          (options?.live_blocking_reasons || []).length ? (
+            <ul className="mt-1 pl-4 list-disc font-mono">
+              {(options.live_blocking_reasons || []).map((reason) => (
+                <li key={reason}>{reason}</li>
+              ))}
+            </ul>
+          ) : null}
         </Callout>
       ) : null}
 
@@ -1001,10 +1282,32 @@ function BrokerSessionPanel({ account, notify, onChanged }) {
                   onChange={(event) => setCode(event.target.value)}
                   placeholder="paste the authorisation code"
                 />
-                <Button onClick={sendCode} disabled={busy === 'exchange' || !code.trim()}>
+                <Button
+                  onClick={sendCode}
+                  disabled={
+                    busy === 'exchange' ||
+                    !code.trim() ||
+                    (account.environment === 'live' && !acknowledgeLive)
+                  }
+                >
                   {busy === 'exchange' ? 'Exchanging…' : 'Exchange code'}
                 </Button>
               </div>
+              {account.environment === 'live' ? (
+                <label className="flex items-start gap-2 text-[11px] text-amber-200/90">
+                  <input
+                    type="checkbox"
+                    className="mt-0.5 accent-violet-500"
+                    checked={acknowledgeLive}
+                    onChange={(event) => setAcknowledgeLive(event.target.checked)}
+                  />
+                  <span>
+                    I understand this exchange stores live-account credentials. It is a risk acknowledgement, not
+                    execution authorisation — the account still needs its own recorded authorisation and this
+                    deployment&apos;s live conjunction before any order can exist.
+                  </span>
+                </label>
+              ) : null}
             </div>
           ) : null}
 
@@ -1240,9 +1543,10 @@ export default function AccountRegistryPanel({ notify }) {
       </Card>
 
       <Callout tone="info" title="What this registry does and does not do">
-        Accounts and their scoped configuration are real and durable. A per-account broker session is M2 (cTrader) and M3
-        (MT5) work: until then the server stores credentials encrypted, reports them as present, and refuses to claim a
-        balance it has not read.
+        Accounts and their scoped configuration are real and durable. A per-account broker session opens with that
+        account's own encrypted credentials, reads only (snapshot, positions, deals, symbols) and can never send an
+        order. Live accounts are refused here unless this deployment permits live trading <em>and</em> the account
+        itself has been authorised above.
       </Callout>
 
       <ErrorNote error={accounts.error || options.error || connections.error} onRetry={refreshAll} />

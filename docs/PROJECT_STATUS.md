@@ -1,9 +1,9 @@
-# Project status — M1 to M7
+# Project status — M1 to M8
 
 One page that answers three questions: what is built, what has been proven, and
 what is still waiting on a human with a broker account.
 
-Generated at the end of M7. Every claim below names the command or test that
+Generated at the end of M8. Every claim below names the command or test that
 supports it; nothing here is asserted from memory.
 
 ---
@@ -19,6 +19,9 @@ supports it; nothing here is asserted from memory.
 | **M5** | Risk from broker facts: broker-grid sizing, notional exposure caps, durable per-account trading day, seven protective policies, account-scoped halt and release | `3afc0e2` |
 | **M6** | Trading Command Centre: one durable snapshot, ledger analytics with unknowns excluded, notification events with a no-send preview, console snapshot page | this release |
 | **M7** | Production deployment: process-per-engine isolation, shared readiness report, systemd and Compose gated on preflight, recovery and authorisation drills, orchestration soak | this release |
+| **M8** | Live enablement (AM-1): live trading, MT5 live and cTrader live become reachable behind a ten-condition conjunction, a production gate, a per-account authorisation and environment-match enforcement — with no HTTP order route and no funding path. `tests/test_live_enablement.py` plus the amended constitution | this release |
+| **M9** | Broker enablement (AM-2): MT5 **on** and cTrader **on**. The four adapter-level demo-only refusals are removed, a live MT5 session is carried by the Windows gateway behind its own `MT5_BRIDGE_ALLOW_LIVE`, `TRADING_MODE=live` becomes representable only while the conjunction holds, and the cTrader read/autotrade path works live. `tests/test_live_brokers.py` plus the AM-2 amendment | this release |
+| **M10** | Console parity (Article 6.5): engine fleet page + `POST /api/engines/bulk`, account editing, user sign-in behind `AUTH_USERS_ENABLED` (`GET /api/auth/status`), the cTrader live acknowledgement on the exchange, and live posture reported from `/api/status` instead of restated. `tests/test_console_live_copy.py`, `tests/test_console_auth.py`, `tests/test_engines_api.py` | this release |
 
 Each milestone followed the constitution: migrations run, tests pass, documentation
 is updated, and the security implications are reviewed (`docs/CONSTITUTION.md`).
@@ -31,7 +34,7 @@ is updated, and the security implications are reviewed (`docs/CONSTITUTION.md`).
 .venv/bin/python -m pytest -q                      # the whole suite
 .venv/bin/python scripts/preflight.py              # deployment readiness
 .venv/bin/python scripts/drill_recovery.py         # restarts cannot re-arm trading
-.venv/bin/python scripts/verify_authorisation.py   # live trading is refused everywhere
+.venv/bin/python scripts/verify_authorisation.py   # live is conditioned, and the gate closes
 .venv/bin/python scripts/soak_demo.py --engines 4 --seconds 30
 cd frontend && npm run build                       # the console compiles
 ```

@@ -1,10 +1,10 @@
 /**
- * Settings centre — 12 tabs.
+ * Settings centre — 15 tabs.
  *
- * Seven tabs are generated from the backend schema; five report state the
- * deployment owns (brokers, accounts, trading mode, execution permissions,
- * audit). Nothing here can enable execution, and every save is validated and
- * audited server-side.
+ * Seven tabs are generated from the backend schema; the rest report state the
+ * deployment owns (brokers, accounts, the account registry, the scoped
+ * configuration registry, trading mode, security and audit). Nothing here can
+ * enable execution, and every save is validated and audited server-side.
  */
 import { useCallback, useMemo, useState } from 'react';
 import { RefreshCw, ShieldCheck } from 'lucide-react';
@@ -146,7 +146,7 @@ export default function SettingsCentre({ status, meta, notify, navigate, onDirty
         ) : active.id === 'brokers' ? (
           <BrokersPanel document={document} notify={notify} />
         ) : active.id === 'accounts' ? (
-          <AccountsPanel notify={notify} navigate={navigate} />
+          <AccountsPanel notify={notify} navigate={navigate} status={status} />
         ) : active.id === 'account-registry' ? (
           <AccountRegistryPanel notify={notify} />
         ) : active.id === 'config-registry' ? (
@@ -308,6 +308,21 @@ function RestrictionsExtra({ document, status, navigate }) {
             {status?.kill_switch?.halted ? 'ENGAGED' : 'RELEASED'}
           </Badge>
         </div>
+        {/* The second kill switch. It was absent from this matrix, so the tab answered
+            "can this deployment trade?" with RELEASED while every order was refused. */}
+        <div className="flex items-center justify-between p-2 rounded bg-[#0B0D12] border border-[#1E2230] text-[11px]">
+          <span className="text-zinc-300">Order submission (runtime pause)</span>
+          <Badge variant={status?.restrictions?.paused ? 'danger' : 'success'}>
+            {status?.restrictions?.paused ? 'PAUSED' : 'OPEN'}
+          </Badge>
+        </div>
+        {status?.restrictions?.paused ? (
+          <p className="text-[11px] text-rose-300/90">
+            {status.restrictions.note ||
+              'Order submission is paused by the runtime settings: the engine refuses with EXECUTION_PAUSED.'}{' '}
+            Clear it with <span className="font-mono">Pause order submission</span> below.
+          </p>
+        ) : null}
         <div className="flex items-center justify-between p-2 rounded bg-[#0B0D12] border border-[#1E2230] text-[11px]">
           <span className="text-zinc-300">Data freshness</span>
           <Badge variant={status?.market_data?.fresh || status?.market_data?.synthetic ? 'success' : 'warning'}>

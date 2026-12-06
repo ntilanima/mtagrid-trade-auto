@@ -12,10 +12,13 @@ class FakeSupervisor:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, dict]] = []
         self.raise_on: dict[str, Exception] = {}
+        #: Per-engine failures, so a bulk call can be half-accepted.
+        self.raise_for: dict[str, Exception] = {}
+        self.engines: list[dict] = []
 
     def _record(self, action: str, engine_id: str, **payload):
         self.calls.append((action, engine_id, payload))
-        error = self.raise_on.get(action)
+        error = self.raise_for.get(engine_id) or self.raise_on.get(action)
         if error is not None:
             raise error
         return {"engine_id": engine_id, "state": "RUNNING", "action": action}
@@ -24,7 +27,13 @@ class FakeSupervisor:
         return False
 
     def status(self):
-        return {"engines": [], "running": 0, "errors": 0, "stale": 0, "owner": "test:1"}
+        return {
+            "engines": self.engines,
+            "running": 0,
+            "errors": 0,
+            "stale": 0,
+            "owner": "test:1",
+        }
 
     def start_engine(self, engine_id):
         return self._record("start", engine_id)
@@ -121,3 +130,88 @@ def test_engine_routes_never_use_a_forbidden_segment(client):
     for path in engine_paths:
         lowered = path.lower()
         assert not any(token in lowered for token in forbidden), path
+
+
+# --- bulk control (the fleet surface) ---------------------------------------
+
+
+def _fake_engine(account_id: str, name: str | None = None) -> dict:
+    return {
+        "engine_id": f"eng-{account_id}",
+        "account_id": account_id,
+        "account": {"name": name or f"Account {account_id}"},
+        "state": "STOPPED",
+    }
+
+
+def test_bulk_control_attempts_every_registered_engine(client, fake_supervisor):
+    fake_supervisor.engines = [_fake_engine("a"), _fake_engine("b")]
+
+    response = client.post("/api/engines/bulk", json={"action": "start"})
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["requested"] == 2
+    assert [row["engine_id"] for row in body["accepted"]] == ["eng-a", "eng-b"]
+    assert body["refused"] == []
+    assert [call[:2] for call in fake_supervisor.calls] == [
+        ("start", "eng-a"),
+        ("start", "eng-b"),
+    ]
+
+
+def test_one_refusal_does_not_stop_the_other_engines(client, fake_supervisor):
+    fake_supervisor.engines = [_fake_engine("a"), _fake_engine("b")]
+    fake_supervisor.raise_for["eng-a"] = SupervisorError(
+        "the account's execution mode is disabled", code="ENGINE_DISABLED"
+    )
+
+    body = client.post("/api/engines/bulk", json={"action": "start"}).json()
+
+    assert [row["engine_id"] for row in body["accepted"]] == ["eng-b"]
+    assert body["refused"] == [
+        {
+            "engine_id": "eng-a",
+            "account": "Account a",
+            "code": "ENGINE_DISABLED",
+            "message": "the account's execution mode is disabled",
+        }
+    ]
+
+
+def test_bulk_control_can_be_narrowed_to_chosen_accounts(client, fake_supervisor):
+    fake_supervisor.engines = [_fake_engine("a"), _fake_engine("b")]
+
+    body = client.post(
+        "/api/engines/bulk", json={"action": "start", "account_ids": ["b"]}
+    ).json()
+
+    assert body["requested"] == 1
+    assert body["scope"] == ["b"]
+    assert fake_supervisor.calls[0][:2] == ("start", "eng-b")
+
+
+def test_bulk_stop_carries_the_operator_reason(client, fake_supervisor):
+    fake_supervisor.engines = [_fake_engine("a")]
+
+    client.post("/api/engines/bulk", json={"action": "stop", "reason": "close of day"})
+
+    assert fake_supervisor.calls[-1][2]["reason"] == "close of day"
+
+
+def test_an_unknown_bulk_action_is_refused_before_anything_runs(client, fake_supervisor):
+    fake_supervisor.engines = [_fake_engine("a")]
+
+    response = client.post("/api/engines/bulk", json={"action": "liquidate"})
+
+    assert response.status_code == 422
+    assert fake_supervisor.calls == []
+
+
+def test_bulk_control_never_invents_engines(client, fake_supervisor):
+    body = client.post("/api/engines/bulk", json={"action": "start"}).json()
+
+    assert body["requested"] == 0
+    assert body["accepted"] == []
+    assert body["refused"] == []
+    assert fake_supervisor.calls == []

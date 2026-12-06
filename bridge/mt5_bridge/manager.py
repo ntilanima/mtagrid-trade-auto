@@ -6,8 +6,10 @@ Rules this manager enforces, in order:
    the same login returns the running session; a *different* login is refused
    with ``SESSION_CONFLICT``.  An account's identity never changes underneath
    its worker.
-2. **Demo only.** The request layer refuses a live environment before a process
-   exists; the terminal re-verifies the account on every trade.
+2. **One environment, proved twice.**  A live environment is refused here unless
+   ``MT5_BRIDGE_ALLOW_LIVE`` is set on this host and the request claims an
+   authorisation; the terminal then re-verifies that the account it is logged
+   into really is the environment it was asked for, on every trade.
 3. **A cap.** ``MT5_BRIDGE_MAX_SESSIONS`` bounds the number of processes.
 4. **Containment.** A worker that dies or hangs is marked ``ERROR`` and stopped;
    it is never silently replaced by a session for another account.

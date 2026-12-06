@@ -119,10 +119,16 @@ def parse_trader(
     assets: dict[int, dict],
     *,
     expected_account_id: int | None = None,
+    environment: str = "demo",
 ) -> dict:
     """Turn a ``ProtoOATraderRes`` into a dashboard-safe account snapshot.
 
     Missing money metadata is reported as unavailable.  It is never guessed.
+
+    ``environment`` is the environment the *deployment declared* for this
+    session. The broker's own ``isLive`` must agree with it in both directions:
+    a live account behind a demo declaration and a demo account behind a live
+    one are both refused (Constitution AM-1 §1.5).
     """
 
     trader = _trader_row(payload)
@@ -137,9 +143,14 @@ def parse_trader(
         raise CTraderProtocolError(
             "cTrader answered for a different account than the one authenticated"
         )
-    if bool(trader.get("isLive", False)):
+    declared = (environment or "").strip().lower()
+    if declared not in ("demo", "live"):
+        raise CTraderNotAuthorised(f"unknown cTrader environment {environment!r}")
+    is_live = bool(trader.get("isLive", False))
+    if is_live != (declared == "live"):
         raise CTraderNotAuthorised(
-            "cTrader reported a live account; this integration is demo-only"
+            f"cTrader reported isLive={is_live} for a {declared} account; the "
+            "broker and the deployment disagree about the environment"
         )
 
     money_digits = normalise_money_digits(trader.get("moneyDigits"))
@@ -207,8 +218,8 @@ def parse_trader(
         "broker": broker,
         "account": mask_account_id(account_id),
         "account_type": str(trader.get("accountType") or ""),
-        "environment": "demo",
-        "is_demo": True,
+        "environment": declared,
+        "is_demo": declared == "demo",
         "currency": currency,
         "balance": balance,
         "equity": equity,
@@ -239,13 +250,23 @@ class CTraderAccountTransport(CTraderWebSocketTransport):
         backoff_max: float = 8.0,
     ) -> None:
         cfg = config or settings
-        if not cfg.ctrader_is_demo:
+        # AM-1: the deployment declares the environment; a live declaration is
+        # only reachable through the full conjunction, and the host must agree
+        # with it (checked at validation and again here, fail closed).
+        if not cfg.ctrader_is_demo and not cfg.live_trading_permitted:
             raise CTraderNotAuthorised(
-                "CTRADER_IS_DEMO must be true; live cTrader accounts are not supported"
+                "a live cTrader session needs the full live conjunction: "
+                + "; ".join(cfg.live_blocking_reasons)
             )
-        if is_live_host(cfg.ctrader_host):
+        if not cfg.ctrader_is_demo and not is_live_host(cfg.ctrader_host):
             raise CTraderNotAuthorised(
-                "the configured cTrader host looks live; this integration is demo-only"
+                "CTRADER_IS_DEMO=false requires a live cTrader host; "
+                f"CTRADER_HOST={cfg.ctrader_host!r} looks like a demo proxy"
+            )
+        if cfg.ctrader_is_demo and is_live_host(cfg.ctrader_host):
+            raise CTraderNotAuthorised(
+                "CTRADER_IS_DEMO=true cannot use a live cTrader host; "
+                f"CTRADER_HOST={cfg.ctrader_host!r}"
             )
         super().__init__(
             cfg,
@@ -301,6 +322,7 @@ class CTraderAccountTransport(CTraderWebSocketTransport):
             trader_message.payload,
             asset_map(asset_message.payload),
             expected_account_id=self.account_id,
+            environment="demo" if self.config.ctrader_is_demo else "live",
         )
         snapshot["authentication"] = {
             "application": bool(self.application_authenticated),
@@ -331,15 +353,23 @@ def _gate(config: Settings) -> dict | None:
             "code": "TRANSPORT_DISABLED",
             "message": "CTRADER_TRANSPORT_ENABLED must be true to open the read-only session",
         }
-    if not config.ctrader_is_demo:
+    if not config.ctrader_is_demo and not config.live_trading_permitted:
         return {
-            "code": "DEMO_REQUIRED",
-            "message": "CTRADER_IS_DEMO must be true; live accounts are not supported",
+            "code": "LIVE_ACCOUNT_LOCKED",
+            "message": (
+                "a live cTrader account needs the full live conjunction: "
+                + "; ".join(config.live_blocking_reasons)
+            ),
         }
-    if is_live_host(config.ctrader_host):
+    declared_live = not config.ctrader_is_demo
+    if declared_live != is_live_host(config.ctrader_host):
         return {
-            "code": "LIVE_HOST",
-            "message": "the configured cTrader host looks live; this integration is demo-only",
+            "code": "HOST_ENVIRONMENT_MISMATCH",
+            "message": (
+                f"CTRADER_HOST={config.ctrader_host!r} does not match "
+                f"CTRADER_IS_DEMO={config.ctrader_is_demo}: the host and the "
+                "declared environment must agree"
+            ),
         }
     return None
 

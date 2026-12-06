@@ -44,7 +44,8 @@ class ExecutionAuthorisation:
     Seven controls are resolved independently so that no single flag can
     authorize a real order:
 
-    1. ``trading_mode`` — research/paper only (enforced by ``Settings``);
+    1. ``trading_mode`` — research/paper/live, and ``live`` only while the
+       conjunction holds (enforced by ``Settings``);
     2. ``global_execution_enabled`` — the legacy research switch, pinned false;
     3. ``layer_enabled`` — ``EXECUTION_LAYER_ENABLED``;
     4. ``environment`` — demo or live broker environment;
@@ -66,6 +67,9 @@ class ExecutionAuthorisation:
     global_execution_enabled: bool = False
     mt5_simulated: bool = True
     ctrader_simulated: bool = True
+    #: The deployment's AM-1 conjunction (`Settings.live_trading_permitted`).
+    #: Consumed here rather than re-derived: one implementation, one truth.
+    live_permitted: bool = False
 
     @property
     def demo_allowed(self) -> bool:
@@ -75,18 +79,26 @@ class ExecutionAuthorisation:
 
     @property
     def live_allowed(self) -> bool:
-        """Live orders need the layer switch, live environment and the phrase."""
+        """Live orders need the deployment conjunction *and* the layer gates.
+
+        Both halves are checked: the deployment's ten conditions
+        (`live_permitted`) and this layer's own environment/acknowledgement
+        state. A caller cannot satisfy one and skip the other.
+        """
 
         return (
             self.layer_enabled
             and not self.global_execution_enabled
+            and self.live_permitted
             and self.environment is Environment.LIVE
             and self.acknowledgement_ok
         )
 
     @property
     def broker_order_capable(self) -> bool:
-        return self.demo_allowed
+        """True when this deployment may reach a broker order book at all."""
+
+        return bool(self.demo_allowed or self.live_allowed)
 
     @property
     def simulated_only(self) -> bool:
@@ -99,6 +111,10 @@ class ExecutionAuthorisation:
 
         cTrader has its own orders-scope approval, so it stays refused even when
         the layer is on and MT5 is permitted.  An unknown broker is refused.
+
+        AM-2: a **live** cTrader account is permitted once the live half of the
+        conjunction is satisfied (``live_allowed``); it is no longer excluded by
+        ``ctrader_is_demo`` alone.  A demo account still needs the demo half.
         """
 
         name = (broker or "").strip().lower()
@@ -109,10 +125,11 @@ class ExecutionAuthorisation:
         if name == "ctrader":
             # An orders-scope approval alone is not enough: market-data or
             # account-monitoring configuration must never imply execution.
+            environment_ok = self.ctrader_is_demo or self.live_allowed
             return bool(
                 self.ctrader_execution_enabled
                 and self.ctrader_api_approved
-                and self.ctrader_is_demo
+                and environment_ok
                 and (self.ctrader_simulated or self.ctrader_credentials_present)
             )
         return False
@@ -128,8 +145,8 @@ class ExecutionAuthorisation:
                 return "CTRADER_EXECUTION_DISABLED"
             if not self.ctrader_api_approved:
                 return "CTRADER_API_NOT_APPROVED"
-            if not self.ctrader_is_demo:
-                return "CTRADER_DEMO_REQUIRED"
+            if not self.ctrader_is_demo and not self.live_allowed:
+                return "CTRADER_LIVE_NOT_PERMITTED"
             if not self.ctrader_simulated and not self.ctrader_credentials_present:
                 return "CTRADER_CREDENTIALS_MISSING"
         if name not in ("mt5", "ctrader"):
@@ -153,9 +170,12 @@ class ExecutionAuthorisation:
             return
         if mode is ExecutionMode.LIVE:
             raise LiveTradingRefused(
-                "Live trading is locked. It needs EXECUTION_LAYER_ENABLED=true, "
-                "EXECUTION_ENVIRONMENT=live and LIVE_TRADING_ACKNOWLEDGEMENT to be "
-                "exactly the documented phrase.",
+                "Live trading is not permitted. It needs every AM-1 condition: "
+                "APP_ENV in staging/production, LIVE_TRADING_ENABLED, "
+                "EXECUTION_LAYER_ENABLED, EXECUTION_ENVIRONMENT=live and "
+                "LIVE_TRADING_ACKNOWLEDGEMENT equal to the documented phrase, "
+                "with an authenticated API — plus a live-authorised account and "
+                "a released kill switch.",
             )
         raise ExecutionDisabled(
             "The execution layer is disabled. Set EXECUTION_LAYER_ENABLED=true only "
@@ -191,6 +211,7 @@ class ExecutionAuthorisation:
             "routing": self.routing.value,
             "dual_execution": self.dual_execution,
             "live_allowed": self.live_allowed,
+            "live_permitted": self.live_permitted,
             "demo_allowed": self.demo_allowed,
             "permits_orders": self.permits(mode),
             "ctrader_execution_enabled": self.ctrader_execution_enabled,
@@ -239,4 +260,5 @@ class ExecutionAuthorisation:
             global_execution_enabled=bool(cfg.execution_enabled),
             mt5_simulated=bool(cfg.mt5_simulated),
             ctrader_simulated=bool(cfg.ctrader_execution_simulated),
+            live_permitted=bool(cfg.live_trading_permitted),
         )

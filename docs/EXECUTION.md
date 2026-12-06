@@ -1,9 +1,29 @@
 # Execution layer (MT5 + cTrader), gated
 
+> **Amended by M9 / AM-2 (2026-12-06).** AM-1 made live trading *representable*;
+> AM-2 removed the four adapter-level refusals that made it *unreachable* (the
+> Windows gateway, the MT5 connector, the cTrader read-only provider and the
+> live autotrader). MT5 and cTrader are now first-class in **demo and live**.
+> What gates real money is unchanged: the ten-condition conjunction in
+> `Settings.live_trading_permitted`, the production gate, the per-broker
+> transport switches, the Windows gateway's own `MT5_BRIDGE_ALLOW_LIVE`, and a
+> per-account authorisation recorded with an actor and a timestamp. Read
+> `docs/CONSTITUTION.md` Article 1 (AM-1, AM-2) and `docs/M9_PLAN.md`.
+>
+> **Amended by M8 / AM-1 (2026-12-06).** This document was written when the
+> layer was *demo-only in code*. Since AM-1 a live path exists, gated by the
+> ten-condition conjunction in `Settings.live_trading_permitted`, by a
+> per-account live authorisation and by a released kill switch. The demo rules
+> below still hold for a demo deployment — which remains the default — but any
+> sentence that says "live is impossible" or "demo-only for ever" has been
+> superseded. Unchanged: no HTTP order route, no funding, and
+> `EXECUTION_ENABLED` stays `false` forever.
+
 This is the only part of MtaaGrid Auto that can move money. It is off by
-default, it is demo-only in code, and it refuses to run without deliberate
-configuration. The research platform keeps its own promise: the HTTP API still
-has no order route and `EXECUTION_ENABLED` stays `false` forever.
+default, and it refuses to run without deliberate configuration. The research
+platform keeps its own promise: the HTTP API still has no order route and
+`EXECUTION_ENABLED` stays `false` forever.
+
 
 ## Why the contract changed
 
@@ -12,8 +32,9 @@ statement was true and it is no longer universally true, so the documentation
 and `safety_status()` now say the accurate thing instead:
 
 > Broker orders are possible **only** through `app.execution`, which is disabled
-> unless `EXECUTION_LAYER_ENABLED=true`, is demo-only unless three further
-> conditions hold, and is never reachable from the HTTP API.
+> unless `EXECUTION_LAYER_ENABLED=true`, reaches a broker only when the layer
+> permits that environment (demo, or live under the AM-1 conjunction), and is
+> never reachable from the HTTP API.
 
 `order_placement_available` in `/health` and `/api/meta` now reports that
 capability truthfully: `false` with the default configuration, `true` only when

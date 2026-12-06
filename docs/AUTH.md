@@ -120,6 +120,44 @@ curl -s localhost:8000/api/auth/me -H "Authorization: Bearer <access_token>"
 
 ---
 
+## 5a. The console's sign-in
+
+The operator console (`/app`) asks the server which credential to request rather
+than guessing:
+
+| Call | Auth | Answers |
+|---|---|---|
+| `GET /api/auth/status` | **public** | `api_key_required`, `users_enabled`, `user_login_available`, `roles` |
+| `POST /api/auth/login` | public | the token pair + the caller's identity |
+| `POST /api/auth/refresh` | public | a rotated pair (replay revokes the lineage) |
+| `POST /api/auth/logout` | required | ends this session |
+
+`/api/auth/status` is the only public addition, and it is deliberately
+uninformative: three booleans about the deployment and nothing about a person,
+an address or a lockout. Without it the console could only discover the presence
+of a login by receiving a 401 — which cannot distinguish "wrong password" from
+"no users on this deployment".
+
+Behaviour, in order:
+
+1. `user_login_available` is **true** → the console draws the password form
+   (`frontend/src/components/LoginDialog.jsx`), storing the access and refresh
+   tokens in `sessionStorage` and sending `Authorization: Bearer`. A 401 on a
+   protected route triggers **one** silent refresh-and-retry, never a loop.
+2. `user_login_available` is **false** → the API-key prompt remains, exactly as
+   before. A deployment with users switched off never sees a form nobody can
+   satisfy.
+3. Either way the header shows who is acting (email + role) with a sign-out
+   action, and neither credential can enable live trading: the gates are read
+   from the process environment, and `tests/test_console_auth.py` asserts the
+   console never claims otherwise.
+
+The device fingerprint is a random label stored in `localStorage` so an operator
+can revoke **this browser** without rotating a key shared by every client. It is
+not a security factor and the server treats it as a name.
+
+---
+
 ## 6. Lockout and enumeration
 
 Eight failed logins (configurable) lock the account for fifteen minutes. A wrong

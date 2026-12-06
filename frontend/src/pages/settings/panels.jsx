@@ -61,7 +61,7 @@ export function BrokersPanel({ document, notify }) {
                     <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">login {broker.login_masked || '—'}</div>
                     <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">server {broker.server_configured ? 'configured' : '—'}</div>
                     <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">backend {broker.simulated ? 'SIMULATED' : broker.bridge_configured ? 'bridge' : 'native'}</div>
-                    <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">orders {broker.orders_permitted ? 'permitted (demo)' : 'refused'}</div>
+                    <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">orders {broker.orders_permitted ? 'permitted' : 'refused'}</div>
                   </>
                 ) : (
                   <>
@@ -70,7 +70,7 @@ export function BrokersPanel({ document, notify }) {
                     <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">refresh token {broker.refresh_token_present ? 'present' : '—'}</div>
                     <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">expires {broker.token_expires_at ? broker.token_expires_at.slice(0, 16) : 'unknown'}</div>
                     <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">scope {broker.api_approved ? 'approved' : 'not approved'}</div>
-                    <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">orders {broker.orders_permitted ? 'permitted (demo)' : 'refused'}</div>
+                    <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">orders {broker.orders_permitted ? 'permitted' : 'refused'}</div>
                   </>
                 )}
               </div>
@@ -104,10 +104,15 @@ export function BrokersPanel({ document, notify }) {
   );
 }
 
-export function AccountsPanel({ notify, navigate }) {
+export function AccountsPanel({ notify, navigate, status }) {
   const paper = useApi(() => endpoints.paperAccount(), []);
   const autotrader = useApi(() => endpoints.autotrader(), []);
   const brokers = autotrader.data?.accounts || {};
+  //: The posture is the server's, not this file's. The card below used to say
+  //: "no live account is read or traded by this build", which AM-1/AM-2 made
+  //: false, so it now renders `/api/status.live_trading` and the named gaps.
+  const livePermitted = Boolean(status?.live_trading?.permitted);
+  const liveReasons = status?.live_trading?.blocking_reasons || [];
 
   return (
     <div className="space-y-4">
@@ -166,15 +171,25 @@ export function AccountsPanel({ notify, navigate }) {
           </Card>
         ) : null}
 
-        <Card className="p-4 space-y-2 border-rose-500/25">
+        <Card className={`p-4 space-y-2 ${livePermitted ? 'border-amber-500/25' : 'border-[#1E2230]'}`}>
           <div className="flex items-center justify-between">
             <h3 className="text-sm font-semibold">Live account</h3>
-            <Badge variant="danger"><Lock className="w-3 h-3" /> LOCKED</Badge>
+            <Badge variant={livePermitted ? 'warning' : 'neutral'}>
+              <Lock className="w-3 h-3" /> {livePermitted ? 'PERMITTED' : 'LOCKED'}
+            </Badge>
           </div>
-          <p className="text-[11px] text-rose-200/80">
-            No live account is read or traded by this build. Live authorisation is a deployment decision that requires
-            a separate approval workflow.
+          <p className={`text-[11px] ${livePermitted ? 'text-amber-200/80' : 'text-zinc-400'}`}>
+            {livePermitted
+              ? 'This deployment permits live trading. Each live account still needs its own recorded authorisation, and an MT5 live session additionally needs MT5_BRIDGE_ALLOW_LIVE on the Windows host.'
+              : 'This deployment does not permit live trading: the ten-condition conjunction is incomplete. The missing condition is listed below.'}
           </p>
+          {!livePermitted && liveReasons.length ? (
+            <ul className="text-[11px] font-mono text-amber-200/80 space-y-0.5 pl-4 list-disc">
+              {liveReasons.map((reason) => (
+                <li key={reason}>{reason}</li>
+              ))}
+            </ul>
+          ) : null}
         </Card>
       </div>
     </div>

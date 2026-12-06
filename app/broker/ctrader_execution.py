@@ -500,10 +500,22 @@ class CTraderExecutionAdapter(BrokerAdapter):
     def connect(self) -> AccountInfo:
         raw = self._backend.connect()
         is_live = bool(raw.get("isLive", False))
-        if is_live:
+        expected_live = not self.config.ctrader_is_demo
+        if is_live != expected_live:
             self._backend.shutdown()
             raise LiveTradingRefused(
-                "the cTrader account is live; this build is demo-only"
+                "the cTrader account reports isLive="
+                f"{is_live} but the deployment declared "
+                f"{'live' if expected_live else 'demo'}; the broker and the "
+                "deployment must agree about the environment",
+                code="ENVIRONMENT_MISMATCH",
+            )
+        if is_live and not self.config.live_trading_permitted:
+            self._backend.shutdown()
+            raise LiveTradingRefused(
+                "live cTrader execution needs the full live conjunction: "
+                + "; ".join(self.config.live_blocking_reasons),
+                code="LIVE_ACCOUNT_LOCKED",
             )
         self._account_id = int(raw.get("ctidTraderAccountId", 0))
         records = self._backend.symbols()

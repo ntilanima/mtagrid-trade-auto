@@ -148,7 +148,7 @@ def test_a_live_environment_refuses_the_session():
         manager.require_permitted()
 
 
-def test_the_nine_states_are_the_documented_ones():
+def test_the_ten_states_are_the_documented_ones():
     assert MT5ConnectionState.ALL == (
         "DISCONNECTED",
         "CONNECTING",
@@ -158,8 +158,12 @@ def test_the_nine_states_are_the_documented_ones():
         "TERMINAL_UNAVAILABLE",
         "ACCOUNT_UNVERIFIED",
         "DEMO_VERIFIED",
+        # AM-2 added the live counterpart rather than reusing DEMO_VERIFIED
+        # for a real-money link.
+        "LIVE_VERIFIED",
         "ERROR",
     )
+    assert MT5ConnectionState.VERIFIED_STATES == ("DEMO_VERIFIED", "LIVE_VERIFIED")
 
 
 # --- connecting -------------------------------------------------------------

@@ -235,17 +235,7 @@ def test_disconnect_clears_the_session(client, enabled):
 
 
 def test_a_live_phrase_is_still_required_for_live_mode(client, monkeypatch):
-    from pydantic import SecretStr
-
-    from app.config import LIVE_ACKNOWLEDGEMENT_PHRASE
-
-    monkeypatch.setattr(settings, "execution_layer_enabled", True)
-    monkeypatch.setattr(settings, "execution_environment", "live")
-    monkeypatch.setattr(
-        settings,
-        "live_trading_acknowledgement",
-        SecretStr(LIVE_ACKNOWLEDGEMENT_PHRASE),
-    )
+    _permit_live(monkeypatch)
 
     status = client.get("/api/autotrader").json()
     assert status["authorisation"]["live_allowed"] is True
@@ -266,17 +256,7 @@ def test_the_panel_never_accepts_a_trade_request(client, enabled):
 
 def test_a_live_phrase_is_still_required_for_live_mode2(client, monkeypatch):
     """Duplicate with enabled fixture for coverage."""
-    from pydantic import SecretStr
-
-    from app.config import LIVE_ACKNOWLEDGEMENT_PHRASE
-
-    monkeypatch.setattr(settings, "execution_layer_enabled", True)
-    monkeypatch.setattr(settings, "execution_environment", "live")
-    monkeypatch.setattr(
-        settings,
-        "live_trading_acknowledgement",
-        SecretStr(LIVE_ACKNOWLEDGEMENT_PHRASE),
-    )
+    _permit_live(monkeypatch)
 
     status = client.get("/api/autotrader").json()
     assert status["authorisation"]["live_allowed"] is True
@@ -608,3 +588,33 @@ def test_a_paused_deployment_withdraws_the_cycle_and_says_why(client, enabled, m
     assert body["controls"]["ticket"] is False
     assert "EXECUTION_PAUSED" in body["control_reasons"]["cycle"]
     assert "Settings" in body["control_reasons"]["cycle"]
+
+
+def _permit_live(monkeypatch):
+    """AM-1: the layer's gates *and* the deployment conjunction.
+
+    Before AM-1 a layer switch, the live environment and the phrase were enough
+    to make ``live_allowed`` true. They are now necessary but not sufficient:
+    the deployment must also permit live money, run outside development, and
+    authenticate its API.
+    """
+
+    from pydantic import SecretStr
+
+    from app.config import LIVE_ACKNOWLEDGEMENT_PHRASE
+
+    monkeypatch.setattr(settings, "execution_layer_enabled", True)
+    monkeypatch.setattr(settings, "execution_environment", "live")
+    monkeypatch.setattr(
+        settings,
+        "live_trading_acknowledgement",
+        SecretStr(LIVE_ACKNOWLEDGEMENT_PHRASE),
+    )
+    # The ten-condition conjunction itself is covered by
+    # tests/test_live_enablement.py; here only the policy state it produces is
+    # needed, without dragging the deployment key into an autotrader test.
+    from app.config import Settings as SettingsClass
+
+    monkeypatch.setattr(
+        SettingsClass, "live_trading_permitted", property(lambda self: True)
+    )

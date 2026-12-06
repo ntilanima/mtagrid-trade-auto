@@ -256,8 +256,8 @@ export default function Overview({ status, refreshStatus, navigate, notify }) {
       balance: '—',
       equity: '—',
       detail: liveAuthorised
-        ? `${BROKER_DISPLAY_NAMES[name]} live is authorised by configuration, but this build still cannot place a live order.`
-        : `No live ${BROKER_DISPLAY_NAMES[name]} order can be placed: this build has no live execution path and the adapter refuses a live account.`,
+        ? `${BROKER_DISPLAY_NAMES[name]} live is authorised by this deployment, but the account still needs its own recorded authorisation before an engine may submit.`
+        : `No live ${BROKER_DISPLAY_NAMES[name]} order can be placed: live trading is not permitted by this deployment. The safety panel lists the condition that is missing.`,
     });
 
     //: Same five accounts, same order, as the performance tabs.

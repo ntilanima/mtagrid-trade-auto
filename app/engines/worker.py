@@ -131,6 +131,25 @@ class EngineWorker:
         self.peak_equity: float | None = engine.get("peak_equity")
         self.started = False
 
+    @property
+    def submits_to_broker(self) -> bool:
+        """True when a signal may become a broker order.
+
+        ``demo`` and ``live`` are the two broker modes; ``paper`` and
+        ``disabled`` never submit. Every live gate above this point — the
+        deployment's AM-1 conjunction, the account's own recorded authorisation,
+        the risk gate and the kill switch — has already decided whether an
+        adapter and an execution engine exist for this worker, so this property
+        does not re-derive permission. It only refuses to pretend that a paper
+        mode is trading.
+        """
+
+        return bool(
+            self.mode in ("demo", "live")
+            and self.execution is not None
+            and self.adapter is not None
+        )
+
     # --- lifecycle -----------------------------------------------------
     def startup(self) -> dict[str, Any]:
         """Connect, reconcile the book, and decide whether entries are allowed."""
@@ -344,15 +363,15 @@ class EngineWorker:
                 "message": self.block_reason,
             }
 
-        if self.mode != "demo" or self.execution is None or self.adapter is None:
+        if not self.submits_to_broker:
             # Paper mode: the signal is recorded, no broker order is created.
             return {
                 **base,
                 "status": "paper",
                 "code": "PAPER_SIGNAL",
                 "message": (
-                    "execution_mode is paper: the signal was recorded and no order "
-                    "was submitted"
+                    f"execution_mode is {self.mode}: the signal was recorded and no "
+                    "order was submitted"
                 ),
             }
 

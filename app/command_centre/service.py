@@ -156,6 +156,7 @@ def snapshot(
             "environment": settings.app_env,
             "trading_mode": settings.trading_mode,
             "live_trading_enabled": bool(settings.live_trading_enabled),
+            "live_trading_permitted": bool(settings.live_trading_permitted),
             "api_auth_enabled": settings.api_auth_enabled,
             "global_halt": _scope_halted(control, GLOBAL_SCOPE),
         },

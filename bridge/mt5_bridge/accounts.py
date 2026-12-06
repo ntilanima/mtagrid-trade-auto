@@ -47,6 +47,12 @@ class AccountSessionRequest(BaseModel):
     password: SecretStr
     server: str
     environment: Literal["demo", "live"] = "demo"
+    #: AM-2: the caller's claim that the Ubuntu deployment recorded a live
+    #: authorisation for this account.  It is *not* a permission on its own —
+    #: ``MT5_BRIDGE_ALLOW_LIVE`` and the terminal's own environment check still
+    #: have to agree.  It exists so the gateway can refuse a live session that
+    #: nobody claims to have authorised, and so the refusal is specific.
+    live_authorised: bool = False
     terminal_path: str = ""
     symbol_suffix: str = ""
     magic: int = Field(default=770001, gt=0, le=2_147_483_647)
@@ -96,12 +102,20 @@ class AccountSessionRequest(BaseModel):
         return cleaned
 
     @model_validator(mode="after")
-    def _demo_only(self) -> "AccountSessionRequest":
-        if self.environment == "live":
-            # Refused in the request itself: a live session is not something a
-            # misconfigured caller can obtain by asking for it.
+    def _live_needs_an_authorisation_claim(self) -> "AccountSessionRequest":
+        """A live session must at least *claim* to be authorised (AM-2).
+
+        The gateway cannot verify the claim — it has no database and must not get
+        one (Article 1.9).  It can, however, refuse a live session that carries no
+        claim at all, and ``parse_request`` refuses one the gateway itself is not
+        willing to carry.  Two independent halves, both fail-closed.
+        """
+
+        if self.environment == "live" and not self.live_authorised:
             raise ValueError(
-                "environment must be 'demo': live MT5 accounts are locked in this build"
+                "environment='live' requires live_authorised=true: the gateway "
+                "will not open a real-money session nobody claims to have "
+                "authorised"
             )
         return self
 
@@ -113,6 +127,7 @@ class AccountSessionRequest(BaseModel):
             "login": _mask(self.login),
             "server": self.server,
             "environment": self.environment,
+            "live_authorised": self.live_authorised,
             "symbols": list(self.symbols),
             "magic": self.magic,
             "terminal_path_configured": bool(self.terminal_path),
@@ -134,6 +149,10 @@ class AccountSessionRequest(BaseModel):
             mt5_bridge_token=base.token(),
             mt5_bridge_timeout_seconds=base.mt5_bridge_timeout_seconds,
             mt5_bridge_max_volume=base.mt5_bridge_max_volume,
+            # AM-2: the terminal verifies the environment it was asked for, in
+            # both directions, so the request's declaration has to reach it.
+            mt5_bridge_account_environment=self.environment,
+            mt5_bridge_allow_live=base.mt5_bridge_allow_live,
         )
 
 
@@ -151,6 +170,16 @@ def parse_request(
         request = AccountSessionRequest.model_validate(payload)
     except Exception as exc:  # pydantic ValidationError
         raise InvalidAccountRequest(str(exc)) from exc
+
+    # AM-2: the gateway's own half of the live decision.  A request cannot talk
+    # this host into carrying real money; only its operator can, with
+    # MT5_BRIDGE_ALLOW_LIVE=true in .env.bridge.
+    if request.environment == "live" and not base.mt5_bridge_allow_live:
+        raise InvalidAccountRequest(
+            "this gateway does not carry live sessions; an operator must set "
+            "MT5_BRIDGE_ALLOW_LIVE=true on the Windows host before one can be "
+            "opened"
+        )
 
     allowed_servers = base.allowed_servers
     if allowed_servers:

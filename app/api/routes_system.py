@@ -336,13 +336,18 @@ def status_summary(db: Session = Depends(get_db)) -> dict:
         "safety": safety_status(settings),
         "live_trading": {
             "authorised": authorisation["real_money_authorised"],
+            "permitted": authorisation["live_permitted"],
             "acknowledgement_ok": authorisation["acknowledgement_ok"],
             "environment": authorisation["environment"],
+            "blocking_reasons": settings.live_blocking_reasons,
             "notice": (
-                "Live trading is locked. No request or dashboard control can "
-                "authorise a real-money order in this deployment."
-                if not authorisation["real_money_authorised"]
-                else "LIVE TRADING IS AUTHORISED by operator configuration."
+                "LIVE TRADING IS AUTHORISED by operator configuration. Each "
+                "account still needs its own recorded authorisation and a "
+                "released kill switch."
+                if authorisation["real_money_authorised"]
+                else "Live trading is locked by this deployment: it is not "
+                "permitted. See blocking_reasons for the condition that is "
+                "missing."
             ),
         },
         "execution": authorisation,
@@ -360,6 +365,11 @@ def status_summary(db: Session = Depends(get_db)) -> dict:
             "rate_limit_enabled": settings.rate_limit_enabled,
             "security_headers_enabled": settings.security_headers_enabled,
             "docs_available": settings.docs_available,
+            #: A user login exists only when users are switched on *and* a signing
+            #: secret is present. The console draws a sign-in form from this fact
+            #: rather than from a failed request.
+            "users_enabled": bool(settings.auth_users_enabled),
+            "user_login_available": bool(settings.user_login_available),
         },
         "generated_at": datetime.now(timezone.utc).isoformat(),
     }

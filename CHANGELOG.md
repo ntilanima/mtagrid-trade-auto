@@ -5,7 +5,241 @@ where something is unproven it says so.
 
 ---
 
-## [Unreleased] — Activity & Audit: the page said it was not the audit trail, and it was hiding a pause
+## [Unreleased] — M10: console parity — five surfaces the backend already had
+
+**The finding.** A frontend audit against the whitepaper and the constitution
+found six capabilities the API supported and the browser could not reach, plus
+five sentences in the console that had become **false** when AM-1/AM-2 made live
+trading reachable. Nothing in the backend needed a new authority; one thing needed
+a new fact (a public auth posture), and four needed a surface.
+
+### Added
+* **`POST /api/engines/bulk`** (`app/api/routes_engines.py`) — one control action
+  (`start|pause|resume|stop|restart|reconcile`) applied to every registered engine
+  or to a chosen `account_ids` subset. Each engine is attempted independently and
+  the response reports `accepted` / `refused` per engine, so one account's refusal
+  never hides another's start. It grants nothing: every engine still passes the
+  supervisor's own execution-mode, strategy, credential and environment gates.
+* **Engine Fleet console page** (`frontend/src/pages/Engines.jsx`, nav
+  *Engine Fleet*) — the fleet surface that was missing: every engine with state,
+  desired state, heartbeat staleness, ticks, orders/rejected and per-row control,
+  plus fleet start/pause/resume/reconcile/stop and the existing emergency stop.
+  Engines were previously startable only one at a time, inside Settings → Account
+  registry → select an account.
+* **`GET /api/auth/status`** (public) — `api_key_required`, `users_enabled`,
+  `user_login_available`, `roles`. Deliberately uninformative: no person, no
+  address, no lockout. Listed in `API_AUTH_PUBLIC_PATHS` because the console must
+  choose its sign-in surface *before* it holds a credential.
+* **Console sign-in** (`frontend/src/components/LoginDialog.jsx`, `lib/api.js`) —
+  email + password → token pair, `Authorization: Bearer`, one silent
+  refresh-and-retry on a 401, identity + role in the header, sign-out. Drawn only
+  when the server says the login is usable; a deployment with
+  `AUTH_USERS_ENABLED=false` keeps the API-key prompt unchanged.
+* **Account editing** (`AccountEditForm` in `AccountRegistryPanel.jsx`) — name,
+  currency, leverage, strategy, risk profile, symbols, timeframes, execution mode
+  and enabled, sent as a PATCH of changed fields only. `broker` and `environment`
+  stay fixed and the form says why. Previously the only way to change an
+  account's strategy was to retire it and create a replacement.
+* `tests/test_console_live_copy.py`, `tests/test_console_auth.py`; 6 bulk tests in
+  `tests/test_engines_api.py`; 3 posture tests in `tests/test_auth_api.py`.
+
+### Fixed
+* **Settings → Account management rendered a blank console.** The live-posture
+  card lives in `AccountsPanel`, but the values it renders were declared in
+  `BrokersPanel`'s scope, so the first click on that tab threw
+  `ReferenceError: livePermitted is not defined`, React unmounted `#root`, and
+  every tab opened afterwards looked empty. The posture is now derived where the
+  card is, `SettingsCentre` passes `status` to `AccountsPanel`, and
+  `scripts/tabs.mjs` + `tests/test_console_smoke.py` click all fourteen tabs in a
+  real browser so a component that throws on first render cannot pass the suite —
+  `smoke.mjs` only renders pages, and a tab is component state rather than a URL.
+* **cTrader live onboarding stopped at its last step.** `POST
+  /api/ctrader/oauth/token` writes the *first* credential blob on a fresh account,
+  so it is the call that must carry `acknowledge_live`; the console never sent it
+  and the server answered `LIVE_ACKNOWLEDGEMENT_REQUIRED`. The session panel now
+  collects the acknowledgement for a live account, blocks the exchange without it
+  and passes it (`endpoints.oauthExchange(..., acknowledgeLive)`).
+* **Five false statements removed from the console** — `Accounts.jsx` ("not read or
+  traded", "Live institutional — LOCKED"), `settings/panels.jsx` and
+  `Brokers.jsx` ("no live account is read or traded by this build", "this build
+  cannot place a live order"), `Automation.jsx` ("Live broker order routing —
+  LOCKED", "Live routing stays locked"), `AccountRegistryPanel.jsx` ("Live MT5
+  accounts are refused"). Each now renders `/api/status.live_trading`
+  (`permitted`, `authorised`, `blocking_reasons`). Article 4 is about honesty in
+  both directions: a console that denies a capability is as misleading as one
+  that over-claims.
+* `app/api/routes_market.py` `/api/meta` and `routes_system.py` `/api/status`
+  report `auth.users_enabled` / `auth.user_login_available` beside the existing
+  API-key posture.
+
+### Unchanged (deliberately)
+No new order route, no live-enable flag, and no permission read from a browser,
+a role or a database row: live trading is still the ten-condition conjunction,
+a per-account authorisation and — for MT5 — `MT5_BRIDGE_ALLOW_LIVE` on the Windows
+host. The fleet page cannot start a live engine on its own, the sign-in dialog
+cannot grant one, and the account editor refuses `broker`/`environment`.
+
+---
+
+## [Unreleased] — M9 / AM-2: MT5 **on** and cTrader **on** (no broker is demo-only by construction)
+
+**The amendment.** AM-1 made live trading *representable*; four adapter-level
+refusals still made it *unreachable*, so a production deployment could not be run
+with either broker actually on. AM-2 removes them and puts the safety back where
+it belongs — the ten-condition conjunction, the production gate, the per-broker
+transport switches, the Windows gateway's own switch and the per-account
+authorisation. "Locked" is a missing feature, not a safety property.
+
+**The four refusals, and what replaced them**
+
+| Refusal | Now |
+| --- | --- |
+| The Windows gateway rejected `environment="live"` and re-checked *demo* before every order | It accepts a live session only when its own `MT5_BRIDGE_ALLOW_LIVE=true` **and** the request claims an authorisation, then verifies the terminal's real account matches the declaration — in both directions |
+| `MT5_ENVIRONMENT` had to be `demo`; `MT5_LIVE_TRADING_ENABLED` was refused outright | A live session opens behind `MT5_LIVE_TRADING_ENABLED` + the AM-1 conjunction, and reaches the new tenth state `LIVE_VERIFIED` |
+| The cTrader read-only provider refused a live declaration ("outside the safety scope") | A read may reach a live broker (it places no order) when the host and the declaration agree — and only then |
+| `TRADING_MODE=live` and the live signal-to-order driver were refused | `TRADING_MODE=live` is legal, and refuses to boot unless every live condition holds; the autotrader driver follows the account's environment |
+
+### Added
+* `MT5_BRIDGE_ALLOW_LIVE` (default `false`) and `mt5_bridge_account_environment`
+  on the Windows gateway; `live_authorised` on the session request/HTTP payload.
+* `MT5ConnectionState.LIVE_VERIFIED` (tenth state) and
+  `MT5Link.{environment,verified_live,verified}`; `MT5ConnectionState.VERIFIED_STATES`.
+* `Settings.analysis_mode_label` — a simulated record stays labelled `paper` even
+  on a `TRADING_MODE=live` deployment (Article 1.8).
+* `CTRADER_AUTOTRADE_ENABLED` as the honest alias of
+  `CTRADER_DEMO_AUTOTRADE_ENABLED` (the legacy name keeps working).
+* `tests/test_live_brokers.py` (27 tests) and `docs/M9_PLAN.md`.
+
+### Changed
+* `app/config.py`: `ALLOWED_TRADING_MODES` gains `live`; `TRADING_MODE=live`
+  requires the conjunction; the autotrader driver validates against the
+  account's environment instead of a demo-only rule.
+* `app/broker/mt5_connection.py`: `refusal()` opens `live`; `connect()` passes the
+  declared environment and verifies with `verify_live_environment`; a live
+  heartbeat demotes an account that turns into a demo (and the mirror case).
+* `app/broker/ctrader.py`: a live declaration is accepted when the host agrees; a
+  forged mismatch still raises `CTraderNotAuthorised`.
+* `app/execution/authorisation.py`: `permits_broker("ctrader")` accepts a live
+  account when `live_allowed`.
+* `app/broker/mt5.py`: a verified live account is healthy when the deployment
+  declared and permits live; an unpermitted one is still `live_account_refused`.
+* `app/api/routes_mt5.py`: session start reports the real link state; `/status`
+  reports `live_trading_permitted`, `live_permitted` and `live_blocking_reasons`.
+* `scripts/verify_ctrader.py`: verifies a live declaration (host agreement)
+  instead of refusing it.
+* The console: the MT5 panel shows `LIVE: PERMITTED/LOCKED` from the server
+  instead of a hardcoded `DISABLED`; the cTrader panel shows the declaration
+  instead of "demo only".
+* `docs/CONSTITUTION.md` (AM-2), `docs/WHITEPAPER.md`, `docs/ARCHITECTURE_AUDIT.md`
+  (D11, D12), `docs/PROJECT_STATUS.md` (M9), `.env.example`,
+  `.env.production.example`.
+
+### Unchanged (deliberately)
+Ten-condition conjunction in one property; live impossible under
+`APP_ENV=development|test`; no HTTP order route; no funding path; idempotent
+order ledger; durable kill switch and daily counters; per-account authorisation
+recorded with an actor and a timestamp; encrypted credentials never returned;
+simulated money labelled; a restart never re-arms trading; a broker whose
+reported environment disagrees with the declaration is still refused.
+
+---
+
+## [Unreleased] — M8 / AM-1: live trading, MT5 live and cTrader live become *possible* (and still non-accidental)
+
+**The amendment.** Article 1 of the constitution said live trading was
+"unrepresentable": `LIVE_TRADING_ENABLED` and `MT5_LIVE_TRADING_ENABLED` were
+rejected by validators, `CTRADER_IS_DEMO` had to be `true`, and four separate
+adapter layers raised `LIVE_ACCOUNT_LOCKED`. That is the right posture for a
+research build and the wrong posture for production: an operator with a funded
+account could not trade it, and the per-account "live authorisation" workflow
+could only ever record a request. Amendment **AM-1** replaces impossibility with
+a **ten-condition conjunction** implemented once, in
+`Settings.live_trading_permitted`, and consumed by every gate.
+
+| # | Condition |
+| --- | --- |
+| 1 | `APP_ENV` in `{staging, production}` — a laptop or CI can never trade live |
+| 2 | `LIVE_TRADING_ENABLED=true` |
+| 3 | `EXECUTION_LAYER_ENABLED=true` |
+| 4 | `EXECUTION_ENVIRONMENT=live` |
+| 5 | `LIVE_TRADING_ACKNOWLEDGEMENT` equals the documented phrase |
+| 6 | `API_AUTH_ENABLED=true` with a legal key |
+| 7 | `EXECUTION_ENABLED=false` (the retired research flag stays refused) |
+| 8 | that account carries a recorded live authorisation (actor + timestamp) |
+| 9 | that account runs `execution_mode=live` |
+| 10 | the kill switch is released and the daily counters are intact |
+
+### Changed — the gates, not just the docs
+* `app/config.py`: the three hard refusals became conditional; `live_blocking_reasons`
+  names the missing condition; `mt5_connector_ready` understands a live
+  environment; a cTrader host and its declaration must agree in **both**
+  directions.
+* `app/execution/authorisation.py`: `live_allowed` now requires the deployment
+  conjunction *and* the layer's own environment/phrase; `broker_order_capable`
+  includes live. A real layer-only live config is **no longer** sufficient.
+* `app/accounts/service.py`: live authorisation **activates** when the
+  conjunction holds (it used to be unreachable code).
+* `app/accounts/session_service.py`, `app/broker/mt5_account.py`,
+  `mt5_connection.py`, `ctrader_account.py`, `ctrader_session.py`,
+  `ctrader_execution.py`, `ctrader_execution_transport.py`,
+  `ctrader_account_execution.py`, `app/engines/factory.py`: demo-only checks
+  became environment-aware checks, each requiring the conjunction **and** the
+  account's own authorisation; `verify_live_environment` is the mirror of
+  `verify_demo_environment`.
+* `app/engines/worker.py`: `submits_to_broker` covers `demo` **and** `live`;
+  paper and disabled never submit.
+* API/console report `live_trading_permitted` + `live_blocking_reasons` instead of
+  a hardcoded `False`; the console lists the missing condition.
+
+### Added — proof
+`tests/test_live_enablement.py` (25 tests): every condition is load-bearing; the
+development gate outranks every flag; MT5 live needs its own switch, a real
+terminal and the account authorisation; cTrader live needs the live host and the
+real orders session; an environment mismatch is refused both ways; the worker
+submits in live; and `/api/orders|execute|funding|withdraw` still return
+`403 EXECUTION_UNAVAILABLE` with live enabled.
+
+### Unchanged on purpose
+No funding path, no HTTP order route, idempotent ledger, durable kill switch and
+daily counters, encrypted credentials never returned, engine recovery returns
+`STOPPED`, and `EXECUTION_ENABLED=true` is still rejected at start-up. M8 adds no
+schema change, so the rollback is an environment flag plus a restart.
+
+---
+
+The Execution permissions tab showed a **Permission matrix** — live `LOCKED`, demo `AUTHORISED`,
+paper `AVAILABLE`, kill switch `RELEASED`, data `STALE` — and did not mention `restrictions.paused`,
+which was **true**. So the one tab an operator opens to ask "can this deployment place an order?"
+answered with a matrix that said the kill switch was released, while every submission was being
+refused with `EXECUTION_PAUSED`. The pause *was* editable on that same tab (the `Pause order
+submission` field), which made the omission worse: the answer and the control disagreed.
+
+### Fixed — the matrix includes the runtime pause
+`Order submission (runtime pause)` is a row beside the kill switch, reading `PAUSED` when set, with
+the server's own note and the instruction to clear it with the field below. Verified live:
+`… Kill switch | RELEASED | Order submission (runtime pause) | PAUSED | Order submission is paused
+by the runtime settings: the engine refuses with EXECUTION_PAUSED. Paper entries are unaffected.`
+
+The shell now also carries an `ORDERS PAUSED` chip on every page (added with the status payload
+during the Activity & Audit pass), so the state is not discoverable only here.
+
+### Confirmed working, not changed
+The rest of the centre held up under inspection: schema-generated forms (fields, bounds and labels
+from `/api/settings`, so the form cannot drift from validation), only changed fields sent on save,
+per-field server errors mapped back, an unsaved-changes guard on tab switches, the
+"restart/reconnect required" callout (live: *Reconnect required for: routing*), the
+load-rejected-on-boot callout, and Settings changes flowing into the audit trail the Activity page
+now displays.
+
+### Verification
+* Browser (CDP) at 1440 and 390: matrix with `PAUSED`, the explanatory line, the `Pause order
+  submission` toggle in the form, `ORDERS PAUSED` in the shell, `Reconnect required for: routing`
+  in the pending callout. **No horizontal scroll at either width**; the only scrolling element is
+  the 14-tab strip inside its own container.
+* Full suite green.
+
+---
+
 
 The page showed process counters and a browser-session list, and stated in a callout that it was
 "a convenience view, not the audit trail". The audit trails existed — `/api/settings/audit` (36

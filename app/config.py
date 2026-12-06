@@ -16,7 +16,25 @@ from typing import Literal
 from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-ALLOWED_TRADING_MODES = ("research", "paper")
+ALLOWED_TRADING_MODES = ("research", "paper", "live")
+#: The only deployment environments in which a real-money order can exist
+#: (Constitution AM-1 §1.4). A development laptop and a CI run are excluded on
+#: purpose: the test suite must be able to assert live refusal.
+LIVE_ENVIRONMENTS = ("staging", "production")
+
+
+def looks_like_live_host(host: str) -> bool:
+    """True when ``host`` looks like Spotware's live proxy.
+
+    Local copy of the rule the broker layer applies, so ``app.config`` never
+    imports the broker package (that would be a cycle). An empty host counts as
+    live: an unset host is not a demo host.
+    """
+
+    value = (host or "").strip().lower()
+    if not value:
+        return True
+    return value.startswith("live") or ".live." in value or value.startswith("live.")
 ALLOWED_PROVIDERS = ("synthetic", "ctrader")
 ALLOWED_ACCOUNT_CURRENCIES = ("USD", "KES")
 ALLOWED_ROUTING_MODES = ("mt5_only", "ctrader_only", "hybrid")
@@ -62,7 +80,12 @@ class Settings(BaseSettings):
     api_key_min_length: int = 24
     #: Paths that never require the API key.  Health and readiness probes are
     #: deliberately public: they expose booleans only, never account data.
-    api_auth_public_paths: str = "/,/dashboard,/console,/health,/healthz,/livez,/ready,/favicon.ico"
+    #: ``/api/auth/status`` is public because the console has to know whether to
+    #: draw a sign-in form *before* it holds any credential. It answers three
+    #: booleans about the deployment's posture and nothing about a person.
+    api_auth_public_paths: str = (
+        "/,/dashboard,/console,/health,/healthz,/livez,/ready,/favicon.ico,/api/auth/status"
+    )
 
     # --- user accounts (M1a) ------------------------------------------
     # Off by default: a missing value means "no user login exists", never "an
@@ -121,7 +144,11 @@ class Settings(BaseSettings):
     owner_scope: str = "default"
 
     # --- safety -------------------------------------------------------
-    trading_mode: Literal["research", "paper"] = "paper"
+    #: ``live`` is representable since AM-2, but it is not a permission: it is a
+    #: *label* that a deployment may only wear when the full live conjunction
+    #: holds (``_live_requires_full_permission`` refuses to boot otherwise). An
+    #: engine's own ability to trade is ``execution_mode`` on its account.
+    trading_mode: Literal["research", "paper", "live"] = "paper"
     live_trading_enabled: bool = False
     execution_enabled: bool = False
 
@@ -206,7 +233,10 @@ class Settings(BaseSettings):
     backtest_spread_pips: float = 1.0
     backtest_commission_per_lot: float = 3.5
 
-    # --- cTrader (read-only; no order path exists) ---------------------
+    # --- cTrader (read-only data + a separately approved orders scope) --
+    #: ``demo`` or ``live`` (AM-2). A live declaration needs a live host and the
+    #: AM-1 conjunction; the host and the declaration must agree in both
+    #: directions, which ``_live_requires_full_permission`` enforces.
     ctrader_client_id: str = ""
     ctrader_client_secret: SecretStr = SecretStr("")
     ctrader_access_token: SecretStr = SecretStr("")
@@ -272,11 +302,15 @@ class Settings(BaseSettings):
     mt5_enabled: bool = False
     # Which broker environment a session may target.  "unset" is the default so
     # that an unconfigured deployment cannot accidentally inherit a demo
-    # assumption: nothing is opened until MT5_ENVIRONMENT is explicitly "demo".
+    # assumption: nothing is opened until MT5_ENVIRONMENT is explicitly "demo"
+    # (or "live", which additionally needs MT5_LIVE_TRADING_ENABLED and the
+    # AM-1 conjunction — see ``MT5ConnectionManager.refusal``).
     mt5_environment: Literal["demo", "live", "unset"] = "unset"
-    # Always false in this build.  It exists so that a deployment which tries to
-    # turn it on fails loudly instead of quietly arming real money; there is no
-    # code path that reads it as a permission.
+    # The connector's live half (AM-2).  "The environment says where to connect;
+    # this flag says this connector may carry real money."  Turning it on alone
+    # refuses to boot: it also needs MT5_ENVIRONMENT=live, MT5_SIMULATED=false
+    # and the whole AM-1 conjunction, plus — on the Windows host —
+    # MT5_BRIDGE_ALLOW_LIVE, and the account's own recorded authorisation.
     mt5_live_trading_enabled: bool = False
     mt5_connection_timeout: float = 30.0
     mt5_reconnect_enabled: bool = True
@@ -303,9 +337,20 @@ class Settings(BaseSettings):
     ctrader_execution_simulated: bool = True
     #: The signal-to-order driver.  This is the *only* switch that lets the
     #: autotrader submit a signal on its own; it is off by default and needs the
-    #: orders scope, the API approval and a demo account to be true as well.
-    #: Enabling market data or account monitoring can never set it.
-    ctrader_demo_autotrade_enabled: bool = False
+    #: orders scope, the API approval and an execution environment that matches
+    #: the account to be true as well.  Enabling market data or account
+    #: monitoring can never set it.
+    #:
+    #: AM-2: it is no longer demo-only.  ``CTRADER_AUTOTRADE_ENABLED`` is the
+    #: honest name for the same switch; the ``_DEMO_`` spelling is kept as an
+    #: alias so existing deployments keep working.  A live account needs the full
+    #: live conjunction on top (see ``_execution_guard``).
+    ctrader_demo_autotrade_enabled: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "CTRADER_AUTOTRADE_ENABLED", "CTRADER_DEMO_AUTOTRADE_ENABLED"
+        ),
+    )
     #: A manual ticket refuses a stop tighter than this.  A 1-pip stop is
     #: mathematically 0.14 lots inside a 0.25% budget, which is not what an
     #: operator typing "1" expects; the floor makes the size predictable.
@@ -359,22 +404,14 @@ class Settings(BaseSettings):
             raise ValueError("owner_scope may only contain letters, digits, '-', '_' and '.'")
         return text
 
-    @field_validator("live_trading_enabled")
-    @classmethod
-    def _no_live_trading(cls, value: bool) -> bool:
-        if value:
-            raise ValueError(
-                "Live trading is permanently disabled in MtaaGrid Auto. "
-                "Remove LIVE_TRADING_ENABLED from the environment."
-            )
-        return value
-
     @field_validator("execution_enabled")
     @classmethod
     def _no_order_execution(cls, value: bool) -> bool:
         if value:
             raise ValueError(
-                "Order execution does not exist in MtaaGrid Auto. "
+                "EXECUTION_ENABLED is the retired research switch and is not the "
+                "execution layer's permission; set EXECUTION_LAYER_ENABLED instead "
+                "(and, for real money, LIVE_TRADING_ENABLED=true). "
                 "Remove EXECUTION_ENABLED from the environment."
             )
         return value
@@ -614,22 +651,88 @@ class Settings(BaseSettings):
             raise ValueError("mt5_heartbeat_interval must be between 1 and 300 seconds")
         return value
 
-    @field_validator("mt5_live_trading_enabled")
-    @classmethod
-    def _mt5_live_trading_is_refused(cls, value: bool) -> bool:
-        """There is no live MT5 execution in this build, so refuse to boot.
+    @model_validator(mode="after")
+    def _live_requires_full_permission(self) -> "Settings":
+        """Live money is a conjunction, never a single flag (AM-1 §1.1).
 
-        Failing at start-up is deliberate: a deployment that sets this to true
-        is asking for real money, and the honest answer is a refusal with a
-        message, not a service that starts and silently ignores the request.
+        Enforced here, after every field is known, so the message names the
+        condition that is actually missing instead of a generic refusal. A
+        deployment that half-enables live still refuses to boot.
         """
 
-        if value:
+        if self.live_trading_enabled:
+            gaps = self.live_blocking_reasons
+            if gaps:
+                raise ValueError(
+                    "LIVE_TRADING_ENABLED=true is refused: " + "; ".join(gaps)
+                )
+
+        # AM-2: the live *label* may not outrun the live *fact*.  A deployment
+        # that says TRADING_MODE=live while any condition of the conjunction is
+        # false would misreport itself in the header, the console and the safety
+        # payload, so it refuses to boot instead.
+        if self.trading_mode == "live":
+            gaps = self.live_blocking_reasons
+            if gaps:
+                raise ValueError(
+                    "TRADING_MODE=live is refused until every live condition "
+                    "holds: " + "; ".join(gaps)
+                )
+
+        if self.mt5_live_trading_enabled:
+            gaps: list[str] = []
+            if not self.live_trading_permitted:
+                gaps.append("live trading is not permitted by this deployment")
+            if str(self.mt5_environment).strip().lower() != "live":
+                gaps.append("MT5_ENVIRONMENT must be 'live'")
+            if self.mt5_simulated:
+                gaps.append(
+                    "MT5_SIMULATED must be false: a live account needs a real terminal"
+                )
+            if gaps:
+                raise ValueError(
+                    "MT5_LIVE_TRADING_ENABLED=true is refused: " + "; ".join(gaps)
+                )
+
+        if not self.ctrader_is_demo:
+            gaps = []
+            if not self.live_trading_permitted:
+                gaps.append("live trading is not permitted by this deployment")
+            if self.ctrader_execution_simulated:
+                gaps.append(
+                    "CTRADER_EXECUTION_SIMULATED must be false: a live account "
+                    "needs the real orders session"
+                )
+            if not looks_like_live_host(self.ctrader_host):
+                gaps.append(
+                    f"CTRADER_HOST={self.ctrader_host!r} is not a live host; a live "
+                    "account needs the live proxy"
+                )
+            if gaps:
+                raise ValueError(
+                    "CTRADER_IS_DEMO=false is refused: " + "; ".join(gaps)
+                )
+
+        # The host and the declaration must agree in both directions. A live
+        # declaration behind a demo proxy is checked above; a demo declaration
+        # behind a live host is refused here. The execution environment is a
+        # separate fact: a live MT5 deployment may still keep cTrader on demo.
+        if self.ctrader_is_demo and looks_like_live_host(self.ctrader_host):
             raise ValueError(
-                "MT5_LIVE_TRADING_ENABLED cannot be enabled: this build has no "
-                "live MT5 execution path. The connector is demo-only."
+                "CTRADER_IS_DEMO=true cannot use a live cTrader host; "
+                f"CTRADER_HOST={self.ctrader_host!r}"
             )
-        return value
+        return self
+
+    @model_validator(mode="after")
+    def _mt5_live_flag_is_consistent(self) -> "Settings":
+        """A live MT5 flag whose environment says demo is a contradiction."""
+
+        if self.mt5_live_trading_enabled and self.mt5_environment == "demo":
+            raise ValueError(
+                "MT5_LIVE_TRADING_ENABLED=true contradicts MT5_ENVIRONMENT=demo"
+            )
+        return self
 
     @model_validator(mode="after")
     def _auth_guard(self) -> "Settings":
@@ -692,34 +795,52 @@ class Settings(BaseSettings):
                     "CTRADER_EXECUTION_SIMULATED=false opens the real orders-scope "
                     "session, so it also requires ctrader_execution_enabled=true"
                 )
-            if not self.ctrader_is_demo:
+            if not self.ctrader_is_demo and not self.live_trading_permitted:
                 raise ValueError(
-                    "CTRADER_EXECUTION_SIMULATED=false is refused on a live account; "
-                    "only demo cTrader execution is supported by this build"
+                    "CTRADER_EXECUTION_SIMULATED=false is refused on a live account "
+                    "until the deployment permits live trading (AM-1 §1.5): "
+                    "LIVE_TRADING_ENABLED, EXECUTION_LAYER_ENABLED, "
+                    "EXECUTION_ENVIRONMENT=live, the exact acknowledgement phrase, "
+                    "an authenticated API and APP_ENV in staging/production"
                 )
         if self.ctrader_demo_autotrade_enabled:
             # The signal-to-order driver has its own gate.  It can never be
             # switched on by approving market data or account monitoring.
             if not self.ctrader_execution_enabled:
                 raise ValueError(
-                    "CTRADER_DEMO_AUTOTRADE_ENABLED requires "
+                    "CTRADER_AUTOTRADE_ENABLED requires "
                     "CTRADER_EXECUTION_ENABLED=true: the orders scope needs its "
                     "own approval"
                 )
             if not self.ctrader_api_approved:
                 raise ValueError(
-                    "CTRADER_DEMO_AUTOTRADE_ENABLED requires CTRADER_API_APPROVED=true"
+                    "CTRADER_AUTOTRADE_ENABLED requires CTRADER_API_APPROVED=true"
                 )
-            if not self.ctrader_is_demo:
-                raise ValueError(
-                    "CTRADER_DEMO_AUTOTRADE_ENABLED is demo-only; a live account "
-                    "is refused by this build"
-                )
-            if self.execution_environment != "demo":
-                raise ValueError(
-                    "CTRADER_DEMO_AUTOTRADE_ENABLED requires "
-                    "EXECUTION_ENVIRONMENT=demo"
-                )
+            # AM-2: the driver follows the account, not a hard-coded demo
+            # assumption.  A demo account keeps the demo-only execution
+            # environment; a live account additionally needs the conjunction,
+            # which ``_live_requires_full_permission`` already enforces for
+            # ``CTRADER_IS_DEMO=false`` but which is repeated here so the error
+            # names the driver.
+            if self.ctrader_is_demo:
+                if self.execution_environment != "demo":
+                    raise ValueError(
+                        "CTRADER_AUTOTRADE_ENABLED on a demo account requires "
+                        "EXECUTION_ENVIRONMENT=demo"
+                    )
+            else:
+                if self.execution_environment != "live":
+                    raise ValueError(
+                        "CTRADER_AUTOTRADE_ENABLED on a live account requires "
+                        "EXECUTION_ENVIRONMENT=live; a demo execution "
+                        "environment cannot drive a real-money account"
+                    )
+                if not self.live_trading_permitted:
+                    raise ValueError(
+                        "CTRADER_AUTOTRADE_ENABLED on a live account requires the "
+                        "full live conjunction: "
+                        + "; ".join(self.live_blocking_reasons)
+                    )
         return self
 
     @model_validator(mode="after")
@@ -817,12 +938,74 @@ class Settings(BaseSettings):
         return round(float(self.account_balance) * self.risk_per_trade_pct / 100.0, 2)
 
     @property
+    def live_blocking_reasons(self) -> list[str]:
+        """Every AM-1 §1.1 condition that is currently false, in a stable order.
+
+        An empty list means the deployment may place a real-money order (the
+        account and the kill switch are checked at submission time, not here).
+        This property never raises: callers decide whether a gap is a refusal or
+        a report, which is what lets the same list drive validation, the API
+        payload and the console.
+        """
+
+        gaps: list[str] = []
+        if self.app_env not in LIVE_ENVIRONMENTS:
+            gaps.append(
+                f"APP_ENV must be one of {LIVE_ENVIRONMENTS} (is {self.app_env!r})"
+            )
+        if not self.live_trading_enabled:
+            gaps.append("LIVE_TRADING_ENABLED must be true")
+        if not self.execution_layer_enabled:
+            gaps.append("EXECUTION_LAYER_ENABLED must be true")
+        if self.execution_environment != "live":
+            gaps.append("EXECUTION_ENVIRONMENT must be live")
+        if not self.live_acknowledgement_ok:
+            gaps.append(
+                "LIVE_TRADING_ACKNOWLEDGEMENT must equal the documented phrase"
+            )
+        if not (self.api_auth_enabled and self.api_keys):
+            gaps.append(
+                "API_AUTH_ENABLED must be true with a key of legal length"
+            )
+        if self.execution_enabled:
+            gaps.append(
+                "EXECUTION_ENABLED must be false (retired research switch)"
+            )
+        if self.trading_mode not in ALLOWED_TRADING_MODES:
+            gaps.append(f"TRADING_MODE must be one of {ALLOWED_TRADING_MODES}")
+        return gaps
+
+    @property
+    def live_trading_permitted(self) -> bool:
+        """The single live-money conjunction (Constitution Article 1.1).
+
+        Implemented once and called by every gate: config validation, the
+        authorisation layer, the broker adapters, the engine factory and the
+        safety report. No layer may re-implement or weaken this list.
+        """
+
+        return not self.live_blocking_reasons
+
+    @property
     def is_safe(self) -> bool:
         return (
-            not self.live_trading_enabled
+            (not self.live_trading_enabled or self.live_trading_permitted)
             and not self.execution_enabled
             and self.trading_mode in ALLOWED_TRADING_MODES
+            and (self.trading_mode != "live" or self.live_trading_permitted)
         )
+
+    @property
+    def analysis_mode_label(self) -> str:
+        """The mode label a **simulated** record carries (Article 1.8).
+
+        ``TRADING_MODE=live`` describes the deployment, not a paper run: a paper
+        signal is still a paper signal, so the label falls back to ``paper``
+        when the deployment is live rather than stamping simulated work as a
+        broker fact.
+        """
+
+        return "paper" if self.trading_mode == "live" else self.trading_mode
 
     @property
     def ctrader_symbol_map(self) -> dict[str, int]:
@@ -894,19 +1077,26 @@ class Settings(BaseSettings):
 
     @property
     def mt5_connector_ready(self) -> bool:
-        """Whether a demo MT5 session may be opened at all.
+        """Whether an MT5 session may be opened at all.
 
         Every condition must hold and a missing value is a refusal, never a
-        default.  ``MT5_ENVIRONMENT`` must be the explicit string ``demo``; an
-        unset environment is *not* treated as demo, because "unset" and "demo"
-        are different facts and only one of them is safe to act on.
+        default.  ``MT5_ENVIRONMENT`` must be the explicit string ``demo`` (or
+        ``live`` with the AM-1 conjunction satisfied); an unset environment is
+        *not* treated as demo, because "unset" and "demo" are different facts
+        and only one of them is safe to act on.
         """
 
-        return bool(
-            self.mt5_enabled
-            and str(self.mt5_environment).strip().lower() == "demo"
-            and not self.mt5_live_trading_enabled
-        )
+        enabled = bool(self.mt5_enabled)
+        environment = str(self.mt5_environment).strip().lower()
+        if environment == "demo":
+            return bool(enabled and not self.mt5_live_trading_enabled)
+        if environment == "live":
+            return bool(
+                enabled
+                and self.mt5_live_trading_enabled
+                and self.live_trading_permitted
+            )
+        return False
 
     @property
     def mt5_uses_real_terminal(self) -> bool:

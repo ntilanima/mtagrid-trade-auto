@@ -35,7 +35,7 @@ from app.broker.ctrader_protocol import (
 )
 from app.broker.ctrader_transport import CTraderJSONTransport
 from app.broker.ctrader_ws_transport import CTraderWebSocketTransport
-from app.config import Settings, settings
+from app.config import Settings, looks_like_live_host, settings
 from app.market_data.base import MarketDataProvider, ProviderHealth
 from app.market_data.instruments import get_instrument, normalise_symbol, normalise_timeframe
 from app.market_data.quality import normalise_candles
@@ -162,10 +162,15 @@ class CTraderReadOnlyProvider(MarketDataProvider):
     """Read-only adapter for an approved cTrader Open API application.
 
     Real candles are only fetched when all of the following hold: Spotware
-    approval is recorded, credentials are present, the account is demo, the
-    transport is explicitly enabled and a symbol id is configured.  Otherwise
-    the provider fails with a clear error rather than pretending to be
-    connected or generating candles of its own.
+    approval is recorded, credentials are present, the transport is explicitly
+    enabled and a symbol id is configured.  Otherwise the provider fails with a
+    clear error rather than pretending to be connected or generating candles of
+    its own.
+
+    AM-2: the declaration may be ``demo`` **or** ``live``.  A read places no
+    order, so it does not need the money conjunction (Article 1.11) — but it is
+    still environment-honest: a live declaration must use a live host, and a
+    demo declaration must not, in both directions.
     """
 
     name = "ctrader"
@@ -190,9 +195,16 @@ class CTraderReadOnlyProvider(MarketDataProvider):
                 "cTrader credentials are incomplete. Set client id, client secret and access token "
                 "in the environment, never in source code."
             )
-        if not self.config.ctrader_is_demo:
+        if looks_like_live_host(self.config.ctrader_host) == self.config.ctrader_is_demo:
+            # AM-2 replaced the blanket demo-only refusal with the symmetric
+            # rule the rest of the broker layer already applies: the host and
+            # the declaration must agree.  A demo host behind a live
+            # declaration is as wrong as a live host behind a demo one.
             raise CTraderNotAuthorised(
-                "Only demo accounts are supported. Live accounts are outside the safety scope."
+                "CTRADER_HOST and CTRADER_IS_DEMO disagree: "
+                f"host={self.config.ctrader_host!r} "
+                f"is_demo={self.config.ctrader_is_demo}. A live declaration needs "
+                "a live proxy and a demo declaration needs a demo proxy."
             )
         self._transport = transport
         self._transport_lock = threading.Lock()

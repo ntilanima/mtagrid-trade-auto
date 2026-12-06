@@ -193,11 +193,27 @@ def test_live_needs_the_exact_acknowledgement_phrase():
             execution_environment="live",
             live_trading_acknowledgement=LIVE_ACKNOWLEDGEMENT_PHRASE.lower(),
         )
-    config = make_config(
+    # AM-1: the layer's own gates are necessary but no longer sufficient. The
+    # full deployment conjunction (live flag + production env + authenticated
+    # API) must also hold, so a layer-only live config is *not* permitted.
+    layer_only = make_config(
         execution_environment="live",
         live_trading_acknowledgement=LIVE_ACKNOWLEDGEMENT_PHRASE,
     )
+    assert ExecutionAuthorisation.from_settings(layer_only).live_allowed is False
+
+    from pydantic import SecretStr
+
+    config = layer_only.model_copy(
+        update=dict(
+            live_trading_enabled=True,
+            app_env="production",
+            api_auth_enabled=True,
+            api_key=SecretStr("k" * 32),
+        )
+    )
     authorisation = ExecutionAuthorisation.from_settings(config)
+    assert authorisation.live_permitted is True
     assert authorisation.live_allowed is True
 
 

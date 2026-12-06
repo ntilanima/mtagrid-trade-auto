@@ -24,7 +24,7 @@ Ubuntu host
 │   └── bridge/mt5_bridge/      ← FastAPI + official MetaTrader5 package
 │       └── one worker process per broker account
 └── Terminal
-    └── MetaTrader 5 + EGM demo account
+    └── MetaTrader 5 + the broker account (demo or live)
         (a Windows host, or Wine on this machine)
 ```
 
@@ -46,7 +46,7 @@ also true.
 
 | Component | File | Responsibility |
 |---|---|---|
-| Connection manager | `app/broker/mt5_connection.py` | The nine states, demo verification, backoff, heartbeat, per-account links |
+| Connection manager | `app/broker/mt5_connection.py` | The ten states, environment verification (demo **and** live), backoff, heartbeat, per-account links |
 | Gateway client | `app/broker/mt5_gateway.py` | HTTP contract: sessions, account, symbols, quote, candles, positions, orders, history, reconcile, send/modify/close/cancel |
 | Account adapter | `app/broker/mt5_account.py` | `BrokerAdapter` implementation used by engines and sessions |
 | Backends | `app/broker/mt5.py` | `SimulatedMT5Backend` (tests), `MT5BridgeBackend` (gateway), `MT5PythonBackend` (Windows-only) |
@@ -69,8 +69,9 @@ answers proves nothing about whose money is behind it.
 | `AUTHENTICATION_FAILED` | Wrong login/password, or the terminal rejected the session. |
 | `BROKER_UNAVAILABLE` | The broker did not answer in time (timeout, 5xx, dropped socket). |
 | `TERMINAL_UNAVAILABLE` | No terminal, or the terminal is not running on the gateway host. |
-| `ACCOUNT_UNVERIFIED` | The account answered but **did not prove it is a demo account**. |
-| `DEMO_VERIFIED` | Explicit demo classification from the broker. The only state that permits reads. |
+| `ACCOUNT_UNVERIFIED` | The account answered but **did not prove the environment the session declared**. |
+| `DEMO_VERIFIED` | Explicit demo classification from the broker, matching a demo declaration. Permits reads. |
+| `LIVE_VERIFIED` | Explicit real-account classification from the broker, matching a live declaration (AM-2). Permits reads. |
 | `ERROR` | Anything unclassified. Treated as fatal until an operator looks. |
 
 Transitions are recorded in a bounded per-account history
@@ -97,7 +98,9 @@ is one sentence long: **only an explicit demo classification passes.**
 That last row is the point: demo and live accounts share numbering at most
 brokers, so a payload that merely *looks* like a demo account is refused.
 `app/broker/mt5_account.py` uses the same helper, so the adapter and the manager
-cannot disagree.
+cannot disagree. Since AM-2 the mirror helper
+(`verify_live_environment`) applies to a live declaration: an unstated
+environment is refused in both directions, never assumed.
 
 ---
 

@@ -901,24 +901,47 @@ class MT5PythonBackend:
             return payload
         raw = info._asdict() if hasattr(info, "_asdict") else dict(info)
         is_demo = raw.get("trade_mode") == 0 if raw.get("trade_mode") is not None else None
+        # AM-2: which environment this deployment declared.  A live account is
+        # only "verified" when the declaration says live *and* the conjunction
+        # permits real money; otherwise it is the refusal it has always been.
+        declared_live = str(self.config.mt5_environment).strip().lower() == "live"
+        permitted_live = declared_live and self.config.live_trading_permitted
+        matches = (is_demo is True and not declared_live) or (
+            is_demo is False and permitted_live
+        )
         payload.update(
             {
                 "authenticated": True,
                 "is_demo": is_demo,
-                "account_verified": bool(is_demo),
-                "trade_allowed": bool(is_demo) and bool(self.initialised),
+                "declared_environment": "live" if declared_live else "demo",
+                "account_verified": bool(matches),
+                "trade_allowed": bool(matches) and bool(self.initialised),
                 "state": (
-                    "live_account_refused"
+                    ("connected" if self.initialised else "authenticated")
+                    if matches
+                    else "live_account_refused"
                     if is_demo is False
-                    else "connected"
-                    if self.initialised
-                    else "authenticated"
+                    else "account_mismatch"
                 ),
                 "currency": raw.get("currency"),
             }
         )
-        if is_demo is False:
-            payload["detail"] = "the terminal is logged into a live account"
+        if not matches:
+            if is_demo is None:
+                payload["detail"] = (
+                    "the terminal did not report whether the account is demo or "
+                    "live; an unverified environment is refused"
+                )
+            elif is_demo is False:
+                payload["detail"] = (
+                    "the terminal is logged into a live account but this "
+                    "deployment does not permit live trading"
+                )
+            else:
+                payload["detail"] = (
+                    "the terminal is logged into a demo account but this "
+                    "deployment declared the live environment"
+                )
         return payload
 
 
@@ -1010,8 +1033,8 @@ class MT5Adapter(BrokerAdapter):
         ``terminal_unavailable``, ``not_authenticated``, ``live_account_refused``,
         ``account_mismatch``, ``authenticated``, ``connected`` or ``disconnected``.
         ``healthy`` is true only when *this* process holds a connected adapter
-        whose account the terminal has verified as a demo account — a running
-        process is not a healthy broker.
+        whose account the terminal has verified as the environment the deployment
+        declared — a running process is not a healthy broker.
         """
 
         if self.config.mt5_simulated:
@@ -1043,9 +1066,16 @@ class MT5Adapter(BrokerAdapter):
                 }
         connected = bool(self.is_connected)
         state = str(detail.get("state") or ("disconnected" if not connected else "connected"))
-        verified = detail.get("is_demo") is not False and bool(
-            detail.get("account_verified", True)
-        )
+        # AM-2: a verified live account is healthy when this deployment declared
+        # and permits live trading; only an *unpermitted* live account is the
+        # `live_account_refused` failure it used to always be.
+        declared_live = str(self.config.mt5_environment).strip().lower() == "live"
+        permits_live = declared_live and self.config.live_trading_permitted
+        is_demo = detail.get("is_demo")
+        environment_ok = is_demo is not False or permits_live
+        if is_demo is True and declared_live:
+            environment_ok = False
+        verified = environment_ok and bool(detail.get("account_verified", True))
         unhealthy_states = {
             "bridge_unreachable",
             "terminal_unavailable",

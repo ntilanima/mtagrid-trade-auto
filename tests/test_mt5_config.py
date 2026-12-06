@@ -28,14 +28,21 @@ def test_an_unset_environment_is_not_treated_as_demo():
     assert config.mt5_connector_ready is False
 
 
-def test_a_live_environment_is_never_ready():
+def test_a_live_environment_is_not_ready_without_the_conjunction():
+    """AM-2: live is reachable, but never on the environment string alone.
+
+    ``tests/test_live_brokers.py`` proves the permitting case; here the point is
+    that ``MT5_ENVIRONMENT=live`` by itself still opens nothing.
+    """
+
     config = Settings(mt5_enabled=True, mt5_environment="live")
 
     assert config.mt5_connector_ready is False
 
 
-def test_enabling_mt5_live_trading_refuses_to_boot():
-    """There is no live MT5 path, so the honest answer is a refusal at start-up."""
+def test_enabling_mt5_live_trading_alone_refuses_to_boot():
+    """A live flag without the conjunction, the real transport and the live
+    environment is a contradiction, so the honest answer is a refusal at start-up."""
 
     with pytest.raises(ValidationError) as excinfo:
         Settings(mt5_live_trading_enabled=True)

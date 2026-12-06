@@ -33,6 +33,31 @@ def make_config(**overrides) -> Settings:
     return Settings(**values)
 
 
+def live_config(**overrides) -> Settings:
+    """A config forged into the full live conjunction, for readiness tests.
+
+    ``model_copy`` is used deliberately: the subject here is ``readiness()``,
+    not configuration validation (which has its own suite), and a production
+    ``Settings`` would drag in PostgreSQL and host list requirements that have
+    nothing to do with this unit.
+    """
+
+    from pydantic import SecretStr
+
+    base = make_config(
+        execution_environment="live",
+        live_trading_acknowledgement=LIVE_ACKNOWLEDGEMENT_PHRASE,
+    )
+    values = dict(
+        live_trading_enabled=True,
+        app_env="production",
+        api_auth_enabled=True,
+        api_key=SecretStr("k" * 32),
+    )
+    values.update(overrides)
+    return base.model_copy(update=values)
+
+
 def readiness(config: Settings | None = None, **kwargs) -> dict:
     policy = ExecutionAuthorisation.from_settings(config or make_config())
     arguments = dict(
@@ -92,12 +117,7 @@ def test_paper_is_never_part_of_the_decision():
 
 
 def test_a_demo_session_never_makes_a_live_scope_ready():
-    policy = ExecutionAuthorisation.from_settings(
-        make_config(
-            execution_environment="live",
-            live_trading_acknowledgement=LIVE_ACKNOWLEDGEMENT_PHRASE,
-        )
-    )
+    policy = ExecutionAuthorisation.from_settings(live_config())
 
     # Live is permitted by policy, but the session in hand is a demo one.
     result = readiness(authorisation=policy, session_environments={"ctrader": "demo"})
@@ -108,12 +128,7 @@ def test_a_demo_session_never_makes_a_live_scope_ready():
 
 
 def test_a_live_scope_can_be_ready_when_the_session_is_live():
-    policy = ExecutionAuthorisation.from_settings(
-        make_config(
-            execution_environment="live",
-            live_trading_acknowledgement=LIVE_ACKNOWLEDGEMENT_PHRASE,
-        )
-    )
+    policy = ExecutionAuthorisation.from_settings(live_config())
 
     result = readiness(
         authorisation=policy,

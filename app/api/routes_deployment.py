@@ -32,7 +32,8 @@ def readiness() -> dict[str, Any]:
     payload["deployment"] = {
         "engine_runner": settings.engine_runner,
         "process_isolation": settings.engine_runner == "process",
-        "live_trading_locked": not bool(settings.live_trading_enabled),
+        "live_trading_locked": not settings.live_trading_permitted,
+        "live_blocking_reasons": settings.live_blocking_reasons,
     }
     return payload
 

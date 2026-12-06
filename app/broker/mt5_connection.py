@@ -8,13 +8,14 @@ verified before any money figure or any order is trusted.
 
 Three rules shape this module:
 
-1. **A demo connection is not reported until the environment is verified.**  A
+1. **A connection is not reported until the environment is verified.**  A
    gateway that omits ``is_demo`` is not "probably demo" — it is unverified, and
-   the manager says so.
-2. **Nothing here can enable live trading.**  The gates come from the process
-   environment (``MT5_ENABLED``, ``MT5_ENVIRONMENT=demo``,
-   ``MT5_LIVE_TRADING_ENABLED=false``) and a refusal raises rather than
-   returning a falsy value a caller might ignore.
+   the manager says so.  The proof is directional: a ``demo`` session must prove
+   a demo account and a ``live`` session must prove a real one.
+2. **Nothing here can enable live trading on its own.**  The gates come from the
+   process environment (``MT5_ENABLED``, ``MT5_ENVIRONMENT``,
+   ``MT5_LIVE_TRADING_ENABLED`` and the AM-1 conjunction) and a refusal raises
+   rather than returning a falsy value a caller might ignore.
 3. **The account number is never evidence.**  Demo and live accounts are
    numbered identically by most brokers, so ``is_demo`` and the server string are
    the only facts that count.
@@ -42,15 +43,21 @@ __all__ = [
     "manager",
     "reset_connections",
     "verify_demo_environment",
+    "verify_live_environment",
 ]
 
 
 class MT5ConnectionState:
-    """The nine states an MT5 link can be in.
+    """The ten states an MT5 link can be in.
 
-    ``DEMO_VERIFIED`` is deliberately separate from ``CONNECTED``: a socket that
-    answers is not the same fact as an account whose environment has been proved
-    to be a demo account.
+    ``DEMO_VERIFIED`` and ``LIVE_VERIFIED`` are deliberately separate from
+    ``CONNECTED``: a socket that answers is not the same fact as an account
+    whose environment has been proved to match the deployment's declaration.
+
+    AM-2 added ``LIVE_VERIFIED``. The vocabulary grew from nine states to ten
+    rather than reusing ``DEMO_VERIFIED`` for a real-money account, because a
+    state that says "demo" about a live link is exactly the kind of dishonest
+    label Article 4 forbids.
     """
 
     DISCONNECTED = "DISCONNECTED"
@@ -61,6 +68,7 @@ class MT5ConnectionState:
     TERMINAL_UNAVAILABLE = "TERMINAL_UNAVAILABLE"
     ACCOUNT_UNVERIFIED = "ACCOUNT_UNVERIFIED"
     DEMO_VERIFIED = "DEMO_VERIFIED"
+    LIVE_VERIFIED = "LIVE_VERIFIED"
     ERROR = "ERROR"
 
     ALL = (
@@ -72,11 +80,15 @@ class MT5ConnectionState:
         TERMINAL_UNAVAILABLE,
         ACCOUNT_UNVERIFIED,
         DEMO_VERIFIED,
+        LIVE_VERIFIED,
         ERROR,
     )
 
     #: States in which a session exists and may answer reads.
-    OPEN_STATES = (CONNECTED, DEMO_VERIFIED)
+    OPEN_STATES = (CONNECTED, DEMO_VERIFIED, LIVE_VERIFIED)
+
+    #: States in which the environment has been proved to match the declaration.
+    VERIFIED_STATES = (DEMO_VERIFIED, LIVE_VERIFIED)
 
 
 class MT5ConnectionError(RuntimeError):
@@ -93,7 +105,7 @@ class MT5ConnectionError(RuntimeError):
 
 
 class MT5EnvironmentRefused(MT5ConnectionError):
-    """The account is live, or its environment could not be proved to be demo."""
+    """The environment could not be proved to match the declaration."""
 
     state = MT5ConnectionState.ACCOUNT_UNVERIFIED
     code = "MT5_ENVIRONMENT_REFUSED"
@@ -151,6 +163,34 @@ def verify_demo_environment(payload: Mapping[str, Any]) -> tuple[bool, str]:
     return True, "the payload reports a demo account"
 
 
+def verify_live_environment(payload: Mapping[str, Any]) -> tuple[bool, str]:
+    """Decide whether a broker account payload is a verified **live** account.
+
+    The mirror of :func:`verify_demo_environment`, and equally fail-closed: a
+    payload that does not *say* it is live is refused, so a gateway that omits
+    the field can never be mistaken for a real-money account.
+    """
+
+    if not isinstance(payload, Mapping):
+        return False, "the account payload is not an object"
+
+    environment = str(payload.get("environment") or "").strip().lower()
+    if environment == "demo":
+        return False, "the payload declares a demo environment"
+    if environment == "live":
+        return True, "the payload declares a live environment"
+
+    is_demo = _as_bool(payload.get("is_demo"))
+    if is_demo is None:
+        return False, (
+            "the payload does not say whether the account is demo or live; "
+            "an unverified environment is refused rather than assumed"
+        )
+    if is_demo is True:
+        return False, "the payload reports a demo account"
+    return True, "the payload reports a live account"
+
+
 @dataclass
 class MT5Link:
     """Everything known about one account's MT5 link, in one place."""
@@ -162,7 +202,11 @@ class MT5Link:
     connects: int = 0
     heartbeats: int = 0
     failures: int = 0
+    #: AM-2: which environment the session *declared*. A link remembers it so a
+    #: heartbeat re-verifies the same direction the session was opened in.
+    environment: str = "demo"
     verified_demo: bool = False
+    verified_live: bool = False
     server: str = ""
     login_masked: str = ""
     connected_at: datetime | None = None
@@ -184,13 +228,22 @@ class MT5Link:
     def is_open(self) -> bool:
         return self.state in MT5ConnectionState.OPEN_STATES
 
+    @property
+    def verified(self) -> bool:
+        """True when the environment was proved to match the declaration."""
+
+        return bool(self.verified_demo or self.verified_live)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "account_id": self.account_id,
             "state": self.state,
             "reason": self.reason,
             "is_open": self.is_open,
+            "environment": self.environment,
+            "verified": self.verified,
             "verified_demo": self.verified_demo,
+            "verified_live": self.verified_live,
             "server": self.server,
             "login": self.login_masked,
             "attempts": self.attempts,
@@ -278,19 +331,42 @@ class MT5ConnectionManager:
 
     # --- gates ---------------------------------------------------------
     def refusal(self) -> str:
-        """The reason no MT5 session may be opened, or an empty string."""
+        """The reason no MT5 session may be opened, or an empty string.
+
+        AM-2: ``demo`` and ``live`` are both openable.  A live session needs the
+        AM-1 conjunction *and* ``MT5_LIVE_TRADING_ENABLED``, because the two
+        switches say different things: the conjunction permits real money, the
+        MT5 flag says this connector is the one carrying it.  ``unset`` remains a
+        refusal — "unset" and "demo" are different facts.
+        """
 
         if not self.config.mt5_enabled:
             return "MT5_ENABLED is false; the connector is switched off"
         environment = str(self.config.mt5_environment).strip().lower()
-        if environment != "demo":
-            return (
-                "MT5_ENVIRONMENT must be explicitly 'demo' (it is "
-                f"{environment or 'unset'!r}); this build opens demo sessions only"
-            )
-        if self.config.mt5_live_trading_enabled:
-            return "MT5_LIVE_TRADING_ENABLED must remain false"
-        return ""
+        if environment == "demo":
+            if self.config.mt5_live_trading_enabled:
+                return (
+                    "MT5_LIVE_TRADING_ENABLED=true contradicts "
+                    "MT5_ENVIRONMENT=demo"
+                )
+            return ""
+        if environment == "live":
+            if not self.config.mt5_live_trading_enabled:
+                return (
+                    "MT5_ENVIRONMENT=live requires MT5_LIVE_TRADING_ENABLED=true: "
+                    "the environment says where to connect, the flag says this "
+                    "connector may carry real money"
+                )
+            if not self.config.live_trading_permitted:
+                return (
+                    "MT5_ENVIRONMENT=live needs the full live conjunction: "
+                    + "; ".join(self.config.live_blocking_reasons)
+                )
+            return ""
+        return (
+            "MT5_ENVIRONMENT must be explicitly 'demo' or 'live' (it is "
+            f"{environment or 'unset'!r})"
+        )
 
     def require_permitted(self) -> None:
         reason = self.refusal()
@@ -349,12 +425,24 @@ class MT5ConnectionManager:
         """Open and *verify* one account's session.
 
         Returns the verified account payload.  Raises when the environment cannot
-        be proved to be demo — there is no "connected but unverified" return
-        value for a caller to use by mistake.
+        be proved to match the declaration — there is no "connected but
+        unverified" return value for a caller to use by mistake.  The declared
+        environment decides which proof is required: a demo session must prove a
+        demo account, a live session must prove a real one (AM-2).
         """
 
         self.require_permitted()
+        environment = str(self.config.mt5_environment).strip().lower()
+        verify = (
+            verify_live_environment if environment == "live" else verify_demo_environment
+        )
+        verified_state = (
+            MT5ConnectionState.LIVE_VERIFIED
+            if environment == "live"
+            else MT5ConnectionState.DEMO_VERIFIED
+        )
         link = self.link(account_id)
+        link.environment = environment
         with self._lock:
             link.record(MT5ConnectionState.CONNECTING)
             link.next_retry_at = None
@@ -370,7 +458,7 @@ class MT5ConnectionManager:
                 client.start_session(
                     account_id,
                     **dict(credentials or {}),
-                    environment="demo",
+                    environment=environment,
                     symbols=symbols or None,
                 )
                 payload = client.account(account_id)
@@ -410,9 +498,10 @@ class MT5ConnectionManager:
                     continue
                 raise last_error from exc
 
-            verified, reason = verify_demo_environment(payload)
+            verified, reason = verify(payload)
             if not verified:
                 link.verified_demo = False
+                link.verified_live = False
                 link.record(MT5ConnectionState.ACCOUNT_UNVERIFIED, reason)
                 self._close_client(account_id)
                 _notify(
@@ -422,17 +511,19 @@ class MT5ConnectionManager:
                 )
                 raise MT5EnvironmentRefused(reason)
 
-            link.verified_demo = True
+            link.verified_demo = environment == "demo"
+            link.verified_live = environment == "live"
             link.server = str(payload.get("server") or "")
             link.login_masked = _mask(str(payload.get("login") or ""))
             link.connected_at = _utcnow()
             link.last_heartbeat_at = link.connected_at
             link.connects += 1
-            link.record(MT5ConnectionState.DEMO_VERIFIED, reason)
+            link.record(verified_state, reason)
             logger.info(
-                "MT5 demo account verified",
+                "MT5 %s account verified",
+                environment,
                 extra={
-                    "event": "mt5_demo_verified",
+                    "event": f"mt5_{environment}_verified",
                     "account": account_id,
                     "server": link.server,
                     "login": link.login_masked,
@@ -441,8 +532,8 @@ class MT5ConnectionManager:
             # The masked login and the server are the only account facts that
             # ever leave this process in a notification.
             _notify(
-                "mt5_demo_verified",
-                f"MT5 demo verified: {link.server or 'server unknown'} "
+                f"mt5_{environment}_verified",
+                f"MT5 {environment} verified: {link.server or 'server unknown'} "
                 f"({link.login_masked or 'login unknown'})",
                 account=account_id,
             )
@@ -457,6 +548,7 @@ class MT5ConnectionManager:
         with self._lock:
             self._close_client(account_id)
             link.verified_demo = False
+            link.verified_live = False
             link.record(MT5ConnectionState.DISCONNECTED)
         logger.info(
             "MT5 session closed",
@@ -470,20 +562,20 @@ class MT5ConnectionManager:
         return self.connect(account_id, **kwargs)
 
     def is_connected(self, account_id: str) -> bool:
-        return self.link(account_id).state == MT5ConnectionState.DEMO_VERIFIED
+        return self.link(account_id).state in MT5ConnectionState.VERIFIED_STATES
 
     def client_for(self, account_id: str) -> Any:
         """The open client for ``account_id``, or a refusal.
 
         Reads (quotes, candles, positions, history) go through the client this
-        manager opened, so they cannot accidentally reach a session that was
-        never verified as demo.
+        manager opened, so they cannot accidentally reach a session whose
+        environment was never proved to match the declaration.
         """
 
         link = self.link(account_id)
-        if not link.is_open or not link.verified_demo:
+        if not link.is_open or not link.verified:
             raise MT5EnvironmentRefused(
-                "no verified demo session is open for this account "
+                "no verified session is open for this account "
                 f"(state {link.state}); open one before reading",
                 state=MT5ConnectionState.DISCONNECTED,
                 code="MT5_NOT_CONNECTED",
@@ -522,16 +614,24 @@ class MT5ConnectionManager:
             )
             return link.to_dict()
 
-        verified, reason = verify_demo_environment(payload)
+        if link.environment == "live":
+            verified, reason = verify_live_environment(payload)
+            verified_state = MT5ConnectionState.LIVE_VERIFIED
+        else:
+            verified, reason = verify_demo_environment(payload)
+            verified_state = MT5ConnectionState.DEMO_VERIFIED
         link.heartbeats += 1
         link.last_heartbeat_at = _utcnow()
         if not verified:
-            # An account that stops proving it is demo is demoted immediately.
+            # An account that stops proving the environment it declared is
+            # demoted immediately.
             link.verified_demo = False
+            link.verified_live = False
             link.record(MT5ConnectionState.ACCOUNT_UNVERIFIED, reason)
             return link.to_dict()
-        link.verified_demo = True
-        link.state = MT5ConnectionState.DEMO_VERIFIED
+        link.verified_demo = link.environment == "demo"
+        link.verified_live = link.environment == "live"
+        link.state = verified_state
         link.reason = reason
         return link.to_dict()
 

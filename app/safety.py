@@ -1,10 +1,14 @@
 """Safety guards shared by every layer of MtaaGrid Auto.
 
-The platform is research and paper-trading only.  These helpers make that
-constraint explicit and testable:
+The platform runs research and paper trading by default, and can place a broker
+order only through the opt-in execution layer. These helpers make that contract
+explicit and testable:
 
-* :func:`validate_safety` refuses to boot an unsafe configuration.
-* :func:`safety_status` exposes the mode to the dashboard and API.
+* :func:`validate_safety` refuses to boot an unsafe configuration (an incomplete
+  live conjunction, the retired research flag, a live cTrader declaration that
+  the deployment does not permit).
+* :func:`safety_status` exposes the mode to the dashboard and API, including
+  *which* live condition is missing rather than an opaque "no".
 * :data:`FORBIDDEN_REQUEST_PATTERN` blocks any request that tries to reach
   an order, execution or funding endpoint.
 """
@@ -43,16 +47,28 @@ def validate_safety(config: Settings | None = None) -> dict:
     problems: list[str] = []
 
     if cfg.live_trading_enabled:
-        problems.append("live_trading_enabled must be false")
+        gaps = cfg.live_blocking_reasons
+        if gaps:
+            problems.append("live trading is incomplete: " + "; ".join(gaps))
     if cfg.execution_enabled:
-        problems.append("execution_enabled must be false (no execution code exists)")
+        problems.append(
+            "execution_enabled must be false (it is the retired research switch; "
+            "the execution layer's permission is EXECUTION_LAYER_ENABLED)"
+        )
     if cfg.trading_mode not in ALLOWED_TRADING_MODES:
         problems.append(f"trading_mode must be one of {ALLOWED_TRADING_MODES}")
     if cfg.account_currency not in ("USD", "KES"):
         problems.append("account_currency must be USD or KES")
-    if cfg.ctrader_api_approved and not cfg.ctrader_is_demo:
-        # A live cTrader account is never authorized by configuration alone.
-        problems.append("ctrader_is_demo must be true; live accounts are not supported")
+    if (
+        cfg.ctrader_api_approved
+        and not cfg.ctrader_is_demo
+        and not cfg.live_trading_permitted
+    ):
+        # A live cTrader account is never authorised by one flag.
+        problems.append(
+            "ctrader_is_demo=false requires the full live conjunction "
+            "(Settings.live_trading_permitted)"
+        )
 
     if problems:
         raise SafetyViolation("Unsafe configuration: " + "; ".join(problems))
@@ -73,17 +89,21 @@ def safety_status(config: Settings | None = None) -> dict:
     )
     return {
         "mode": cfg.trading_mode,
-        "live_trading_enabled": False,
-        "execution_enabled": False,
+        "live_trading_enabled": cfg.live_trading_enabled,
+        "execution_enabled": cfg.execution_enabled,
+        #: The AM-1 conjunction. True only when every condition holds; the gaps
+        #: are reported so an operator sees *which* condition is missing rather
+        #: than a single opaque "no".
+        "live_trading_permitted": cfg.live_trading_permitted,
+        "live_blocking_reasons": cfg.live_blocking_reasons,
         # This reports the live capability of the opt-in execution layer.  It
         # is False unless EXECUTION_LAYER_ENABLED is set, so the research API
         # cannot place an order and neither can the layer by accident.
         "order_placement_available": authorisation.permits(mode),
         "simulated_only": not authorisation.broker_order_capable,
         "all_adapters_simulated": authorisation.simulated_only,
-        #: True only when the live phrase and a live environment are both set.
-        #: It is reported, never assumed: the adapters still refuse a live
-        #: account and this build supports demo execution only.
+        #: True only when the conjunction holds at both the deployment and the
+        #: execution layer. It is reported, never assumed.
         "real_money_authorised": authorisation.live_allowed,
         "broker_permissions": {
             name: {
@@ -96,12 +116,18 @@ def safety_status(config: Settings | None = None) -> dict:
         "paper_label": PAPER_LABEL,
         "research_label": RESEARCH_LABEL,
         "notice": (
-            "The opt-in execution layer is enabled: it can submit demo broker "
-            "orders. Live orders stay locked."
-            if authorisation.broker_order_capable
+            "LIVE trading is permitted by this deployment: every AM-1 condition "
+            "holds and an individual account must still be authorised, with a "
+            "released kill switch, before an order is submitted."
+            if authorisation.live_allowed
             else (
-                "MtaaGrid Auto is research and paper-trading software. "
-                "No order can be routed to a broker and no live account is used."
+                "Demo execution only. Live orders need the full AM-1 conjunction; "
+                "the missing conditions are listed in live_blocking_reasons."
+                if authorisation.broker_order_capable
+                else (
+                    "MtaaGrid Auto is research and paper-trading software. "
+                    "No order can be routed to a broker and no live account is used."
+                )
             )
         ),
     }

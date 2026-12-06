@@ -59,9 +59,11 @@ so the Ubuntu application needed no protocol change to gain a real MT5 path.
   `trade_stops_level` / `trade_freeze_level` × `point`
 * a pending price must sit on the correct side of the market and outside the
   minimum distance
-* the account must still be a demo account (`trade_mode == 0`) and the login
-  must match `MT5_LOGIN` — re-checked on every state-changing call, so a
-  terminal switched to a live account mid-session is refused
+* the account must still match the environment the session declared — a demo
+  session needs `trade_mode == 0`, a live session needs a real account (AM-2) —
+  and the login must match the session's login, re-checked on every
+  state-changing call, so a terminal switched to a different account (or a
+  different kind of account) mid-session is refused
 
 ### "Acknowledged" is not "opened"
 
@@ -154,13 +156,13 @@ single "disconnected":
 
 | `state` | Meaning | Trading possible |
 |---|---|---|
-| `connected` | terminal logged in, demo verified, bridge initialised | yes |
-| `authenticated` | terminal logged in and demo verified, `/connect` not called yet | no |
+| `connected` | terminal logged in, environment verified against the declaration, bridge initialised | yes |
+| `authenticated` | terminal logged in and environment verified, `/connect` not called yet | no |
 | `not_authenticated` | terminal running, no account logged in | no |
 | `terminal_unavailable` | `MetaTrader5` package or the terminal itself is missing | no |
 | `bridge_unreachable` | the Ubuntu host cannot reach the bridge | no |
-| `live_account_refused` | the terminal is on a **live** account | no |
-| `account_mismatch` | the terminal is on a different login than `MT5_LOGIN` | no |
+| `live_account_refused` | the terminal is on a **live** account but this session/host declared demo (or the host forbids live) | no |
+| `account_mismatch` | the terminal is on a different login than requested, or on a demo account for a live declaration | no |
 | `simulated` | `MT5_SIMULATED=true`; no terminal is contacted | n/a |
 | `disconnected` | an adapter exists but this process is not connected | no |
 

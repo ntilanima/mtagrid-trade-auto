@@ -76,8 +76,8 @@ would create a second, unvalidated price path. MT5 bars belong in a
 
 | Module | Purpose | Orders? | Gates |
 |---|---|---|---|
-| `broker/ctrader.py` (`CTraderReadOnlyProvider`) | historical trendbars | **No** (`SUPPORTS_ORDER_PLACEMENT = False`) | `CTRADER_API_APPROVED` + credentials + demo + `CTRADER_TRANSPORT_ENABLED` |
-| `broker/ctrader_execution.py` (`CTraderExecutionAdapter`) | orders and positions | Yes | `CTRADER_EXECUTION_ENABLED` + `CTRADER_API_APPROVED` + demo + `CTRADER_EXECUTION_SIMULATED` |
+| `broker/ctrader.py` (`CTraderReadOnlyProvider`) | historical trendbars | **No** (`SUPPORTS_ORDER_PLACEMENT = False`) | `CTRADER_API_APPROVED` + credentials + a host that matches the declaration (demo **or** live, AM-2) + `CTRADER_TRANSPORT_ENABLED` |
+| `broker/ctrader_execution.py` (`CTraderExecutionAdapter`) | orders and positions | Yes | `CTRADER_EXECUTION_ENABLED` + `CTRADER_API_APPROVED` + a host matching the declaration + (`CTRADER_EXECUTION_SIMULATED` for a demo rehearsal, or the full live conjunction + account authorisation for real money) |
 
 * **Token lifecycle:** access and refresh tokens are `SecretStr`; expiry is
   reported by `token_status()`; an expired token fails closed instead of

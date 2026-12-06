@@ -104,11 +104,22 @@ def _execution_adapter(account: dict[str, Any], credentials: dict[str, str], con
         from app.broker.ctrader_session import CTraderAccountSession
 
         if account.get("environment") == "live":
+            # AM-1: the per-account adapter carries the same two keys the session
+            # does — the deployment's conjunction and the account's own recorded
+            # authorisation.
             from app.broker.errors import LiveTradingRefused
 
-            raise LiveTradingRefused(
-                "live execution is locked in this build", code="LIVE_ACCOUNT_LOCKED"
-            )
+            if not config.live_trading_permitted:
+                raise LiveTradingRefused(
+                    "live cTrader execution needs the full live conjunction: "
+                    + "; ".join(config.live_blocking_reasons),
+                    code="LIVE_ACCOUNT_LOCKED",
+                )
+            if not account.get("live_trading_authorised"):
+                raise LiveTradingRefused(
+                    "this account has no recorded live authorisation",
+                    code="LIVE_ACCOUNT_NOT_AUTHORISED",
+                )
         # The execution adapter needs the broker's symbol ids, and the session
         # is the documented way to learn them for this account.
         session = CTraderAccountSession(

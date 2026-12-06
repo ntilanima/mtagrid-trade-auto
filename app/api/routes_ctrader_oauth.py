@@ -136,7 +136,9 @@ def oauth_status() -> dict[str, Any]:
         "scopes": ["trading", "accounts"],
         "pending_flows": len(_PENDING),
         "demo_host": "demo.ctraderapi.com",
-        "live_host": "live.ctraderapi.com (locked in this build)",
+        "live_host": "live.ctraderapi.com",
+        "live_permitted": bool(settings.live_trading_permitted),
+        "live_blocking_reasons": settings.live_blocking_reasons,
         "note": (
             "Register the redirect URI on https://openapi.ctrader.com/apps, then set "
             "CTRADER_OAUTH_REDIRECT_URI. An authorisation code expires in about a "

@@ -113,26 +113,42 @@ def account_options() -> dict:
         "default_symbols": settings.symbol_list,
         "default_timeframes": settings.timeframe_list,
         "credential_storage_configured": settings.credential_key_configured,
-        "live_trading_permitted_by_deployment": bool(settings.live_trading_enabled),
+        #: The AM-1 conjunction. ``True`` means this deployment may place a
+        #: real-money order for an account that is itself authorised; the gaps
+        #: are listed so the form can show which condition is missing.
+        "live_trading_permitted_by_deployment": bool(settings.live_trading_permitted),
+        "live_blocking_reasons": settings.live_blocking_reasons,
         "owner_scope": settings.owner_scope,
         "note": (
             "A demo account cannot run a live execution mode and vice versa. Live "
-            "authorisation is a separate workflow and cannot be activated while "
-            "LIVE_TRADING_ENABLED is false."
+            "authorisation is a separate per-account workflow; it activates only "
+            "when this deployment permits live trading (APP_ENV in staging or "
+            "production, LIVE_TRADING_ENABLED, EXECUTION_LAYER_ENABLED, "
+            "EXECUTION_ENVIRONMENT=live, the exact acknowledgement phrase and an "
+            "authenticated API)."
         ),
     }
 
 
 @router.get("/engines")
 def list_engines() -> dict:
-    """Registered engines (registration only; supervision arrives in M4)."""
+    """Registered engines with their durable state.
+
+    Registration only, and that is the point: this route answers "which accounts
+    have an engine, and what does its record say", not "is it running". The live
+    supervisor view — including worker liveness and heartbeat staleness — is
+    ``GET /api/engines`` in :mod:`app.api.routes_engines`.
+    """
 
     service = AccountService()
     engines = service.list_engines()
     return {
         "count": len(engines),
         "engines": engines,
-        "note": "Registration only. Starting and stopping engines arrives in M4.",
+        "note": (
+            "Registration records only. Start, pause, resume, stop, restart and "
+            "the fleet view live under /api/engines."
+        ),
     }
 
 

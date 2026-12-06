@@ -1465,12 +1465,12 @@ class AccountService:
         actor: str = "operator",
         owner_scope: str | None = None,
     ) -> dict:
-        """Record a live-authorisation request, and refuse to activate it here.
+        """Record a live-authorisation request, and activate it only when permitted.
 
-        The request is captured with an actor and a timestamp so an approval
-        workflow has something to approve.  Activation additionally requires the
-        *deployment* to permit live trading, which this build does not: the
-        answer is a recorded request, never a silent enablement.
+        The request is always captured with an actor and a timestamp so the audit
+        trail exists even when activation is refused. Activation requires the
+        deployment to permit live trading (the AM-1 conjunction, not one flag);
+        otherwise the answer is a recorded request, never a silent enablement.
         """
 
         scope = (owner_scope or self.config.owner_scope or "default").strip().lower()
@@ -1494,8 +1494,8 @@ class AccountService:
                         }
                     ],
                 )
-            deployment_permits = bool(self.config.live_trading_enabled)
-            if deployment_permits:  # pragma: no cover - unreachable in this build
+            deployment_permits = bool(self.config.live_trading_permitted)
+            if deployment_permits:
                 row.live_trading_authorised = True
                 row.live_authorisation_state = "authorised"
                 row.live_authorised_at = _utc_now()
@@ -1619,7 +1619,7 @@ class AccountService:
             action="engine.register",
             actor=actor,
             new={"engine_id": public["engine_id"], "state": "STOPPED"},
-            detail="registered; supervision arrives in M4",
+            detail="registered; start and stop it from /api/engines",
         )
         public["created"] = True
         return public

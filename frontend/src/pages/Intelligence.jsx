@@ -124,6 +124,7 @@ export default function Intelligence({ meta, notify, navigate, focus }) {
   //: The six sources: every account type in the console's order, then the shared series.
   //: ``paper`` and ``shared`` fetch the same bars but mean different things; a broker
   //: source names the account it reads through, or says what would make it readable.
+  const livePermitted = Boolean(status.data?.live_trading?.permitted);
   const feedSources = useMemo(
     () =>
       FEED_SCOPES.map((scope) => {
@@ -143,14 +144,14 @@ export default function Intelligence({ meta, notify, navigate, focus }) {
           note: account
             ? `through ${account.name} · its own session`
             : live
-              ? 'no live session in this build'
+              ? 'no live session permitted in this deployment'
               : `no ${scope.label.split(' ')[0]} account registered`,
-          //: A live scope stays unavailable even if an account were registered: every
-          //: adapter refuses a live account, so offering it would promise bars that
-          //: cannot arrive.
-          available: Boolean(account) && !live,
+          //: A live scope is available only when a live account is registered
+          //: *and* the deployment permits live trading; otherwise offering it
+          //: would promise bars that cannot arrive.
+          available: Boolean(account) && (!live || livePermitted),
           short: live
-            ? 'This build has no live execution path and the adapters refuse a live account.'
+            ? 'Live trading is not permitted by this deployment; the safety panel lists the missing condition.'
             : `Register a ${scope.label} account (Settings → Account registry) to read its bars.`,
         };
       }).concat([
@@ -161,7 +162,7 @@ export default function Intelligence({ meta, notify, navigate, focus }) {
           available: true,
         },
       ]),
-    [feedAccounts]
+    [feedAccounts, livePermitted]
   );
 
   const dataset = data.data;

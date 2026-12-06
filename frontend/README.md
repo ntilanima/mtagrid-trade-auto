@@ -10,14 +10,25 @@ falls back to it when no bundle exists.
 1. **The browser enforces nothing.** Every restriction (live trading lock, kill
    switch, rate limits, authentication, risk gate) is enforced server-side. The
    console *reports* the server's verdict and never assumes it.
-2. **No credential is ever collected.** There is no broker login form, no token
-   field, no password input. Broker credentials live in the server environment.
+2. **No broker credential is ever collected.** There is no broker login form, no
+   broker token field and no broker password input; broker secrets are written
+   through the account registry's write-only credential form, which sends them
+   once to be encrypted and never returns a value. The one password the console
+   can ask for is a **platform user's own**, and only when the server reports
+   that `AUTH_USERS_ENABLED` makes a login usable (`src/components/LoginDialog.jsx`,
+   `docs/AUTH.md`). It is a password for a person, never for a broker account.
 3. **It fails closed.** If `/api/status` cannot be read, the safety strip says
    so and tells the operator to treat the deployment as halted.
 4. **Simulated data is labelled.** Anything the backend does not serve is marked
    `SAMPLE` / `NOT IMPLEMENTED` instead of being presented as market data.
 5. **The API key lives in `sessionStorage`**, is sent only to the same origin in
-   `X-API-Key`, and is never written into the DOM or a log.
+   `X-API-Key`, and is never written into the DOM or a log. A user token follows
+   the same rule and is sent as `Authorization: Bearer`.
+6. **A capability is described from the server's answer, not from memory.** The
+   live-trading copy reads `/api/status.live_trading` (`permitted`,
+   `authorised`, `blocking_reasons`); `tests/test_console_live_copy.py` fails if a
+   page restates "live is impossible", which was true before AM-1/AM-2 and is
+   false now.
 
 ## Develop
 
@@ -69,6 +80,19 @@ It has already earned its place: a drawer accessibility change put a `useEffect`
 above the `useState`/`useRef` it read, which built cleanly and threw
 `ReferenceError: Cannot access 'f' before initialization` on every route.
 
+A **tab** is component state, not a URL, so the smoke script cannot reach one. Use
+the tab probe for that — it opens Settings and clicks every tab, reporting the text
+on screen and any thrown exception:
+
+```bash
+node scripts/tabs.mjs --url http://127.0.0.1:8020/app/
+```
+
+That check exists because it caught a real one: `AccountsPanel` rendered a card
+whose values were declared in another panel's scope, so the first click on
+*Account management* threw `ReferenceError` and React unmounted the whole console —
+every tab after it looked blank.
+
 `tests/test_console_smoke.py` runs the same check as part of the Python suite,
 serving the bundle itself, and skips with the reason when node, a Chrome binary or
 a build is absent.
@@ -77,6 +101,8 @@ a build is absent.
 
 | Page | Source |
 |---|---|
+| Command Centre | `/api/command-centre` — one durable snapshot; read-only, opens no broker session |
+| Engine fleet | `GET /api/engines` (supervisor view) + `POST /api/engines/bulk` for one action over many engines, plus the per-engine start/pause/resume/restart/reconcile/stop and `POST /api/engines/emergency-stop`; no order-shaped call exists |
 | Overview | `/api/status`, `/api/paper/account`, `/api/paper/positions`, `/api/paper/trades`, `/api/paper/performance`, `/api/signals` |
 | Market intelligence | `/api/analysis/indicators`, `/api/ai/explain` |
 | Live market | `/api/meta` + `/api/candles` (last stored close per symbol, labelled indicative) |
@@ -87,7 +113,7 @@ a build is absent.
 | Trade history | `GET /api/autotrader/trade-history?days=7` — realised deals the brokers reported (profit, commission, swap, fee), read-only; `include_raw=1` adds the broker's own message |
 | Trade terminal | `/api/paper/*`, `/api/autotrader` positions/pending/history |
 | Broker connections | `/api/autotrader`, `/api/market-data/health`, `/api/ctrader` (account sync, verify and the read-only orders-session handshake are explicit POSTs) |
-| Accounts | `/api/paper/account`, `/api/paper/positions`, `/api/autotrader` accounts/positions/history, `/api/ctrader/account`, `/api/market-data/health`, with a display-only account switcher |
+| Accounts | `/api/paper/account`, `/api/paper/positions`, `/api/autotrader` accounts/positions/history, `/api/ctrader/account`, `/api/market-data/health`, `GET /api/engines`, `/api/accounts`, with a display-only account switcher (the live tab states the deployment's posture from `/api/status.live_trading`) |
 | Risk management | `/api/status` (`risk_policy`), `/api/autotrader` risk readouts |
 | Backtesting | `POST /api/backtests`, `GET /api/backtests[/{id}]` |
 | Portfolio analytics | `/api/reports/performance`, `/api/paper/performance` |

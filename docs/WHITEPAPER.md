@@ -30,9 +30,10 @@ and a 653-test suite. The transformation adds the *platform* around them.
 ### 2.1 Trading Command Center
 
 Where the operator runs trading: overview, accounts, account detail, autotrader
-control, strategies, markets and symbols, open positions, orders (read-only
-history plus the existing control paths), trade history, account performance,
-portfolio analytics, risk, notifications, engine monitoring.
+control, the engine fleet (every account's engine, individually or together),
+strategies, markets and symbols, open positions, orders (read-only history plus
+the existing control paths), trade history, account performance, portfolio
+analytics, risk, notifications, engine monitoring.
 
 ### 2.2 System Control Center
 
@@ -98,14 +99,30 @@ M1 delivers registration and status. M4 delivers supervision and control.
 ## 6. Safety model (summary)
 
 * The execution layer is opt-in and off by default.
-* Demo and live are refused independently; the adapters themselves refuse live.
-* A live account needs an explicit, per-account authorisation record with an
-  actor, a timestamp and an acknowledgement phrase. In this build that
-  authorisation cannot activate, because `LIVE_TRADING_ENABLED` remains a
-  refused value — the workflow and the audit exist, the money path does not.
+* Demo and live are **separate identities**, each refused independently: a demo
+  session can never satisfy a live requirement and vice versa. Since AM-1 a
+  live path exists, but only as a conjunction: `APP_ENV` in staging/production,
+  `LIVE_TRADING_ENABLED`, `EXECUTION_LAYER_ENABLED`, `EXECUTION_ENVIRONMENT=live`,
+  the exact typed phrase, authenticated API, the retired research flag still
+  off, and **that account** authorised with an actor and a timestamp.
+* A live account needs an explicit, per-account authorisation record. The
+  request is recorded either way; it activates only when the deployment permits
+  live trading. Revoking it is a single, audited operation.
+* MT5 live and cTrader live additionally require their own real-transport
+  switches (`MT5_SIMULATED=false` / `CTRADER_EXECUTION_SIMULATED=false`), and a
+  broker that reports an environment other than the declared one is refused.
+  Since AM-2 **both brokers are first-class in both environments**: there is no
+  demo-only adapter left in the platform. A live MT5 session additionally needs
+  `MT5_BRIDGE_ALLOW_LIVE=true` on the Windows host, so two operators on two
+  hosts must agree before real money can move. `TRADING_MODE=live` is a legal
+  label and refuses to boot unless every condition holds.
+* Under `APP_ENV=development` or `test`, live trading is impossible regardless
+  of every other setting: a laptop and a CI run cannot place a real order.
 * Risk is enforced before submission, never after.
 * Every order carries an idempotency key reserved before the broker is called.
 * Unknown values are `None`, not zero.
+* Permanently absent: funding, deposit, withdrawal, transfer, an HTTP order
+  route, and any permission read from the database rather than the environment.
 
 ## 7. Deployment topology
 
@@ -136,13 +153,19 @@ refuses to boot on it.
 | M5 ✅ | Advanced risk and execution management: sizing from the broker's own volume grid and pip value, notional exposure caps by symbol and currency leg, a durable per-account trading day (opening balance, equity high-water), protective policies that pause an engine and halt its account, and an account-scoped halt/release API. |
 | M6 ✅ | Complete Trading Command Center: one durable snapshot (engines, accounts, orders, risk, activity), ledger analytics with unknowns excluded, account-level notification events with a no-send preview, and a Command Centre console page that opens no broker session. |
 | M7 ✅ | Production deployment: process-per-engine isolation, a readiness report shared by API/CLI/entrypoint, systemd and Compose artefacts gated on a preflight, and operator drills that prove recovery and the live trading refusal. |
+| M8 ✅ | Live enablement (AM-1): live trading, MT5 live and cTrader live become reachable as a ten-condition conjunction with a production gate, per-account authorisation, environment-match enforcement, and no HTTP order route. |
+| M9 ✅ | Broker enablement (AM-2): MT5 **on** and cTrader **on**. The remaining demo-only adapter refusals are removed, the Windows gateway carries a live session behind its own switch, `TRADING_MODE=live` must be earned by the conjunction, and cTrader reads/autotrade work live. |
+| M10 ✅ | Console parity (Article 6.5): an **engine fleet** surface with per-engine and fleet control, **account editing**, **user sign-in** when the deployment has users, the cTrader live acknowledgement on the exchange that needs it, and live posture **reported from the server** instead of restated in prose. |
 
 A milestone is complete only when its migrations run, its tests pass, its
 documentation is updated and its security implications are reviewed.
 
 ## 9. What this platform will not do
 
-* It will not place a real-money order because a UI says so.
+* It will not place a real-money order because a UI says so: a browser request
+  can only ever *request* the per-account authorisation.
+* It will not place a real-money order from a development or test process, at
+  any configuration.
 * It will not invent a broker result, a balance or a fill.
 * It will not require editing Python to add an account or change a parameter.
 * It will not merge balances in different currencies without a rate.

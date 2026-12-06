@@ -11,24 +11,96 @@ This file describes *what must always remain true*.
 
 ---
 
-## Article 1 — Money safety is a backend property
+## Article 1 — Money safety is a backend property  *(amended v1.2 — see AM-1, AM-2)*
 
-1. No live order may exist unless the deployment environment, the execution
-   layer, the environment flag, the exact acknowledgement phrase and the
-   per-account authorisation are **all** true at the moment of submission.
+1. A live order may exist **only** while every condition in this table is true
+   at the moment of submission. They are implemented once, in
+   `Settings.live_trading_permitted`, and every gate calls it — no layer
+   re-implements the list, and no layer may weaken it.
+
+   | # | Condition | Setting / record |
+   | --- | --- | --- |
+   | 1 | The process is not a development or test process | `APP_ENV` ∈ `{staging, production}` |
+   | 2 | The deployment deliberately permits real money | `LIVE_TRADING_ENABLED=true` |
+   | 3 | The execution layer is on | `EXECUTION_LAYER_ENABLED=true` |
+   | 4 | The execution environment is live | `EXECUTION_ENVIRONMENT=live` |
+   | 5 | The exact typed acknowledgement is present | `LIVE_TRADING_ACKNOWLEDGEMENT` equals the documented phrase |
+   | 6 | The API is authenticated | `API_AUTH_ENABLED=true` with a key of legal length |
+   | 7 | The dead research switch is off | `EXECUTION_ENABLED=false` |
+   | 8 | **That account** is authorised, with actor and timestamp | `trading_accounts.live_trading_authorised` |
+   | 9 | That account runs live | `execution_mode=live` |
+   | 10 | The kill switch is released and the daily counters are intact | `execution_control` (durable) |
+
+   Any condition that is false refuses the submission with a stable code. None
+   of them is inferred from a previous success ("it worked last time" is not a
+   condition), from a request body, from a strategy or from an AI response.
+
 2. The frontend is never the enforcement point. A browser control may only
    *request*; the server decides. Any button that appears to authorise
-   something the server will refuse must be labelled as a request.
-3. `LIVE_TRADING_ENABLED=true` and `EXECUTION_ENABLED=true` remain refused at
-   validation (`app/config.py`). Removing those validators is a breaking change
-   that needs its own approved milestone — not a side effect of another feature.
-4. A restart must never re-arm trading. Kill-switch and daily counters are
+   something the server will refuse must be labelled as a request. **No browser
+   control, and no editable configuration key, exists for conditions 1–7.**
+
+3. `EXECUTION_ENABLED=true` remains a refused value at validation
+   (`app/config.py`). It is the retired *research* switch and is not the
+   execution layer's permission; `EXECUTION_LAYER_ENABLED` is. Keeping it
+   refused preserves a second, independent "off" that no feature owns.
+
+4. The **production gate** is not negotiable: with `APP_ENV` ∈
+   `{development, test}` live trading is impossible regardless of every other
+   flag. A development laptop must not be able to place a real order by
+   accident, and the test suite must be able to assert live refusal.
+
+5. `MT5_LIVE_TRADING_ENABLED=true` and `CTRADER_IS_DEMO=false` are accepted
+   only while condition set 1–7 holds, and each additionally requires its own
+   real-transport switch (`MT5_SIMULATED=false` with `MT5_ENVIRONMENT=live`;
+   `CTRADER_EXECUTION_SIMULATED=false` with a live cTrader host). A broker that
+   reports an environment different from the one the deployment declared is
+   refused in both directions — a live account behind a demo host and a demo
+   account behind a live declaration are equally refused.
+
+   **(AM-2)** The MT5 *bridge* is a second, independent gate on the same
+   decision. The Windows gateway carries its own `MT5_BRIDGE_ALLOW_LIVE`
+   (default `false`); a live session request is refused by the gateway unless
+   that switch is on **and** the terminal it opens reports a real account that
+   matches the declared environment. The gateway never reads the application
+   database, so it cannot grant an authorisation — it can only refuse one.
+   Two operators, two switches, one decision: the Ubuntu deployment decides
+   *policy*, the Windows host decides *whether it will carry it out*.
+
+6. A restart must never re-arm trading. Kill-switch and daily counters are
    durable (`execution_control`), and live authorisation is per account, stored
    with an actor and a timestamp, never inferred from "it worked last time".
-5. Every order is idempotent: `(broker, client_order_id)` is reserved before
+   Engines recovered after a restart come back `STOPPED`.
+
+7. Every order is idempotent: `(broker, client_order_id)` is reserved before
    the broker is contacted. Tests must fail if that reservation is bypassed.
-6. Simulated money is labelled. A paper fill, a synthetic candle and a
+
+8. Simulated money is labelled. A paper fill, a synthetic candle and a
    hypothetical P&L are never presented as broker facts.
+
+9. **Permanently absent, at every configuration** — funding, deposit,
+   withdrawal and transfer of any kind; an HTTP order/modify/close route;
+   webhook or CLI execution; and any code path that reads real-money
+   permission from the database instead of the process environment. A database
+   compromise must never be able to arm live trading.
+
+10. **No broker is demo-only by construction.** *(AM-2)* Both MT5 and cTrader
+    must be able to place an order in `demo` **and** in `live`, and both must be
+    able to read market data and account state for whichever environment the
+    account declares. A hard-coded "refused: live is outside the scope" in an
+    adapter is a defect, not a safety property: it blocks the funded account an
+    operator registered without protecting it. Safety comes from the conjunction
+    (1.1), the production gate (1.4), the broker transport switches (1.5) and
+    the per-account authorisation (condition 8) — never from an adapter being
+    unable to connect. Consequently `TRADING_MODE` may be `live`, and the
+    signal-to-order driver may run on a live account under the same conjunction.
+
+11. Read-only access is not a money action, but it is still environment-honest.
+    *(AM-2)* A market-data or account read may reach a live broker **without**
+    the money conjunction, because it places no order; it may **not** be
+    performed through a host or a session that disagrees with the declared
+    environment. Reads never satisfy, and never stand in for, an execution
+    authorisation.
 
 ## Article 2 — Independence of accounts and engines
 
@@ -72,7 +144,11 @@ This file describes *what must always remain true*.
 3. A connection test is not execution authorisation, and both facts are
    reported separately.
 4. MetaTrader 5 does not run natively on Linux. The Windows gateway is a
-   separate service; the Linux backend must work without it.
+   separate service and it is the **production MT5 transport**, not a demo
+   fixture: it must be able to carry a live session when its own
+   `MT5_BRIDGE_ALLOW_LIVE` permits one and the terminal it opened proves the
+   declared environment. The Linux backend must still work without the gateway
+   (paper, synthetic and cTrader paths never depend on it). *(AM-2)*
 5. Do not claim a broker integration works until it has been exercised against
    a real demo account, and record the evidence in `docs/`.
 
@@ -107,7 +183,14 @@ This file describes *what must always remain true*.
 
 | Rule | Enforced in | Proven by |
 | --- | --- | --- |
-| Live trading locked | `app/config.py`, `app/execution/authorisation.py` | `tests/test_authorisation.py`, `tests/test_safety.py` |
+| Live trading is a conjunction, not a switch | `app/config.py:live_trading_permitted`, `app/execution/authorisation.py` | `tests/test_live_enablement.py`, `tests/test_authorisation.py`, `tests/test_safety.py` |
+| Live trading impossible in development/test | `app/config.py:LIVE_ENVIRONMENTS`, `live_blocking_reasons` | `tests/test_live_enablement.py` |
+| Per-account live authorisation gates adapters | `app/accounts/session_service.py`, `app/engines/factory.py`, `app/broker/mt5_account.py` | `tests/test_live_enablement.py`, `tests/test_accounts.py` |
+| A broker's reported environment must match the declaration | `app/broker/ctrader_account.py`, `app/broker/mt5_account.py`, `bridge/mt5_bridge/terminal.py` | `tests/test_live_enablement.py`, `tests/test_live_brokers.py` |
+| Both brokers can trade demo **and** live; neither is demo-only in code | `app/config.py:mt5_connector_ready`, `app/broker/mt5_connection.py`, `app/broker/ctrader.py`, `app/execution/authorisation.py` | `tests/test_live_brokers.py` |
+| The Windows gateway can only refuse a live session, never grant one | `bridge/mt5_bridge/settings.py:mt5_bridge_allow_live`, `bridge/mt5_bridge/accounts.py` | `tests/test_mt5_bridge.py` |
+| `TRADING_MODE=live` is representable without weakening any gate | `app/config.py:ALLOWED_TRADING_MODES`, `live_blocking_reasons` | `tests/test_live_brokers.py` |
+| No HTTP order/funding route at any configuration | `app/api/middleware.py`, `app/safety.py` | `tests/test_api.py`, `tests/test_safety.py` |
 | No order route | `app/api/middleware.py`, `app/safety.py` | `tests/test_api.py` |
 | Idempotent orders | `app/execution/state.py`, `app/execution/engine.py` | `tests/test_execution.py` |
 | Durable kill switch | `app/execution/control.py` | `tests/test_execution_control.py` |
@@ -117,6 +200,9 @@ This file describes *what must always remain true*.
 | Per-account live authorisation | `app/accounts/service.py` | `tests/test_accounts.py` |
 | Migrations on both engines | `migrations/versions/*` | `tests/test_migrations.py`, `scripts/verify_postgres.py` |
 | One supervised worker per account | `app/engines/supervisor.py`, `app/engines/service.py` | `tests/test_engine_supervisor.py`, `tests/test_engine_service.py` |
+| A fleet action is not a new authority (each engine still passes its own gates) | `app/api/routes_engines.py:bulk_control` | `tests/test_engines_api.py` |
+| The console reports the live posture, it never restates it | `app/api/routes_system.py` (`live_trading`), `frontend/src/pages/*` | `tests/test_console_live_copy.py` |
+| A user login cannot enable live trading | `app/security.py:AuthenticationMiddleware`, `app/config.py:live_trading_permitted` | `tests/test_console_auth.py`, `tests/test_auth_api.py` |
 | A restart never re-arms trading | `app/engines/service.py:recover` | `tests/test_engine_service.py` |
 | Sizing from broker facts | `app/risk/account_sizing.py` | `tests/test_account_sizing.py` |
 | Exposure caps in notional | `app/risk/exposure.py` | `tests/test_exposure.py` |
@@ -134,3 +220,130 @@ This file describes *what must always remain true*.
 
 Amendments to this constitution require: the diff, the reason, the tests that
 still hold, and a note in `docs/ARCHITECTURE_AUDIT.md` under "Decision log".
+
+---
+
+## Amendment record
+
+### AM-1 — Live trading, MT5 live and cTrader live become *possible* (2026-12-06)
+
+**Reason.** The product is being taken to production. A constitution that says
+live trading is *unrepresentable* blocks every production deployment: an
+operator cannot trade the account they funded, and MT5/cTrader live remain
+unreachable code paths even when the operator holds real credentials and a
+licence. "Impossible" was the correct posture for a research build; it is the
+wrong posture for a production build. What must remain is not impossibility but
+**non-accidentality**.
+
+**What changed (diff).**
+
+1. Article 1.1 replaced: the single sentence that enumerated "all true" became
+   a ten-row conjunction implemented once, in `Settings.live_trading_permitted`.
+2. Article 1.3 reworded: `LIVE_TRADING_ENABLED` is no longer refused; the
+   retired research flag `EXECUTION_ENABLED` still is.
+3. Article 1.4–1.5 added: the production gate (`APP_ENV`) and the two
+   broker-specific live switches with their real-transport requirements, plus
+   the symmetric environment-mismatch refusal.
+4. Article 1.9 added: the permanently absent list is now explicit (funding,
+   HTTP order routes, webhook/CLI execution, DB-derived permission).
+5. Enforcement map: the "Live trading locked" row was replaced by five rows
+   that name what is enforced and by which test.
+
+**What did not change.** The frontend is still not the enforcement point;
+`EXECUTION_ENABLED` is still refused; every order is still idempotent; the kill
+switch and daily counters are still durable; a restart still never re-arms
+trading; simulated money is still labelled; no funding capability exists;
+credentials are still encrypted and never returned; no HTTP order route exists.
+
+**Tests that must still hold.** `tests/test_safety.py` (except the two tests
+that asserted live was *unrepresentable*, rewritten to assert it is
+*conditioned*), `tests/test_authorisation.py`, `tests/test_api.py` (the order
+and funding paths still 403), `tests/test_execution.py` (idempotency), and the
+whole suite. New coverage: `tests/test_live_enablement.py` asserts each of the
+ten conditions individually, that a missing one refuses, and that the full set
+permits — for MT5 and for cTrader.
+
+**Residual risk accepted.** A deployment that sets all ten conditions can lose
+real money. That is the operator's explicit, typed decision, recorded per
+account with an actor and a timestamp, and reversible by revoking that account.
+
+### AM-2 — MT5 **on** and cTrader **on**: both brokers are production surfaces (2026-12-06)
+
+**Reason.** AM-1 made live trading *representable* at the configuration layer,
+but four adapter-level refusals still made it *unreachable* in practice, and a
+production deployment could not be run with either broker actually on:
+
+1. `bridge/mt5_bridge/accounts.py` refused `environment="live"` in the session
+   request itself ("live MT5 accounts are locked in this build"), and
+   `bridge/mt5_bridge/terminal.py` re-verified *demo* before every order. The
+   Windows gateway — the only way this Linux backend can reach MT5 at all —
+   therefore could not carry a live account.
+2. `app/broker/mt5_connection.py` refused any `MT5_ENVIRONMENT` other than
+   `demo` and refused `MT5_LIVE_TRADING_ENABLED` outright, so the documented
+   live route through `/api/mt5` was dead code even when the conjunction held.
+3. `app/broker/ctrader.py` (`CTraderReadOnlyProvider`) refused a live account
+   with "live accounts are outside the safety scope", so a live cTrader account
+   could not read its own trendbars.
+4. `app/config.py` refused `TRADING_MODE=live` and refused the signal-to-order
+   driver on a live account (`"CTRADER_DEMO_AUTOTRADE_ENABLED is demo-only"`),
+   so a production deployment could not describe itself as live or run the
+   autotrader against a funded account.
+
+That was the right posture for a research build. It is the wrong posture for a
+production one: "locked" is not a safety property, it is a missing feature that
+the operator cannot override even after making all ten decisions deliberately.
+This amendment makes both brokers first-class in both environments and moves the
+safety where it belongs — into the conjunction, the production gate, the
+per-broker transport switches, the gateway's own switch, and the per-account
+authorisation.
+
+**What changed (diff).**
+
+1. Article 1.5 gained the AM-2 paragraph: the MT5 gateway carries
+   `MT5_BRIDGE_ALLOW_LIVE` (default `false`) and can only *refuse* a live
+   session; it cannot grant one, because it cannot read the account record.
+2. Article 1.10 added: no broker is demo-only by construction; a hard-coded
+   live refusal in an adapter is a defect. `TRADING_MODE` may be `live`, and the
+   signal-to-order driver may run live under the conjunction.
+3. Article 1.11 added: a read may reach a live broker without the money
+   conjunction (it places no order) but never through an environment that
+   disagrees with the declaration.
+4. Article 4.4 reworded: the Windows gateway is the production MT5 transport,
+   not a demo fixture, and must be able to carry a live session.
+5. Enforcement map: four rows added naming the code and the tests.
+6. Code: `app/config.py` (`ALLOWED_TRADING_MODES` + `live`, the driver's live
+   branch, `CTRADER_AUTOTRADE_ENABLED` alias), `app/execution/authorisation.py`
+   (`permits_broker("ctrader")` accepts a live account when `live_allowed`),
+   `app/broker/ctrader.py`, `app/broker/mt5_connection.py` (tenth state
+   `LIVE_VERIFIED`, live connect behind the conjunction),
+   `bridge/mt5_bridge/{settings,accounts,terminal}.py` (gateway switch, live
+   session requests, symmetric environment verification),
+   `app/broker/mt5.py` (a verified live account is healthy, not
+   `live_account_refused`, when the deployment permits live),
+   `scripts/verify_ctrader.py` (live reads verified, not refused).
+
+**What did not change.** The ten-condition conjunction is untouched and is still
+the single implementation in `Settings.live_trading_permitted`; live trading is
+still impossible under `APP_ENV=development|test`; every order is still
+idempotent; the kill switch, daily counters and per-account authorisation are
+still durable; a restart still never re-arms trading; simulated money is still
+labelled; **no funding capability and no HTTP order route exist**; credentials
+are still encrypted, never returned and never logged; a broker whose reported
+environment disagrees with the declaration is still refused in both directions.
+
+**Tests that must still hold.** `tests/test_live_enablement.py` (all ten
+conditions and the production gate), `tests/test_authorisation.py`,
+`tests/test_execution.py` (idempotency), `tests/test_api.py` (order and funding
+paths still 403), `tests/test_mt5_connection.py` (an *unpermitted* live
+environment is still refused; the state vocabulary grew from nine states to ten
+with `LIVE_VERIFIED`), `tests/test_mt5_bridge.py` (a live session request is
+still refused unless the gateway permits it). New coverage:
+`tests/test_live_brokers.py` asserts that each broker is reachable in both
+environments, that each refusal that remains is the conjunction and not the
+adapter, and that a forged configuration still fails closed.
+
+**Residual risk accepted.** Two switches now have to be flipped by two operators
+on two hosts (`LIVE_TRADING_ENABLED` … on Ubuntu, `MT5_BRIDGE_ALLOW_LIVE` on
+Windows) before an MT5 live order can exist. That is deliberate: it is the
+residual risk that a single compromised host cannot spend money on its own.
+

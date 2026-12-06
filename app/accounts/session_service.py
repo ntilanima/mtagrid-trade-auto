@@ -84,10 +84,33 @@ class AccountSessionService:
             )
         return self.accounts.get_credentials(str(account["id"]))
 
+    def _require_live_permission(self, account: Mapping[str, Any]) -> None:
+        """A live account needs the deployment conjunction *and* its own record.
+
+        Reading a live balance is not an order, but it is the same money, so the
+        same two keys open it: the deployment's AM-1 conjunction and the
+        account's recorded authorisation. Neither is inferred.
+        """
+
+        if str(account.get("environment") or "").lower() != "live":
+            return
+        if not self.config.live_trading_permitted:
+            raise SessionUnavailable(
+                "live trading is not permitted by this deployment: "
+                + "; ".join(self.config.live_blocking_reasons),
+                code="LIVE_ACCOUNT_LOCKED",
+            )
+        if not account.get("live_trading_authorised"):
+            raise SessionUnavailable(
+                "this account has no recorded live authorisation",
+                code="LIVE_ACCOUNT_NOT_AUTHORISED",
+            )
+
     def _open_ctrader(
         self, account_id: str, *, owner_scope: str | None = None
     ) -> tuple[CTraderAccountSession, dict[str, Any]]:
         account = self._account(account_id, owner_scope)
+        self._require_live_permission(account)
         credentials = self._credentials(account)
         try:
             session = self._session_factory(
@@ -121,10 +144,7 @@ class AccountSessionService:
         self, account_id: str, *, owner_scope: str | None = None
     ) -> tuple[MT5GatewayClient, dict[str, Any], dict[str, str]]:
         account = self._account(account_id, owner_scope)
-        if account["environment"] == "live":
-            raise SessionUnavailable(
-                "Live MT5 accounts are locked in this build.", code="LIVE_ACCOUNT_LOCKED"
-            )
+        self._require_live_permission(account)
         credentials = self._credentials(account)
         missing = [
             name
@@ -143,7 +163,7 @@ class AccountSessionService:
                 login=credentials["login"],
                 password=credentials["password"],
                 server=credentials["server"],
-                environment="demo",
+                environment=str(account.get("environment") or "demo").lower(),
                 symbols=[str(item).upper() for item in account.get("symbols") or []]
                 or None,
             )

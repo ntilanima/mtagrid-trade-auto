@@ -229,7 +229,11 @@ class AnalysisService:
         record_id = None
         if signal is not None and persist:
             record = persist_signal(
-                self.session, signal, decision, self.config.trading_mode, bundle.source
+                self.session,
+                signal,
+                decision,
+                self.config.analysis_mode_label,
+                bundle.source,
             )
             record_id = record.id
             self.session.commit()

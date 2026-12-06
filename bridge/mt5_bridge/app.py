@@ -83,6 +83,9 @@ class SessionStartPayload(BaseModel):
     password: str = Field(min_length=1)
     server: str
     environment: Literal["demo", "live"] = "demo"
+    #: AM-2: the caller's claim that this account is authorised for live money.
+    #: It is checked against ``MT5_BRIDGE_ALLOW_LIVE`` by the request layer.
+    live_authorised: bool = False
     terminal_path: str = ""
     symbol_suffix: str = ""
     magic: int = 770001

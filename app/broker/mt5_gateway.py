@@ -224,18 +224,24 @@ class MT5GatewayClient:
         password: str,
         server: str,
         environment: str = "demo",
+        live_authorised: bool = False,
         symbols: list[str] | None = None,
         terminal_path: str = "",
         symbol_suffix: str = "",
         magic: int | None = None,
     ) -> dict[str, Any]:
-        """Authenticate one terminal.  The password is sent, never stored here."""
+        """Authenticate one terminal.  The password is sent, never stored here.
+
+        AM-2: a ``live`` session also carries the caller's authorisation claim,
+        which the gateway checks against its own ``MT5_BRIDGE_ALLOW_LIVE``.
+        """
 
         payload: dict[str, Any] = {
             "login": str(login),
             "password": str(password),
             "server": str(server),
             "environment": str(environment),
+            "live_authorised": bool(live_authorised),
             "terminal_path": terminal_path or "",
             "symbol_suffix": symbol_suffix or "",
         }

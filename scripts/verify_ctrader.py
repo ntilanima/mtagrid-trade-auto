@@ -48,7 +48,7 @@ def main(argv: list[str] | None = None) -> int:
         CTraderReadOnlyProvider,
         CTraderTransportUnavailable,
     )
-    from app.config import settings
+    from app.config import looks_like_live_host, settings
     from app.market_data.instruments import normalise_symbol, normalise_timeframe
     from app.market_data.quality import quality_report
 
@@ -60,7 +60,9 @@ def main(argv: list[str] | None = None) -> int:
         "provider": settings.market_data_provider,
         "transport_kind": settings.ctrader_transport_kind,
         "ws_port": settings.ctrader_ws_port,
-        "demo_only": settings.ctrader_is_demo,
+        "is_demo": settings.ctrader_is_demo,
+        "environment": "demo" if settings.ctrader_is_demo else "live",
+        "host": settings.ctrader_host,
         "api_approved": settings.ctrader_api_approved,
         "transport_enabled": settings.ctrader_transport_enabled,
         "credentials_present": settings.ctrader_credentials_present,
@@ -85,13 +87,23 @@ def main(argv: list[str] | None = None) -> int:
         print("gates")
         print(f"  provider={report['provider']} transport={report['transport_kind']}:{report['ws_port']}")
         print(
-            f"  demo_only={report['demo_only']} approved={report['api_approved']} "
+            f"  environment={report['environment']} host={report['host']} "
+            f"approved={report['api_approved']} "
             f"transport_enabled={report['transport_enabled']} creds={report['credentials_present']}"
         )
 
-    report["checks"]["demo_only"] = settings.ctrader_is_demo
-    if not settings.ctrader_is_demo:
-        return finish(False, "CTRADER_IS_DEMO must be true: live accounts are outside the safety scope")
+    # AM-2: a read places no order, so a live account is verified like a demo one
+    # — the host/declaration agreement is what is checked, not the money
+    # conjunction (which this script neither needs nor can satisfy).
+    report["checks"]["host_matches_declaration"] = (
+        looks_like_live_host(settings.ctrader_host) != settings.ctrader_is_demo
+    )
+    if not report["checks"]["host_matches_declaration"]:
+        return finish(
+            False,
+            "CTRADER_HOST and CTRADER_IS_DEMO disagree: "
+            f"host={settings.ctrader_host!r} is_demo={settings.ctrader_is_demo}",
+        )
     if not settings.ctrader_credentials_present:
         return finish(False, "set CTRADER_CLIENT_ID, CTRADER_CLIENT_SECRET and CTRADER_ACCESS_TOKEN in .env")
     if not settings.ctrader_api_approved:

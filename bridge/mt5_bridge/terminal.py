@@ -1,15 +1,18 @@
 """The terminal layer: every MetaTrader 5 call the bridge makes.
 
 Design rules this module follows, because they are the difference between a
-demo bridge and something that can one day be trusted with money:
+bridge that can be trusted with money and one that merely does not crash today:
 
 * **The module is injected.** ``MT5Terminal(settings, module=fake)`` lets the
   whole adapter be tested on Linux; the real ``MetaTrader5`` package is imported
   lazily and only inside :meth:`MT5Terminal._module`.
-* **Demo or nothing.** :meth:`MT5Terminal.connect` verifies the login *and*
-  that the account is a demo account. Every operation that can change broker
-  state re-checks it, so a terminal that is switched to a live account mid
-  session is refused rather than obeyed.
+* **One environment, verified in both directions.** :meth:`MT5Terminal.connect`
+  verifies the login *and* that the account's trade mode matches the environment
+  this session declared: a demo declaration must find a demo account, and a live
+  declaration (allowed only when ``MT5_BRIDGE_ALLOW_LIVE`` is set on this host)
+  must find a real one. Every operation that can change broker state re-checks
+  it, so a terminal that is switched to a different kind of account mid-session
+  is refused rather than obeyed.
 * **An accepted request is not a position.** A market order is confirmed by
   reading the resulting position back from the terminal; the result says
   ``position_opened: false`` when it cannot be found.
@@ -84,7 +87,7 @@ class AccountMismatch(BridgeError):
 
 
 class LiveAccountRefused(BridgeError):
-    """A live (real-money) account was detected. Nothing may be traded."""
+    """A live (real-money) account was detected where a demo one was declared."""
 
     code = "LIVE_ACCOUNT_REFUSED"
     status = 403
@@ -224,6 +227,7 @@ class MT5Terminal:
             "authenticated": False,
             "account_verified": False,
             "is_demo": None,
+            "declared_environment": self.declared_environment,
             "trade_allowed": False,
             "state": "terminal_unavailable",
             "login_masked": _mask(self.settings.mt5_login),
@@ -260,17 +264,31 @@ class MT5Terminal:
         payload["authenticated"] = True
         payload["currency"] = account.get("currency")
         payload["is_demo"] = self._is_demo(account)
+        payload["declared_environment"] = self.declared_environment
         mismatch = self._login_mismatch(account)
-        payload["account_verified"] = bool(payload["is_demo"]) and not mismatch
+        matches = self._matches_declaration(account)
+        payload["account_verified"] = bool(matches) and not mismatch
 
         if mismatch:
             payload["state"] = "account_mismatch"
             payload["detail"] = mismatch
-        elif not payload["is_demo"]:
+        elif not matches and not payload["is_demo"]:
             payload["state"] = "live_account_refused"
             payload["detail"] = (
-                "the terminal is logged into a live account; this bridge only "
-                "supports demo accounts"
+                "the terminal is logged into a live account but this session "
+                "declared the demo environment"
+            )
+        elif not matches:
+            payload["state"] = "account_mismatch"
+            payload["detail"] = (
+                "the terminal is logged into a demo account but this session "
+                "declared the live environment"
+            )
+        elif self.declared_environment == "live" and not self.may_carry_live:
+            payload["state"] = "live_account_refused"
+            payload["detail"] = (
+                "this gateway does not carry live sessions; an operator must set "
+                "MT5_BRIDGE_ALLOW_LIVE=true on the Windows host"
             )
         else:
             payload["state"] = "connected" if self._initialised else "authenticated"
@@ -290,6 +308,27 @@ class MT5Terminal:
         except (TypeError, ValueError):
             return False
 
+    @property
+    def declared_environment(self) -> str:
+        """The environment this session was asked to serve (AM-2)."""
+
+        value = str(
+            getattr(self.settings, "mt5_bridge_account_environment", "demo") or "demo"
+        ).strip().lower()
+        return "live" if value == "live" else "demo"
+
+    @property
+    def may_carry_live(self) -> bool:
+        """Whether this host was configured to carry a real-money session."""
+
+        return bool(getattr(self.settings, "mt5_bridge_allow_live", False))
+
+    def _matches_declaration(self, account: Mapping[str, Any]) -> bool:
+        """True when the broker's own classification matches the declaration."""
+
+        is_demo = self._is_demo(account)
+        return is_demo if self.declared_environment == "demo" else not is_demo
+
     def _login_mismatch(self, account: Mapping[str, Any]) -> str | None:
         expected = str(self.settings.mt5_login or "").strip()
         actual = str(account.get("login", "")).strip()
@@ -301,20 +340,38 @@ class MT5Terminal:
         return None
 
     def _verify_account(self, account: Mapping[str, Any]) -> None:
-        """Refuse a live or unexpected account before anything is sent."""
+        """Refuse an unexpected account, or the wrong environment, before anything is sent."""
 
         mismatch = self._login_mismatch(account)
         if mismatch:
             raise AccountMismatch(mismatch)
-        if not self._is_demo(account):
+        declared = self.declared_environment
+        is_demo = self._is_demo(account)
+        if declared == "demo" and not is_demo:
             raise LiveAccountRefused(
-                "the terminal is logged into a live account. This bridge refuses "
-                "every order on a real-money account; log the terminal into the "
-                "EGM Securities DEMO account."
+                "the terminal is logged into a live account but this session was "
+                "asked for a demo one. Log the terminal into the demo account."
             )
+        if declared == "live":
+            if not self.may_carry_live:
+                raise LiveAccountRefused(
+                    "this gateway is not configured to carry live sessions: set "
+                    "MT5_BRIDGE_ALLOW_LIVE=true on the Windows host if that is "
+                    "intended"
+                )
+            if is_demo:
+                raise AccountMismatch(
+                    "the terminal is logged into a demo account but this session "
+                    "was declared live; the broker and the declaration must agree"
+                )
 
     def _require_demo(self) -> tuple[Any, Mapping[str, Any]]:
-        """Re-verify the account before anything that can change broker state."""
+        """Re-verify the account before anything that can change broker state.
+
+        Kept under its original name for the call sites that predate AM-2; the
+        check is now "the account matches this session's declared environment",
+        which for a demo session is exactly the old demo-only guarantee.
+        """
 
         mt5 = self._require_connected()
         account = _as_dict(mt5.account_info())

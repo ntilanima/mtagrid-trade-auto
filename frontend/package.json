@@ -8,7 +8,8 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "smoke": "node scripts/smoke.mjs"
+    "smoke": "node scripts/smoke.mjs",
+    "tabs": "node scripts/tabs.mjs"
   },
   "dependencies": {
     "lucide-react": "^0.469.0",

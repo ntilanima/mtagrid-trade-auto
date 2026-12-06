@@ -7,10 +7,12 @@ and execution layers already use.
 
 Safety properties, in order of importance:
 
-* the environment must be ``demo``; a live account is refused before a session
-  is requested;
-* the gateway is the only component that talks to a terminal, and it refuses a
-  live account again on every trade;
+* the environment must be ``demo`` **or** ``live`` with the AM-1 conjunction and
+  that account's own recorded live authorisation; anything else is refused
+  before a session is requested;
+* the gateway is the only component that talks to a terminal, and it verifies
+  the account's environment again on every session — a demo payload on a live
+  declaration and a live payload on a demo declaration are both refused;
 * an order is never retried (``send_order`` uses one attempt), so a timeout
   cannot become a duplicate;
 * nothing here holds a password after ``connect``; the credentials are used to
@@ -77,16 +79,26 @@ class MT5AccountAdapter(BrokerAdapter):
                 "an MT5 adapter needs the registered account id", code="ACCOUNT_ID_REQUIRED"
             )
         environment = str(account.get("environment") or "").lower()
-        if environment == "live":
-            raise LiveTradingRefused(
-                "Live MT5 accounts are locked in this build; only a demo account "
-                "may be given an adapter.",
-                code="LIVE_ACCOUNT_LOCKED",
-            )
-        if environment != "demo":
+        if environment not in ("demo", "live"):
             raise BrokerRejected(
                 f"unknown MT5 environment {environment!r}", code="ENVIRONMENT_INVALID"
             )
+        if environment == "live":
+            # AM-1: the deployment must permit live money *and* this account must
+            # carry its own recorded authorisation. Neither is inferred.
+            if not self.config.live_trading_permitted:
+                raise LiveTradingRefused(
+                    "Live MT5 accounts need the full live conjunction: "
+                    + "; ".join(self.config.live_blocking_reasons),
+                    code="LIVE_ACCOUNT_LOCKED",
+                )
+            if not account.get("live_trading_authorised"):
+                raise LiveTradingRefused(
+                    "this account has no recorded live authorisation; request it "
+                    "and have it activated before an order can be placed",
+                    code="LIVE_ACCOUNT_NOT_AUTHORISED",
+                )
+        self._environment = environment
 
         self._credentials = {
             str(key).strip().lower(): str(value)
@@ -102,7 +114,7 @@ class MT5AccountAdapter(BrokerAdapter):
     # --- connection ---------------------------------------------------
     @property
     def environment(self) -> Environment:
-        return Environment.DEMO
+        return Environment.LIVE if self._environment == "live" else Environment.DEMO
 
     @property
     def is_connected(self) -> bool:
@@ -124,7 +136,12 @@ class MT5AccountAdapter(BrokerAdapter):
             "login": self._credentials["login"],
             "password": self._credentials["password"],
             "server": self._credentials["server"],
-            "environment": "demo",
+            "environment": self._environment,
+            # AM-2: the gateway is allowed to carry a live session only when its
+            # own MT5_BRIDGE_ALLOW_LIVE is set *and* the caller claims this
+            # account carries a recorded authorisation.  The claim is truthfully
+            # derived from the account record, never from a request body.
+            "live_authorised": bool(self.account.get("live_trading_authorised")),
             "symbols": [symbol.upper() for symbol in symbols] or None,
             "terminal_path": self._credentials.get("terminal_path", ""),
             "symbol_suffix": self._credentials.get("symbol_suffix", ""),
@@ -145,7 +162,7 @@ class MT5AccountAdapter(BrokerAdapter):
             extra={
                 "event": "mt5_account_connected",
                 "account": self.account_id,
-                "environment": "demo",
+                "environment": self._environment,
             },
         )
         return self._info
@@ -161,14 +178,26 @@ class MT5AccountAdapter(BrokerAdapter):
             )
 
     def _account_from(self, raw: Mapping[str, Any]) -> AccountInfo:
-        # Fail closed: a gateway that does not *say* the account is demo is not
-        # treated as demo.  Previously only an explicit ``False`` was refused,
-        # so an older gateway that omitted the field was silently accepted.
-        verified, reason = verify_demo_environment(raw)
+        # Fail closed in both directions: the gateway must *say* the environment
+        # matches the one this account declared. A payload that omits it, or a
+        # demo payload on a live account (and vice versa), is refused.
+        from app.broker.mt5_connection import (
+            verify_demo_environment,
+            verify_live_environment,
+        )
+
+        if self._environment == "live":
+            verified, reason = verify_live_environment(raw)
+            refusal_code = "DEMO_ACCOUNT_ON_LIVE_DECLARATION"
+            expected = "live"
+        else:
+            verified, reason = verify_demo_environment(raw)
+            refusal_code = "LIVE_ACCOUNT_REFUSED"
+            expected = "demo"
         if not verified:
             raise LiveTradingRefused(
-                f"the gateway could not verify a demo account: {reason}",
-                code="LIVE_ACCOUNT_REFUSED",
+                f"the gateway could not verify a {expected} account: {reason}",
+                code=refusal_code,
             )
         login = str(raw.get("login") or self._credentials.get("login") or "")
         return AccountInfo(
@@ -182,8 +211,8 @@ class MT5AccountAdapter(BrokerAdapter):
             ),
             margin_used=None if raw.get("margin") is None else float(raw["margin"]),
             leverage=float(raw.get("leverage") or 0.0),
-            environment=Environment.DEMO,
-            is_demo=True,
+            environment=self.environment,
+            is_demo=self._environment == "demo",
             server=str(raw.get("server") or self._credentials.get("server") or ""),
             equity_source="balance+floating (terminal)" if raw.get("equity") else "balance",
         )
@@ -579,13 +608,27 @@ def mt5_execution_readiness(
         gates.append({"gate": name, "ok": bool(ok), "detail": detail})
 
     environment = str(account.get("environment") or "").lower()
-    gate(
-        "environment",
-        environment == "demo",
-        "demo account"
-        if environment == "demo"
-        else "live execution is locked in this build",
-    )
+    if environment == "demo":
+        environment_ok, environment_detail = True, "demo account"
+    elif environment == "live":
+        gaps = cfg.live_blocking_reasons
+        authorised = bool(account.get("live_trading_authorised"))
+        environment_ok = bool(not gaps and authorised)
+        if gaps:
+            environment_detail = "live account refused: " + "; ".join(gaps)
+        elif not authorised:
+            environment_detail = (
+                "live account has no recorded authorisation; request it and have "
+                "it activated"
+            )
+        else:
+            environment_detail = (
+                "live account; the deployment permits live trading and this "
+                "account is authorised"
+            )
+    else:
+        environment_ok, environment_detail = False, f"unknown environment {environment!r}"
+    gate("environment", environment_ok, environment_detail)
     missing = [
         name
         for name in ("login", "password", "server")
@@ -630,7 +673,8 @@ def mt5_execution_readiness(
         "gates": gates,
         "simulated": False,
         "note": (
-            "Readiness is not an order. The gateway refuses a live account again "
-            "on every trade, and the risk gate, kill switch and ledger still decide."
+            "Readiness is not an order. The gateway verifies the account's "
+            "environment again on every session, and the risk gate, kill switch "
+            "and ledger still decide at submission time."
         ),
     }

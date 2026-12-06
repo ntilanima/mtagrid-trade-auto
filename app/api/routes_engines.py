@@ -12,7 +12,7 @@ purpose, so the safety middleware is never relaxed for a control surface.
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
@@ -159,3 +159,96 @@ def emergency_stop(payload: EmergencyStopRequest | None = None) -> dict[str, Any
         extra={"event": "engine_emergency_stop", "stopped": result["stopped"]},
     )
     return result
+
+
+class BulkRequest(BaseModel):
+    """One control action applied to many engines.
+
+    ``account_ids`` narrows the set; omitting it means every registered engine.
+    The action is attempted *per engine* and each outcome is reported on its own:
+    one account's refusal must not stop the others, and a bulk start is not a
+    new authority — every engine still passes the supervisor's own gates
+    (execution mode, registered strategy, credential and environment checks).
+    """
+
+    action: Literal["start", "pause", "resume", "stop", "restart", "reconcile"]
+    account_ids: list[str] | None = None
+    reason: str = "operator bulk action"
+
+
+#: The supervisor method behind each bulk action, resolved on the call rather
+#: than at import time, so a patched supervisor (tests, drills) is the one used.
+_BULK_METHODS = {
+    "start": "start_engine",
+    "pause": "pause_engine",
+    "resume": "resume_engine",
+    "stop": "stop_engine",
+    "restart": "restart_engine",
+    "reconcile": "reconcile_engine",
+}
+
+
+@router.post("/bulk")
+def bulk_control(payload: BulkRequest, request: Request) -> dict[str, Any]:
+    """Apply one control action to many engines, one outcome per engine."""
+
+    method = getattr(supervisor, _BULK_METHODS[payload.action])
+    reason = (payload.reason or "").strip() or f"operator bulk {payload.action}"
+    wanted = {str(item) for item in (payload.account_ids or []) if str(item).strip()}
+    engines = list((supervisor.status() or {}).get("engines") or [])
+    targets = [
+        engine
+        for engine in engines
+        if not wanted or str(engine.get("account_id")) in wanted
+    ]
+
+    accepted: list[dict[str, Any]] = []
+    refused: list[dict[str, Any]] = []
+    for engine in targets:
+        engine_id = str(engine.get("engine_id"))
+        label = (engine.get("account") or {}).get("name") or engine_id
+        try:
+            if payload.action in ("pause", "stop"):
+                result = method(engine_id, reason=reason)
+            else:
+                result = method(engine_id)
+        except (SupervisorError, EngineStateError, EngineTransitionError) as exc:
+            refused.append(
+                {
+                    "engine_id": engine_id,
+                    "account": label,
+                    "code": getattr(exc, "code", "ENGINE_CONTROL_ERROR"),
+                    "message": str(exc),
+                }
+            )
+            continue
+        accepted.append(
+            {
+                "engine_id": engine_id,
+                "account": label,
+                "state": (result or {}).get("state") if isinstance(result, dict) else None,
+            }
+        )
+
+    logger.info(
+        "Bulk engine control",
+        extra={
+            "event": "engine_bulk_control",
+            "action": payload.action,
+            "accepted": len(accepted),
+            "refused": len(refused),
+            "actor": _actor(request),
+        },
+    )
+    return {
+        "action": payload.action,
+        "requested": len(targets),
+        "accepted": accepted,
+        "refused": refused,
+        "scope": sorted(wanted) if wanted else "every registered engine",
+        "note": (
+            "Each engine was attempted independently: a refusal names its own "
+            "reason and never stops the others. None of these actions closes a "
+            "broker position."
+        ),
+    }

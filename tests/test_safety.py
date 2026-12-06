@@ -31,9 +31,22 @@ def test_execution_flag_is_rejected_at_configuration_time():
         base_config(execution_enabled=True)
 
 
-def test_live_mode_is_not_a_valid_option():
-    with pytest.raises(ValidationError):
+def test_live_mode_is_a_label_that_needs_the_conjunction():
+    """AM-2: ``TRADING_MODE=live`` is representable, but never on its own.
+
+    Before AM-2 the value was unrepresentable (``Literal["research","paper"]``).
+    It is now accepted *only* while every live condition holds, so a deployment
+    cannot wear the live label while it would refuse a live order.
+    """
+
+    with pytest.raises(ValidationError) as excinfo:
         base_config(trading_mode="live")
+
+    assert "TRADING_MODE=live" in str(excinfo.value)
+    # The label is legal on a deployment that really is live; that path is
+    # covered by tests/test_live_brokers.py with the full conjunction.
+    assert Settings(_env_file=None, trading_mode="paper").trading_mode == "paper"
+    assert Settings(_env_file=None, trading_mode="research").trading_mode == "research"
 
 
 def test_validate_safety_rejects_bypassed_flags():

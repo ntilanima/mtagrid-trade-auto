@@ -422,7 +422,11 @@ class PaperTradingService:
                     code=decision.display_code,
                 )
             record = persist_signal(
-                self.session, signal, decision, self.config.trading_mode, bundle.source
+                self.session,
+                signal,
+                decision,
+                self.config.analysis_mode_label,
+                bundle.source,
             )
             self.session.commit()
 

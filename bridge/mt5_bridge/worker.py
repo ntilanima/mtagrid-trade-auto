@@ -169,6 +169,12 @@ class TerminalWorker:
             "mt5_bridge_token": self.settings.token(),
             "mt5_bridge_timeout_seconds": self.settings.mt5_bridge_timeout_seconds,
             "mt5_bridge_max_volume": self.settings.mt5_bridge_max_volume,
+            # AM-2: the child verifies the environment this session declared, so
+            # both the declaration and this host's live permission must reach it.
+            "mt5_bridge_account_environment": (
+                self.settings.mt5_bridge_account_environment
+            ),
+            "mt5_bridge_allow_live": self.settings.mt5_bridge_allow_live,
         }
         process = self._context.Process(
             target=worker_main,

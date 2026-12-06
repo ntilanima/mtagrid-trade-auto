@@ -21,24 +21,39 @@ import {
   LineChart,
   ListChecks,
   Lock,
+  LogOut,
   Menu,
   PieChart,
   Radar,
   Radio,
   ScrollText,
+  Server,
   Settings as SettingsIcon,
   ShieldAlert,
+  UserRound,
   Wallet,
   X,
 } from 'lucide-react';
+import LoginDialog from './components/LoginDialog.jsx';
 import SafetyPanel from './components/SafetyPanel.jsx';
 import { Badge, Button, Card, Modal, inputClass } from './components/ui.jsx';
-import { api, endpoints, setApiKey, clearApiKey } from './lib/api.js';
+import {
+  api,
+  clearTokens,
+  endpoints,
+  getRefreshToken,
+  getStoredUser,
+  hasUserToken,
+  setApiKey,
+  clearApiKey,
+  setTokens,
+} from './lib/api.js';
 import { routingLabel } from './lib/brokers.js';
 import { useApi } from './lib/hooks.js';
 import { logEvent } from './lib/sessionLog.js';
 
 import CommandCentre from './pages/CommandCentre.jsx';
+import Engines from './pages/Engines.jsx';
 import Overview from './pages/Overview.jsx';
 import Intelligence from './pages/Intelligence.jsx';
 import LiveMarket from './pages/LiveMarket.jsx';
@@ -108,6 +123,7 @@ function accountsSummary(automation) {
 const NAV_ITEMS = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'command-centre', label: 'Command Centre', icon: Radar },
+  { id: 'engines', label: 'Engine Fleet', icon: Server },
   { id: 'intelligence', label: 'Market Intelligence', icon: LineChart },
   { id: 'live-market', label: 'Live Market', icon: Activity },
   { id: 'signals', label: 'Trading Signals', icon: Radio },
@@ -216,9 +232,18 @@ export default function App() {
   const [toast, setToast] = useState(null);
   const [keyDialog, setKeyDialog] = useState(false);
   const [keyDraft, setKeyDraft] = useState('');
+  //: A user session, when this deployment has one. ``authEpoch`` re-runs the
+  //: shell's queries after a sign-in or sign-out so every page refetches with
+  //: the credential it now holds.
+  const [authEpoch, setAuthEpoch] = useState(0);
+  const [session, setSession] = useState(() => (hasUserToken() ? getStoredUser() : null));
+  const [loginDialog, setLoginDialog] = useState(false);
 
-  const status = useApi(() => endpoints.status(), [], { pollMs: 15000 });
-  const meta = useApi(() => endpoints.meta(), []);
+  const status = useApi(() => endpoints.status(), [authEpoch], { pollMs: 15000 });
+  const meta = useApi(() => endpoints.meta(), [authEpoch]);
+  //: Public and unauthenticated on purpose: the console cannot decide which
+  //: sign-in surface to draw from a 401 it has not yet received.
+  const posture = useApi(() => endpoints.authPosture(), [authEpoch]);
 
   const notify = useCallback((message, tone = 'info') => {
     logEvent(tone === 'error' ? 'error' : 'console', message);
@@ -228,9 +253,44 @@ export default function App() {
   }, []);
 
   const authRequired = status.authRequired || meta.authRequired;
+  const authPosture = posture.data || meta.data?.auth || status.data?.security || {};
+  const userLoginAvailable = Boolean(authPosture.user_login_available);
+  const signedIn = Boolean(session && hasUserToken());
+
+  //: Two sign-in surfaces, never both: a deployment with user accounts gets the
+  //: password form, one without gets the API-key prompt. Neither can enable
+  //: live trading — that is a deployment decision, not a login's permission.
   useEffect(() => {
-    if (authRequired) setKeyDialog(true);
-  }, [authRequired]);
+    if (userLoginAvailable && !signedIn) setLoginDialog(true);
+    else if (authRequired && !userLoginAvailable) setKeyDialog(true);
+  }, [authRequired, userLoginAvailable, signedIn]);
+
+  const signIn = useCallback(
+    (payload) => {
+      setTokens(payload);
+      setSession(payload?.user || getStoredUser());
+      setLoginDialog(false);
+      setKeyDialog(false);
+      setAuthEpoch((value) => value + 1);
+    },
+    []
+  );
+
+  const signOut = useCallback(async () => {
+    const refreshToken = getRefreshToken();
+    try {
+      //: Best effort: a session that cannot be told to end is still cleared
+      //: locally, and the server revokes it on the next replay or expiry.
+      if (refreshToken) await endpoints.authLogout(refreshToken);
+    } catch {
+      /* the token is dropped below either way */
+    }
+    clearTokens();
+    setSession(null);
+    setAuthEpoch((value) => value + 1);
+    if (userLoginAvailable) setLoginDialog(true);
+    notify('Signed out');
+  }, [notify, userLoginAvailable]);
 
   const wallet = useMemo(() => status.data?.paper?.account || null, [status.data]);
   const halted = Boolean(status.data?.kill_switch?.halted);
@@ -270,6 +330,8 @@ export default function App() {
     switch (page) {
       case 'command-centre':
         return <CommandCentre {...pageProps} />;
+      case 'engines':
+        return <Engines {...pageProps} />;
       case 'overview':
         return <Overview {...pageProps} />;
       case 'intelligence':
@@ -412,6 +474,29 @@ ${accountsSummary(automation)}`}
                 );
               })}
           </div>
+          {signedIn ? (
+            <button
+              type="button"
+              onClick={signOut}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#131620] hover:bg-[#1B1F2D] border border-[#252A3C] text-[11px] text-zinc-300"
+              title={`Signed in as ${session?.email || 'user'} (${session?.role || 'role unknown'}) — click to sign out`}
+            >
+              <UserRound className="w-4 h-4 text-violet-300" />
+              <span className="hidden xl:inline font-mono max-w-[10rem] truncate">{session?.email}</span>
+              <span className="hidden sm:inline text-[10px] uppercase text-muted">{session?.role}</span>
+              <LogOut className="w-3.5 h-3.5 text-zinc-400" />
+            </button>
+          ) : userLoginAvailable ? (
+            <button
+              type="button"
+              onClick={() => setLoginDialog(true)}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-violet-600/20 hover:bg-violet-600/30 border border-violet-500/40 text-[11px] text-violet-200"
+              title="Sign in with your own account instead of the deployment API key"
+            >
+              <UserRound className="w-4 h-4" />
+              <span className="hidden sm:inline">Sign in</span>
+            </button>
+          ) : null}
           <button
             type="button"
             onClick={() => navigate('notifications')}
@@ -532,12 +617,15 @@ ${accountsSummary(automation)}`}
           {renderPage()}
           <footer className="pt-4 border-t border-[#181C28] flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] text-muted">
             <span>
-              MtaaGrid Auto · research and paper trading. Every figure is served by the API; live execution is locked
-              server-side.
+              MtaaGrid Auto · every figure is served by the API; live money needs the ten-condition conjunction and a
+              per-account authorisation.
             </span>
             <span className="font-mono">
-              <Lock className="w-3 h-3 inline" /> live trading disabled ·{' '}
-              {status.data?.environment || 'unknown environment'}
+              <Lock className="w-3 h-3 inline" />{' '}
+              {status.data?.live_trading?.authorised
+                ? 'live trading authorised by this deployment'
+                : 'live trading not permitted'}{' '}
+              · {status.data?.environment || 'unknown environment'}
             </span>
           </footer>
         </main>
@@ -555,6 +643,19 @@ ${accountsSummary(automation)}`}
           <span>{toast.message}</span>
         </div>
       ) : null}
+
+      <LoginDialog
+        open={loginDialog}
+        posture={authPosture}
+        onSignedIn={signIn}
+        onUseApiKey={() => {
+          //: A deployment that offers users still accepts the host key: a
+          //: script, or an operator on the machine itself, keeps working.
+          setLoginDialog(false);
+          setKeyDialog(true);
+        }}
+        notify={notify}
+      />
 
       <Modal
         open={keyDialog}

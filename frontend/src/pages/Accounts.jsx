@@ -264,6 +264,11 @@ export default function Accounts({ status }) {
   const brokerPositions = data?.positions || [];
   const daily = data?.daily || {};
   const liveAuthorised = Boolean(status?.live_trading?.authorised);
+  //: Reported, never assumed. Before AM-1 the console hard-coded "live is
+  //: unrepresentable"; the platform now conditions it, so the page has to say
+  //: what this deployment actually permits.
+  const livePermitted = Boolean(status?.live_trading?.permitted);
+  const liveBlockingReasons = status?.live_trading?.blocking_reasons || [];
   const ctraderAccount = ctrader.data;
   const ctraderVerified = Boolean(ctraderAccount?.verified && ctraderAccount?.connected);
   const provider = feed.data || {};
@@ -355,10 +360,15 @@ export default function Accounts({ status }) {
     {
       id: 'live',
       label: 'Live institutional',
-      tag: 'LOCKED',
-      badgeVariant: 'danger',
-      sub: 'not read or traded',
-      title: 'No live account is read or traded by this build.',
+      tag: livePermitted ? 'PERMITTED' : 'LOCKED',
+      badgeVariant: livePermitted ? 'warning' : 'neutral',
+      //: The chip speaks for the *deployment*, which is the only thing this page
+      //: can know without opening a session. A permitted live order still needs
+      //: that account's own authorisation, shown on its own registry row.
+      sub: livePermitted ? 'permitted · per-account' : 'not permitted here',
+      title: livePermitted
+        ? 'This deployment permits live trading. A live account is read only through its own registered session, and only after that account carries its own recorded authorisation.'
+        : 'Live trading is not permitted by this deployment; open this tab to see the condition that is missing.',
     },
   ];
 
@@ -583,24 +593,39 @@ export default function Accounts({ status }) {
             <div className="space-y-4">
               <AccountCard
                 title="Live institutional account"
-                subtitle="Locked by safety policy and unsupported by this build"
-                badge="LOCKED"
-                badgeVariant="danger"
+                subtitle={
+                  livePermitted
+                    ? 'Permitted by this deployment · each account still needs its own authorisation'
+                    : 'Not permitted by this deployment'
+                }
+                badge={livePermitted ? 'PERMITTED' : 'LOCKED'}
+                badgeVariant={livePermitted ? 'warning' : 'neutral'}
                 rows={[
                   ['Balance', '—'],
                   ['Equity', '—'],
-                  ['Orders', 'REFUSED'],
-                  ['Live authorised', liveAuthorised ? 'YES' : 'NO'],
+                  ['Orders', livePermitted ? 'CONDITIONED' : 'REFUSED'],
+                  ['Live permitted', livePermitted ? 'YES' : 'NO'],
+                  ['Order path armed', liveAuthorised ? 'YES' : 'NO'],
                 ]}
                 footer={
-                  <div className="text-[11px] text-rose-200/70">
-                    No live account is read, connected or traded by this deployment.
+                  <div className="text-[11px] text-zinc-400">
+                    {livePermitted
+                      ? 'A live account is read through its own registered session and only after it carries its own recorded authorisation. Switch to that account to see its figures; this tab never invents one.'
+                      : 'This deployment does not permit live trading, so no live balance, position or fill is read or displayed here. The condition that is missing is listed below.'}
+                    {!livePermitted && liveBlockingReasons.length ? (
+                      <ul className="mt-1 pl-4 list-disc font-mono text-amber-200/80">
+                        {liveBlockingReasons.map((reason) => (
+                          <li key={reason}>{reason}</li>
+                        ))}
+                      </ul>
+                    ) : null}
                   </div>
                 }
               />
-              <Callout tone="locked" title="There is no live ledger to switch to">
-                No live balance, position or fill is read, stored or displayed. Live authorisation is a deployment
-                decision that requires a separate approval workflow.
+              <Callout tone="locked" title="Live money is gated twice, and neither gate lives here">
+                The deployment&apos;s live conjunction and a per-account authorisation are separate facts; neither can be
+                created from this page. Balances from different accounts are never merged, and nothing here can place,
+                amend or close an order.
               </Callout>
             </div>
           ) : null}

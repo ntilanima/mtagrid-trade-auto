@@ -33,6 +33,14 @@ def meta() -> dict:
         #: The registry default, not a literal: this line was the fourth copy of a key
         #: that must agree with ``app.db.bootstrap`` and ``Account.strategy_key``.
         "strategy": DEFAULT_STRATEGY_KEY,
+        #: The console asks "does this deployment have a user login?" before it
+        #: draws one. Reported here so a login screen is never guessed at from a
+        #: 401, and never offered by a deployment that cannot verify a password.
+        "auth": {
+            "api_key_required": bool(settings.api_auth_enabled),
+            "users_enabled": bool(settings.auth_users_enabled),
+            "user_login_available": bool(settings.user_login_available),
+        },
         "account_currency": settings.account_currency,
         "account": {
             "currency": settings.account_currency,

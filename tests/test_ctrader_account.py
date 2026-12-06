@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from pydantic import ValidationError
 
 from app.broker.ctrader_account import (
     ACCOUNT_REQUEST_TYPES,
@@ -239,17 +240,32 @@ def test_a_live_trader_payload_is_refused():
         )
 
 
-def test_a_live_host_is_refused_before_a_connection_is_opened():
+def test_a_live_host_under_a_demo_declaration_is_refused_by_validation():
     assert is_live_host("live.ctraderapi.com") is True
     assert is_live_host("demo.ctraderapi.com") is False
     assert is_live_host("") is True
-    with pytest.raises(CTraderNotAuthorised):
-        CTraderAccountTransport(config(ctrader_host="live.ctraderapi.com"))
+    # AM-1 §1.5: the host and the declaration must agree, so the refusal now
+    # happens at Settings before any transport is constructed.
+    with pytest.raises(ValidationError):
+        config(ctrader_host="live.ctraderapi.com")
 
 
-def test_a_non_demo_configuration_is_refused():
+def test_a_demo_declaration_on_a_live_host_is_refused_by_the_transport_too():
+    """Defence in depth: a forged config cannot open the session either."""
+
+    forged = config().model_copy(update={"ctrader_host": "live.ctraderapi.com"})
     with pytest.raises(CTraderNotAuthorised):
-        CTraderAccountTransport(config(ctrader_is_demo=False))
+        CTraderAccountTransport(forged)
+
+
+def test_a_live_declaration_without_the_conjunction_is_refused():
+    # The conjunction is enforced at Settings...
+    with pytest.raises(ValidationError):
+        config(ctrader_is_demo=False)
+    # ...and again at the transport, so a forged config is not a way in.
+    forged = config().model_copy(update={"ctrader_is_demo": False})
+    with pytest.raises(CTraderNotAuthorised):
+        CTraderAccountTransport(forged)
 
 
 def test_an_order_message_never_leaves_the_account_session():

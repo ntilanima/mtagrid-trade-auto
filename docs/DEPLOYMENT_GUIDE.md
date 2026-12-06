@@ -92,7 +92,10 @@ TELEGRAM_CHAT_ID=
 
 `EXECUTION_LAYER_ENABLED=false` is the recommended production posture for this
 build: nothing is connected, so nothing can be sent. Turning it on is a separate
-decision, demo-only, documented in `docs/EXECUTION.md`.
+decision, documented in `docs/EXECUTION.md`. Both brokers then work in demo and
+live; a **live** order additionally needs the full AM-1 conjunction, that
+account's recorded authorisation, and (for MT5) `MT5_BRIDGE_ALLOW_LIVE=true` on
+the Windows host.
 
 ---
 

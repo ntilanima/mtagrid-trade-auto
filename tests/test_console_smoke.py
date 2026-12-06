@@ -30,6 +30,7 @@ ROOT = Path(__file__).resolve().parent.parent
 FRONTEND = ROOT / "frontend"
 DIST = FRONTEND / "dist"
 SMOKE = FRONTEND / "scripts" / "smoke.mjs"
+TABS = FRONTEND / "scripts" / "tabs.mjs"
 BROWSERS = ("google-chrome", "chromium", "chromium-browser", "google-chrome-stable")
 NODE = "node"
 
@@ -101,7 +102,7 @@ def test_the_built_console_renders_without_a_runtime_error(served_console):
             "--url",
             served_console,
             "--routes",
-            "overview,risk",
+            "overview,risk,engines,accounts,brokers,automation",
             "--port",
             str(_free_port()),
         ],
@@ -115,4 +116,50 @@ def test_the_built_console_renders_without_a_runtime_error(served_console):
     # Every route must have mounted and named its page, not merely returned 200.
     assert 'h1="Overview"' in result.stdout, result.stdout
     assert 'h1="Risk management"' in result.stdout, result.stdout
+    #: The fleet page is new: a page that compiles and then throws on mount (the
+    #: temporal-dead-zone failure this file exists for) is caught here, not by a
+    #: build that says "built in 6s".
+    assert 'h1="Engine fleet"' in result.stdout, result.stdout
+    assert 'h1="Accounts"' in result.stdout, result.stdout
+    #: The two pages whose live-trading copy changed: a page that throws on mount
+    #: takes the whole console down, so both are rendered, not just compiled.
+    assert 'h1="Broker connections"' in result.stdout, result.stdout
+    assert 'h1="Automated trading control"' in result.stdout, result.stdout
     assert "FAIL" not in result.stdout, result.stdout
+
+
+def test_every_settings_tab_renders_without_unmounting_the_console(served_console):
+    """A tab is component state, not a URL: `smoke.mjs` cannot reach one.
+
+    Clicking a settings tab once shipped a blank page — `AccountsPanel` rendered a
+    card whose derived values were declared in a *different* panel's scope, so the
+    first render threw `ReferenceError`, React unmounted `#root`, and every tab
+    after it looked empty. Only a real click can prove this.
+    """
+
+    result = subprocess.run(
+        [
+            NODE,
+            str(TABS),
+            "--url",
+            served_console,
+            "--port",
+            str(_free_port()),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=240,
+        cwd=FRONTEND,
+    )
+
+    assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
+    assert "FAIL" not in result.stdout, result.stdout
+    # Every tab in the strip must have been found and opened.
+    for label in (
+        "General",
+        "Account management",
+        "Account registry",
+        "Configuration centre",
+        "Security & audit",
+    ):
+        assert label in result.stdout, result.stdout

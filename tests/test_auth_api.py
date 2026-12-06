@@ -235,3 +235,49 @@ def test_no_response_ever_contains_a_hash_or_a_password(client, auth_enabled, cl
     for body in bodies:
         assert "scrypt" not in body.lower()
         assert PASSWORD not in body
+
+
+# --- the console learns whether a login exists, without trying one ----------
+
+
+def test_meta_and_status_advertise_a_user_login_when_it_exists(
+    client, auth_enabled, clean_db
+):
+    """The console draws a sign-in form from a reported fact, not from a 401."""
+
+    headers = {"X-API-Key": API_KEY}
+
+    meta = client.get("/api/meta", headers=headers).json()
+    assert meta["auth"] == {
+        "api_key_required": True,
+        "users_enabled": True,
+        "user_login_available": True,
+    }
+
+    status = client.get("/api/status", headers=headers).json()
+    assert status["security"]["users_enabled"] is True
+    assert status["security"]["user_login_available"] is True
+
+
+def test_a_deployment_without_users_advertises_no_login(client, clean_db):
+    """Users are off by default: the console must fall back to the API key."""
+
+    meta = client.get("/api/meta").json()
+    assert meta["auth"]["users_enabled"] is False
+    assert meta["auth"]["user_login_available"] is False
+
+    status = client.get("/api/status").json()
+    assert status["security"]["user_login_available"] is False
+
+
+def test_users_without_a_signing_secret_advertise_no_login(
+    client, clean_db, monkeypatch
+):
+    """A login nobody can verify is not offered: enabled is not the same as usable."""
+
+    monkeypatch.setattr(settings, "auth_users_enabled", True)
+    monkeypatch.setattr(settings, "auth_jwt_secret", SecretStr(""))
+
+    meta = client.get("/api/meta").json()
+    assert meta["auth"]["users_enabled"] is True
+    assert meta["auth"]["user_login_available"] is False

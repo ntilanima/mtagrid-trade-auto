@@ -3,12 +3,16 @@
 Forex research, analysis, backtesting and **paper-trading** platform built with FastAPI,
 SQLAlchemy 2, Pandas and a dependency-free HTML/JavaScript dashboard.
 
-> **Research and simulation by default.** Live trading is disabled by design and
-> there is no funding/withdrawal capability. Broker orders exist only in the
-> opt-in execution layer (`app/execution`), which is off unless
-> `EXECUTION_LAYER_ENABLED=true`, is demo-only in code, and is not reachable from
-> the HTTP API. Every simulated position and trade is labelled `PAPER`.
-> See [docs/EXECUTION.md](docs/EXECUTION.md).
+> **Research and simulation by default.** There is no funding or withdrawal
+> capability. Broker orders exist only in the opt-in execution layer
+> (`app/execution`), which is off unless `EXECUTION_LAYER_ENABLED=true` and is
+> not reachable from the HTTP API. Since AM-2 **MT5 and cTrader are first-class
+> in demo and in live**; what keeps real money non-accidental is the ten-condition
+> conjunction (see `docs/CONSTITUTION.md` Article 1, amendments AM-1 and AM-2,
+> and `docs/M9_PLAN.md`), the per-account authorisation, and — for MT5 — a second
+> switch on the Windows host (`MT5_BRIDGE_ALLOW_LIVE`). A development or test
+> process refuses live trading at any setting. Every simulated position and trade
+> is labelled `PAPER`. See [docs/EXECUTION.md](docs/EXECUTION.md).
 
 ---
 
@@ -41,12 +45,12 @@ MT5 host, and a PostgreSQL server).
 
 | Rule | Enforcement |
 | --- | --- |
-| Live trading disabled | `LIVE_TRADING_ENABLED` must be `false`; validation raises otherwise |
+| Live trading conditioned, not switched | ten-condition conjunction in `Settings.live_trading_permitted`; a development/test process refuses live at any setting |
 | No HTTP execution | No order, modify, close or funding route exists; middleware returns 403 |
-| Gated broker execution | `app/execution` only, off by default, demo-only in code, ledger-guarded |
+| Gated broker execution | `app/execution` only, off by default, ledger-guarded, live behind the AM-1 conjunction |
 | No duplicate orders | `(broker, client_order_id)` is reserved in the database before submission |
 | No secrets in code/logs | Credentials are `SecretStr`; a logging filter redacts token-like values |
-| Explicit authorization | cTrader adapter refuses to connect without approval and demo flag |
+| Explicit authorization | every adapter refuses a live account unless the deployment permits live trading **and** that account is authorised |
 | Research/paper separation | `signals.mode`, `paper_*` tables and `PAPER` labels |
 | Synthetic data never disguised | `source` + `is_synthetic` on every candle and response |
 | Fail safely | Configuration validated at startup; unsafe config aborts the process |
@@ -532,13 +536,16 @@ recovery).
   the account panel shows those as **Unavailable**. `POST /api/ctrader/handshake`
   verifies the *orders* session read-only (auth, trader, broker symbol spec, reconcile,
   unrealized P&L), so readiness reflects an observed connection instead of a
-  configuration guess. Demo execution still needs its own authorisation:
+  configuration guess. Execution still needs its own authorisation:
   `BROKER_ROUTING=ctrader_only`, the orders scope and the separate
-  `CTRADER_DEMO_AUTOTRADE_ENABLED` opt-in, which is off.
+  `CTRADER_AUTOTRADE_ENABLED` opt-in (legacy name:
+  `CTRADER_DEMO_AUTOTRADE_ENABLED`), which is off — and for real money, the full
+  AM-1 conjunction plus that account's recorded authorisation.
 * One strategy is implemented; the registry makes adding strategies straightforward.
-* MT5 execution defaults to a simulated terminal. A real account needs a Windows
-  host with the official package, or the MQL5 Expert Advisor bridge; the cTrader
-  execution socket needs its own orders-scope approval.
+* MT5 execution defaults to a simulated terminal. A real account — demo **or**
+  live since AM-2 — needs a Windows host with the official package, or the MQL5
+  Expert Advisor bridge; a live one also needs `MT5_BRIDGE_ALLOW_LIVE=true` on
+  that host. The cTrader execution socket needs its own orders-scope approval.
 * Execution state is authoritative in `execution_records`. Realised daily P&L is
   measured from the broker's own balance across reconciliations
   (`app/execution/tracker.py`), so the daily loss limit does not depend on an

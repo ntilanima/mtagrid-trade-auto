@@ -24,15 +24,16 @@ only:
 
 Order, amend, close, cancel, funding, deposit, withdrawal and transfer payload
 types are **absent**.  Execution remains in the separately approved orders-scope
-session (`app/broker/ctrader_execution.py`, demo-only, gated by
-``CTRADER_EXECUTION_ENABLED``).
+session (`app/broker/ctrader_execution.py`, gated by
+``CTRADER_EXECUTION_ENABLED``; AM-2 means it is no longer demo-only).
 
 Environment separation
 ----------------------
 The host is derived from the account's environment with
-:func:`app.broker.ctrader_oauth.host_for_environment`.  A live account is refused
-by this build (``LiveTradingRefused``), so a demo credential can never reach the
-live proxy and a live account cannot borrow a demo session.
+:func:`app.broker.ctrader_oauth.host_for_environment`.  A live account needs the
+full live conjunction (``LiveTradingRefused`` names the missing condition), so a
+demo credential can never reach the live proxy and a live account cannot borrow a
+demo session.
 """
 
 from __future__ import annotations
@@ -274,12 +275,13 @@ class CTraderAccountSession(CTraderWebSocketTransport):
                 f"unknown cTrader environment {environment!r}",
                 code="ENVIRONMENT_INVALID",
             )
-        # Live stays locked in this build; reading a live account is refused for
-        # the same reason execution is, so no demo path can reach live money.
-        if self.environment == "live":
+        # AM-1: a live declaration is reachable only through the full live
+        # conjunction. The per-account authorisation is checked by the caller
+        # (session service / engine factory), which owns the account record.
+        if self.environment == "live" and not cfg.live_trading_permitted:
             raise LiveTradingRefused(
-                "Live cTrader accounts are locked in this build. Keep the account "
-                "registered as live and use a demo account for M2 verification.",
+                "Live cTrader sessions are not permitted by this deployment: "
+                + "; ".join(cfg.live_blocking_reasons),
                 code="LIVE_ACCOUNT_LOCKED",
             )
 
@@ -338,8 +340,12 @@ class CTraderAccountSession(CTraderWebSocketTransport):
         # The environment decides the host; configuration cannot override it.
         self._host = host_for_environment(self.environment)
         self._port = int(cfg.ctrader_ws_port)
-        if self.environment == "demo" and is_live_host(self._host):  # pragma: no cover
-            raise CTraderNotAuthorised("a demo account was pointed at a live host")
+        host_is_live = is_live_host(self._host)
+        if host_is_live != (self.environment == "live"):  # pragma: no cover
+            raise CTraderNotAuthorised(
+                f"a {self.environment} account was pointed at a "
+                f"{'live' if host_is_live else 'demo'} host"
+            )
 
     # --- identity -----------------------------------------------------
     @property
@@ -800,9 +806,12 @@ class CTraderAccountSession(CTraderWebSocketTransport):
             raise CTraderProtocolError(
                 "cTrader answered for a different account than the one authenticated"
             )
-        if bool(trader.get("isLive", False)):
+        reported_live = bool(trader.get("isLive", False))
+        if reported_live != (self.environment == "live"):
             raise CTraderSessionRefused(
-                "cTrader reported a live account on a demo session",
+                f"cTrader reported isLive={reported_live} on a "
+                f"{self.environment} session; the broker and the deployment "
+                "disagree about the environment",
                 code="ENVIRONMENT_MISMATCH",
             )
 

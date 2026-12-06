@@ -249,13 +249,18 @@ class CTraderWebSocketExecutionBackend:
             raise BrokerNotConfigured(
                 "CTRADER_API_APPROVED is required before an order can be sent"
             )
-        if not cfg.ctrader_is_demo:
+        if not cfg.ctrader_is_demo and not cfg.live_trading_permitted:
             raise LiveTradingRefused(
-                "Only demo cTrader accounts are supported by this build"
+                "Live cTrader execution needs the full live conjunction: "
+                + "; ".join(cfg.live_blocking_reasons),
+                code="LIVE_ACCOUNT_LOCKED",
             )
-        if is_live_host(cfg.ctrader_host):
+        if is_live_host(cfg.ctrader_host) != (not cfg.ctrader_is_demo):
             raise LiveTradingRefused(
-                "the configured cTrader host looks live; this build is demo-only"
+                f"CTRADER_HOST={cfg.ctrader_host!r} does not match "
+                f"CTRADER_IS_DEMO={cfg.ctrader_is_demo}: the host and the "
+                "declared environment must agree",
+                code="ENVIRONMENT_MISMATCH",
             )
         if not cfg.ctrader_credentials_present:
             raise BrokerNotConfigured(

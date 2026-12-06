@@ -6,8 +6,9 @@ hold.  Everything else is unchanged on purpose:
 
 * ``CTRADER_EXECUTION_ENABLED`` and ``CTRADER_API_APPROVED`` are still required
   (the adapter constructor refuses without them);
-* the account must be *demo*; a live account is refused here, before any host or
-  credential is touched;
+* a live account is refused unless the deployment permits live trading *and*
+  that account carries a recorded live authorisation (AM-1); a demo account is
+  never given the live host;
 * the routing host is derived from the environment, never from a form field;
 * the simulated backend remains the default, so a test can exercise the path
   without a network or a terminal;
@@ -28,7 +29,7 @@ from typing import Any
 from pydantic import SecretStr
 
 from app.broker.ctrader_execution import CTraderExecutionAdapter
-from app.broker.ctrader_oauth import DEMO_HOST
+from app.broker.ctrader_oauth import DEMO_HOST, LIVE_HOST
 from app.broker.errors import BrokerNotConfigured, LiveTradingRefused
 from app.config import Settings, settings
 
@@ -61,16 +62,23 @@ def overlay_for_account(
 
     cfg = config or settings
     environment = str(account.get("environment") or "").lower()
-    if environment == "live":
-        raise AccountExecutionRefused(
-            "Live cTrader execution is locked in this build; only a demo account "
-            "may be given an execution adapter.",
-            code="LIVE_ACCOUNT_LOCKED",
-        )
-    if environment != "demo":
+    if environment not in ("demo", "live"):
         raise AccountExecutionRefused(
             f"unknown environment {environment!r}", code="ENVIRONMENT_INVALID"
         )
+    if environment == "live":
+        if not cfg.live_trading_permitted:
+            raise AccountExecutionRefused(
+                "Live cTrader execution needs the full live conjunction: "
+                + "; ".join(cfg.live_blocking_reasons),
+                code="LIVE_ACCOUNT_LOCKED",
+            )
+        if not account.get("live_trading_authorised"):
+            raise AccountExecutionRefused(
+                "this account has no recorded live authorisation; request it and "
+                "have it activated before an order can be placed",
+                code="LIVE_ACCOUNT_NOT_AUTHORISED",
+            )
     account_id = str(credentials.get("account_id") or "").strip()
     if not account_id.isdigit():
         raise BrokerNotConfigured(
@@ -83,8 +91,8 @@ def overlay_for_account(
         )
 
     overlay = cfg.model_copy(deep=True)
-    overlay.ctrader_is_demo = True
-    overlay.ctrader_host = DEMO_HOST
+    overlay.ctrader_is_demo = environment == "demo"
+    overlay.ctrader_host = DEMO_HOST if environment == "demo" else LIVE_HOST
     overlay.ctrader_account_id = account_id
     client_id = str(credentials.get("client_id") or "").strip()
     if client_id:
@@ -126,15 +134,27 @@ def execution_readiness(
         gates.append({"gate": name, "ok": bool(ok), "detail": detail})
 
     environment = str(account.get("environment") or "").lower()
-    gate(
-        "environment",
-        environment == "demo",
-        "demo account" if environment == "demo" else (
-            "live execution is locked in this build"
-            if environment == "live"
-            else f"unknown environment {environment!r}"
-        ),
-    )
+    if environment == "demo":
+        environment_ok, environment_detail = True, "demo account"
+    elif environment == "live":
+        gaps = cfg.live_blocking_reasons
+        authorised = bool(account.get("live_trading_authorised"))
+        environment_ok = bool(not gaps and authorised)
+        if gaps:
+            environment_detail = "live account refused: " + "; ".join(gaps)
+        elif not authorised:
+            environment_detail = (
+                "live account has no recorded authorisation; request it and have "
+                "it activated"
+            )
+        else:
+            environment_detail = (
+                "live account; the deployment permits live trading and this "
+                "account is authorised"
+            )
+    else:
+        environment_ok, environment_detail = False, f"unknown environment {environment!r}"
+    gate("environment", environment_ok, environment_detail)
     gate(
         "credentials",
         bool(creds.get("access_token"))

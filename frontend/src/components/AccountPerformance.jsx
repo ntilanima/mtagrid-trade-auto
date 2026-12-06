@@ -32,7 +32,7 @@ const SCOPES = [
 ];
 
 const LIVE_NOTE =
-  'A live account is not reachable from this build: the execution layer is demo-only and every adapter refuses a live account, so there is no live balance or live performance to show.';
+  'A live account is reachable only when this deployment permits live trading and the account itself is authorised. Until then there is no live balance or live performance to show.';
 
 function PanelHeader({ title, subtitle, badges, right }) {
   return (

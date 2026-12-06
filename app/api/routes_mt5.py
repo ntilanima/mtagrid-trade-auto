@@ -73,14 +73,22 @@ def _mt5_account(service: AccountService, account_id: str) -> dict[str, Any]:
             },
         )
     if account["environment"] == "live":
-        # Two independent refusals: the record, and the process environment.
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "code": "LIVE_ACCOUNT_LOCKED",
-                "message": "Live MT5 accounts are locked in this build; demo only.",
-            },
-        )
+        # A live read needs the deployment conjunction *and* the account's own
+        # authorisation. Both are checked again by the session service; this is
+        # the HTTP-level answer so a caller sees why, not a 500.
+        gaps = settings.live_blocking_reasons
+        if gaps or not account.get("live_trading_authorised"):
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "LIVE_ACCOUNT_LOCKED",
+                    "message": (
+                        "Live MT5 requires the full live conjunction and a recorded "
+                        "account authorisation: "
+                        + ("; ".join(gaps) if gaps else "no account authorisation")
+                    ),
+                },
+            )
     return account
 
 
@@ -105,6 +113,13 @@ def mt5_status() -> dict:
         "enabled": bool(settings.mt5_enabled),
         "environment": settings.mt5_environment,
         "live_trading_enabled": bool(settings.mt5_live_trading_enabled),
+        # AM-2: the deployment's posture, reported rather than assumed.  The
+        # panel shows LOCKED/PERMITTED from these two facts, not a hardcoded no.
+        "live_trading_permitted": bool(settings.live_trading_permitted),
+        "live_permitted": bool(
+            settings.mt5_live_trading_enabled and settings.live_trading_permitted
+        ),
+        "live_blocking_reasons": list(settings.live_blocking_reasons),
         "simulated": bool(settings.mt5_simulated),
         "gateway_configured": gateway_configured(settings),
         "reconnect_enabled": bool(settings.mt5_reconnect_enabled),
@@ -204,8 +219,12 @@ def open_session(payload: SessionRequest) -> dict:
     link = manager.link(account["id"])
     return {
         "account_id": account["id"],
-        "state": MT5ConnectionState.DEMO_VERIFIED,
-        "verified_demo": True,
+        "state": link.state,
+        "environment": link.environment,
+        # AM-2: the environment the session proved, whichever direction it is.
+        "verified": link.verified,
+        "verified_demo": link.verified_demo,
+        "verified_live": link.verified_live,
         "server": verified.get("server") or link.server,
         "login": link.login_masked,
         "link": link.to_dict(),

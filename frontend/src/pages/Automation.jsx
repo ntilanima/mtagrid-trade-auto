@@ -210,6 +210,11 @@ export default function Automation({ status, refreshStatus, notify }) {
     '';
   const targetScope = connectedBrokers.find((broker) => broker.name === targetBroker);
   const automation = status?.automation || null;
+  //: Live routing is a conjunction, and the console reports which condition is
+  //: missing rather than printing a hard-coded "LOCKED" that stopped being true
+  //: when AM-1/AM-2 landed.
+  const livePermitted = Boolean(status?.live_trading?.permitted);
+  const liveReasons = status?.live_trading?.blocking_reasons || [];
   //: Server-stated reasons for each *disabled* control, so a greyed button can say why
   //: instead of leaving the operator to guess between three possible causes.
   const controlReasons = data?.control_reasons || {};
@@ -581,10 +586,23 @@ export default function Automation({ status, refreshStatus, notify }) {
                     </div>
                   );
                 })}
-                <div className="flex items-center justify-between p-2.5 rounded bg-[#0B0D12] border border-rose-500/25">
+                <div
+                  className={`flex items-center justify-between p-2.5 rounded bg-[#0B0D12] border ${
+                    livePermitted ? 'border-amber-500/25' : 'border-[#1E2230]'
+                  }`}
+                >
                   <span className="text-zinc-300">Live broker order routing</span>
-                  <Badge variant="danger">LOCKED</Badge>
+                  <Badge variant={livePermitted ? 'warning' : 'neutral'}>
+                    {livePermitted ? 'CONDITIONED' : 'LOCKED'}
+                  </Badge>
                 </div>
+                {!livePermitted && liveReasons.length ? (
+                  <ul className="text-[10px] font-mono text-amber-200/80 pl-4 list-disc">
+                    {liveReasons.map((reason) => (
+                      <li key={reason}>{reason}</li>
+                    ))}
+                  </ul>
+                ) : null}
                 <div className="flex items-center justify-between p-2.5 rounded bg-[#0B0D12] border border-[#1E2230]">
                   <span className="text-zinc-300">Risk gate pre-check</span>
                   <Badge variant="purple">MANDATORY</Badge>
@@ -788,7 +806,10 @@ export default function Automation({ status, refreshStatus, notify }) {
             above is the operator&apos;s own entry, but it only carries direction and stop distance — the price is the
             broker&apos;s quote, the size is computed, and the stop is mandatory. Both paths need{' '}
             <span className="font-mono">CTRADER_DEMO_AUTOTRADE_ENABLED</span>, a connected demo broker and an armed layer;
-            with that opt-in off the server answers 409 and no order can be generated. Live routing stays locked.
+            with that opt-in off the server answers 409 and no order can be generated.{' '}
+            {livePermitted
+              ? 'Live routing exists only through a live account that carries its own recorded authorisation: this page cannot supply one, and the permission matrix above is per account.'
+              : 'Live routing is refused by this deployment: the missing condition is listed in the permission panel above.'}
           </Callout>
         </>
       ) : null}

@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
-"""Authorisation drill: prove live trading is refused in every layer.
+"""Authorisation drill: prove live trading is *conditioned*, layer by layer.
 
-The build claims live trading is locked.  This script checks the claim at each
-place a real order would have to pass, rather than trusting one flag:
+Since amendment AM-1, live trading is not impossible — it is a ten-condition
+conjunction (`Settings.live_trading_permitted`). This script checks the claim at
+each place a real order would have to pass, in a **development process** (the
+default this script runs in), and then proves the positive direction too:
 
 1. the settings refuse to boot with ``LIVE_TRADING_ENABLED`` or
-   ``EXECUTION_ENABLED`` set;
+   ``EXECUTION_ENABLED`` set unless every other condition also holds;
 2. the resolved authorisation denies live and denies both brokers;
 3. the cTrader per-account adapter refuses a live account;
 4. the MT5 per-account adapter refuses a live account;
 5. no published route uses a forbidden path segment;
-6. the safety middleware blocks a forbidden path even when it does not exist.
+6. the safety middleware blocks a forbidden path even when it does not exist;
+7. a config that satisfies the whole conjunction *does* permit live (so the
+   gate is a gate, not a wall).
 
 No broker is contacted and no credential is required.
 
@@ -111,6 +115,40 @@ def main() -> int:
         "the middleware blocks a forbidden path",
         response.status_code in (403, 404, 405),
         f"status={response.status_code}",
+    )
+
+    # 7. The positive direction: a config that satisfies the whole conjunction
+    #    permits live. Forged with model_copy because a real `staging`/`production`
+    #    Settings also demands PostgreSQL, which this drill deliberately does not.
+    from pydantic import SecretStr
+
+    from app.config import LIVE_ACKNOWLEDGEMENT_PHRASE
+
+    permitted = _settings().model_copy(
+        update=dict(
+            live_trading_enabled=True,
+            execution_layer_enabled=True,
+            execution_environment="live",
+            live_trading_acknowledgement=SecretStr(LIVE_ACKNOWLEDGEMENT_PHRASE),
+            app_env="production",
+            api_auth_enabled=True,
+            api_key=SecretStr("k" * 32),
+        )
+    )
+    permitted_auth = ExecutionAuthorisation.from_settings(permitted)
+    check(
+        "the full conjunction permits live",
+        permitted.live_trading_permitted is True and permitted_auth.live_allowed is True,
+        f"permitted={permitted.live_trading_permitted} live_allowed={permitted_auth.live_allowed}",
+    )
+    # ...and one missing condition is enough to close it again.
+    without_phrase = permitted.model_copy(
+        update={"live_trading_acknowledgement": SecretStr("")}
+    )
+    check(
+        "one missing condition closes the gate",
+        without_phrase.live_trading_permitted is False,
+        "; ".join(without_phrase.live_blocking_reasons[:2]),
     )
 
     width = max(len(name) for name, _passed, _detail in results) + 2

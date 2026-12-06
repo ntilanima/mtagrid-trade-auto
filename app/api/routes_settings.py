@@ -38,7 +38,11 @@ def _locked_posture() -> dict[str, Any]:
     authorisation = ExecutionAuthorisation.from_settings(settings)
     return {
         "trading_mode": settings.trading_mode,
-        "live_trading_enabled": False,
+        "live_trading_enabled": bool(settings.live_trading_enabled),
+        #: The AM-1 conjunction and the reasons it is not satisfied. Reported so
+        #: the console can say *which* condition is missing instead of "locked".
+        "live_trading_permitted": bool(settings.live_trading_permitted),
+        "live_blocking_reasons": settings.live_blocking_reasons,
         "execution_enabled": False,
         "execution_layer_enabled": bool(settings.execution_layer_enabled),
         "execution_environment": settings.execution_environment,

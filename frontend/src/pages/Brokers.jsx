@@ -87,7 +87,7 @@ function BrokerStateCard({ name, health, error, note }) {
   );
 }
 
-export default function Brokers({ notify }) {
+export default function Brokers({ notify, status }) {
   const autotrader = useApi(() => endpoints.autotrader(), [], { pollMs: 20000 });
   const health = useApi(() => endpoints.marketDataHealth(), [], { pollMs: 30000 });
   const ctrader = useApi(() => endpoints.ctraderAccount(), [], { pollMs: 30000 });
@@ -111,6 +111,13 @@ export default function Brokers({ notify }) {
   const routing = executionHealth.data?.routing || data?.authorisation?.routing || null;
   const dualExecution = Boolean(data?.authorisation?.dual_execution);
   const accountRows = registry.data?.accounts || [];
+  //: Live posture comes from the server (`/api/status.live_trading`), never from
+  //: this file. The card used to assert that live trading was impossible, which
+  //: AM-1 and AM-2 made false: it is now a conjunction, and the missing condition
+  //: has a name.
+  const livePermitted = Boolean(status?.live_trading?.permitted);
+  const liveAuthorised = Boolean(status?.live_trading?.authorised);
+  const liveReasons = status?.live_trading?.blocking_reasons || [];
   const engineByAccount = new Map(
     (engines.data?.engines || []).map((engine) => [engine.account_id, engine]),
   );
@@ -365,12 +372,15 @@ export default function Brokers({ notify }) {
           {[
             ['API approved', account.configuration?.api_approved],
             ['Transport enabled', account.configuration?.transport_enabled],
-            ['Demo only', account.configuration?.is_demo],
           ].map(([label, ok]) => (
             <Badge key={label} variant={ok ? 'success' : 'danger'}>
               {label}: {ok ? 'YES' : 'NO'}
             </Badge>
           ))}
+          {/* AM-2: the declaration is a value, not a "demo-only" yes/no. */}
+          <Badge variant={account.configuration?.is_demo ? 'success' : 'warning'}>
+            ENV: {account.configuration?.is_demo ? 'DEMO' : 'LIVE'}
+          </Badge>
         </div>
 
         {!account.available && !account.error ? (
@@ -470,24 +480,38 @@ export default function Brokers({ notify }) {
           );
         })}
 
-        <Card className="p-4 space-y-3 border-rose-500/25">
+        <Card className={`p-4 space-y-3 ${livePermitted ? 'border-amber-500/25' : 'border-[#1E2230]'}`}>
           <div className="flex items-start justify-between gap-2">
             <div>
               <h2 className="text-sm font-semibold">Live institutional account</h2>
-              <p className="text-xs text-zinc-400">Hard-locked by policy and by build capability.</p>
+              <p className="text-xs text-zinc-400">
+                {livePermitted
+                  ? 'Permitted by this deployment · reached only through a registered, authorised live account.'
+                  : 'Not permitted by this deployment: an incomplete live conjunction refuses it.'}
+              </p>
             </div>
-            <Badge variant="danger"><Lock className="w-3 h-3" /> LOCKED</Badge>
+            <Badge variant={livePermitted ? 'warning' : 'neutral'}>
+              <Lock className="w-3 h-3" /> {livePermitted ? 'PERMITTED' : 'LOCKED'}
+            </Badge>
           </div>
           <div className="grid grid-cols-2 gap-2 text-xs font-mono">
             <div className="p-2.5 rounded bg-[#0B0D12] border border-[#1E2230]"><div className="text-[10px] uppercase text-muted font-sans">Balance</div>—</div>
             <div className="p-2.5 rounded bg-[#0B0D12] border border-[#1E2230]"><div className="text-[10px] uppercase text-muted font-sans">Equity</div>—</div>
-            <div className="p-2.5 rounded bg-[#0B0D12] border border-[#1E2230]"><div className="text-[10px] uppercase text-muted font-sans">Orders</div>REFUSED</div>
-            <div className="p-2.5 rounded bg-[#0B0D12] border border-[#1E2230]"><div className="text-[10px] uppercase text-muted font-sans">Environment</div>{data?.authorisation?.environment || 'demo'}</div>
+            <div className="p-2.5 rounded bg-[#0B0D12] border border-[#1E2230]"><div className="text-[10px] uppercase text-muted font-sans">Orders</div>{livePermitted ? 'CONDITIONED' : 'REFUSED'}</div>
+            <div className="p-2.5 rounded bg-[#0B0D12] border border-[#1E2230]"><div className="text-[10px] uppercase text-muted font-sans">Order path armed</div>{liveAuthorised ? 'YES' : 'NO'}</div>
           </div>
-          <p className="text-[11px] text-rose-200/80">
-            This build cannot place a live order. Enabling live trading would require a separate engineering change,
-            broker approval and an explicit human authorisation — none of which exist here.
+          <p className={`text-[11px] ${livePermitted ? 'text-amber-200/80' : 'text-zinc-400'}`}>
+            {livePermitted
+              ? 'A live balance is reported only by that account’s own session, after the account carries a recorded authorisation. An MT5 live session additionally needs MT5_BRIDGE_ALLOW_LIVE on the Windows host. Nothing on this page can widen either.'
+              : 'The deployment refuses live trading until every condition holds. The gaps are listed here rather than described in prose.'}
           </p>
+          {!livePermitted && liveReasons.length ? (
+            <ul className="text-[11px] font-mono text-amber-200/80 space-y-0.5 pl-4 list-disc">
+              {liveReasons.map((reason) => (
+                <li key={reason}>{reason}</li>
+              ))}
+            </ul>
+          ) : null}
         </Card>
       </div>
 

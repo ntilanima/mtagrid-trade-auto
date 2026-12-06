@@ -11,6 +11,8 @@
  */
 
 const API_KEY_STORAGE = 'mtaagrid_api_key';
+const ACCESS_TOKEN_STORAGE = 'mtaagrid_access_token';
+const REFRESH_TOKEN_STORAGE = 'mtaagrid_refresh_token';
 
 export class AuthRequiredError extends Error {
   constructor(message) {
@@ -58,10 +60,109 @@ function detailMessage(body) {
   return body?.message || '';
 }
 
-async function request(path, options = {}) {
+function readStored(key) {
+  try {
+    return sessionStorage.getItem(key) || '';
+  } catch {
+    return '';
+  }
+}
+
+function writeStored(key, value) {
+  try {
+    if (value) sessionStorage.setItem(key, value);
+    else sessionStorage.removeItem(key);
+  } catch {
+    /* storage can be blocked; the value then only lives for this request cycle */
+  }
+}
+
+/* --- user sessions (M1a) -------------------------------------------------- */
+
+export function getAccessToken() {
+  return readStored(ACCESS_TOKEN_STORAGE);
+}
+
+export function getRefreshToken() {
+  return readStored(REFRESH_TOKEN_STORAGE);
+}
+
+/** True when this tab holds a user session. An API-key tab has no tokens. */
+export function hasUserToken() {
+  return Boolean(getAccessToken());
+}
+
+/**
+ * Store the pair a login or refresh returned.
+ *
+ * Only the two tokens and the identity are kept: the role is re-read from the
+ * server on every call, so a demoted user loses their reach immediately rather
+ * than at token expiry (``AUTH.md`` §2).
+ */
+export function setTokens(payload) {
+  if (!payload) return;
+  writeStored(ACCESS_TOKEN_STORAGE, payload.access_token || '');
+  writeStored(REFRESH_TOKEN_STORAGE, payload.refresh_token || '');
+  if (payload.user) {
+    const { id, email, role, display_name: displayName } = payload.user;
+    writeStored(
+      'mtaagrid_user',
+      JSON.stringify({ id, email, role, displayName: displayName || '' })
+    );
+  }
+}
+
+export function getStoredUser() {
+  try {
+    const raw = sessionStorage.getItem('mtaagrid_user');
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearTokens() {
+  writeStored(ACCESS_TOKEN_STORAGE, '');
+  writeStored(REFRESH_TOKEN_STORAGE, '');
+  writeStored('mtaagrid_user', '');
+}
+
+/**
+ * Exchange the refresh token for a new pair, once.
+ *
+ * Uses a bare ``fetch`` rather than :func:`request` so a refresh can never
+ * recurse into itself, and returns ``null`` on any failure: a caller that
+ * cannot refresh must be told to sign in, not left guessing.
+ */
+async function refreshAccessToken() {
+  const refreshToken = getRefreshToken();
+  if (!refreshToken) return null;
+  try {
+    const response = await fetch('/api/auth/refresh', {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refresh_token: refreshToken }),
+    });
+    if (!response.ok) {
+      clearTokens();
+      return null;
+    }
+    const payload = await response.json();
+    setTokens(payload);
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+async function request(path, options = {}, { retryAuth = true } = {}) {
   const headers = { Accept: 'application/json', ...(options.headers || {}) };
   const key = getApiKey();
   if (key) headers['X-API-Key'] = key;
+  //: A user token is a narrower credential than the deployment key: identity
+  //: and a role, re-checked server-side on every request.
+  const token = getAccessToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
   if (options.body) headers['Content-Type'] = 'application/json';
 
   let response;
@@ -75,6 +176,14 @@ async function request(path, options = {}) {
     );
   }
 
+  //: One quiet refresh-and-retry on an expired access token. The refresh route
+  //: itself is never retried, and never recurses.
+  const isAuthPath = path.startsWith('/api/auth/');
+  if (response.status === 401 && !isAuthPath && retryAuth && getRefreshToken()) {
+    const refreshed = await refreshAccessToken();
+    if (refreshed) return request(path, options, { retryAuth: false });
+  }
+
   const text = await response.text();
   let body = null;
   try {
@@ -84,6 +193,16 @@ async function request(path, options = {}) {
   }
 
   if (response.status === 401) {
+    //: An auth route's own 401 is the answer (a wrong password is
+    //: ``CREDENTIALS_INVALID``); only a *protected* route's 401 means "sign in".
+    if (isAuthPath) {
+      throw new ApiError(
+        detailMessage(body) || 'Authentication failed',
+        401,
+        body?.detail?.code || body?.code,
+        Array.isArray(body?.detail?.errors) ? body.detail.errors : null
+      );
+    }
     throw new AuthRequiredError(detailMessage(body));
   }
   if (!response.ok) {
@@ -231,11 +350,19 @@ export const endpoints = {
     api.post(`/api/engines/${engineId}/stop`, { reason: reason || 'operator' }),
   restartEngine: (engineId) => api.post(`/api/engines/${engineId}/restart`, {}),
   reconcileEngine: (engineId) => api.post(`/api/engines/${engineId}/reconcile`, {}),
+  //: One action over many engines. The server attempts each engine on its own
+  //: and reports a refusal per engine, so "start all" never hides a failure.
+  enginesBulk: (action, accountIds = null, reason = null) =>
+    api.post('/api/engines/bulk', {
+      action,
+      ...(accountIds && accountIds.length ? { account_ids: accountIds } : {}),
+      ...(reason ? { reason } : {}),
+    }),
   emergencyStopEngines: (reason) =>
     api.post('/api/engines/emergency-stop', { reason: reason || 'operator emergency stop' }),
 
   // --- account risk and exposure (M5) ------------------------------------
-  // --- MT5 connector (demo only) ------------------------------------------
+  // --- MT5 connector ------------------------------------------------------
   // Reads and session control only: there is no MT5 order route, by design.
   mt5Status: () => api.get('/api/mt5/status'),
   mt5Accounts: () => api.get('/api/mt5/accounts'),
@@ -314,10 +441,35 @@ export const endpoints = {
   oauthStatus: () => api.get('/api/ctrader/oauth/status'),
   oauthAuthorisation: (accountId, scope = 'trading') =>
     api.get(`/api/ctrader/oauth/authorisation?account_id=${accountId}&scope=${scope}`),
-  oauthExchange: (accountId, code, verify = true) =>
-    api.post('/api/ctrader/oauth/token', { account_id: accountId, code, verify }),
+  //: ``acknowledgeLive`` is the risk acknowledgement the server requires to
+  //: store credentials for a live account (``LIVE_ACKNOWLEDGEMENT_REQUIRED``).
+  //: Omitting it made the live onboarding path fail on a fresh account, because
+  //: the exchange writes the first credential blob and is therefore the call
+  //: that must carry the acknowledgement.
+  oauthExchange: (accountId, code, verify = true, acknowledgeLive = false) =>
+    api.post('/api/ctrader/oauth/token', {
+      account_id: accountId,
+      code,
+      verify,
+      acknowledge_live: Boolean(acknowledgeLive),
+    }),
   oauthRefresh: (accountId) =>
     api.post('/api/ctrader/oauth/refresh', { account_id: accountId }),
+
+  // --- user sessions (M1a) ------------------------------------------------
+  //: These are the second credential. The API key stays available for a host
+  //: console or a script; a person uses a token so audit rows can name them.
+  authLogin: (payload) => api.post('/api/auth/login', payload),
+  //: Public: the console must know whether a login exists before it holds a
+  //: credential, so it is told rather than left to infer it from a 401.
+  authPosture: () => api.get('/api/auth/status'),
+  authRefresh: (refreshToken) => api.post('/api/auth/refresh', { refresh_token: refreshToken }),
+  authLogout: (refreshToken) => api.post('/api/auth/logout', { refresh_token: refreshToken }),
+  authMe: () => api.get('/api/auth/me'),
+  authDevices: () => api.get('/api/auth/devices'),
+  authRevokeDevice: (deviceId) => api.del(`/api/auth/devices/${deviceId}`),
+  authUsers: () => api.get('/api/auth/users'),
+  authCreateUser: (payload) => api.post('/api/auth/users', payload),
 
   // --- scoped configuration ---------------------------------------------
   configSections: () => api.get('/api/config/sections'),

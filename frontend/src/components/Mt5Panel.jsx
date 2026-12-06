@@ -60,7 +60,8 @@ export default function Mt5Panel({ notify }) {
         <div>
           <h3 className="text-sm font-semibold">MetaTrader 5 connector</h3>
           <p className="text-[11px] text-muted">
-            Demo sessions only. A connection is reported only after the account proves it is a demo account.
+            Demo and live sessions. A connection is reported only after the account proves it is the
+            environment the session declared.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -70,7 +71,9 @@ export default function Mt5Panel({ notify }) {
           <Badge variant={permitted ? 'success' : 'warning'}>
             ENV: {(status?.environment || 'unset').toUpperCase()}
           </Badge>
-          <Badge variant="neutral">LIVE: DISABLED</Badge>
+          <Badge variant={status?.live_permitted ? 'warning' : 'neutral'}>
+            LIVE: {status?.live_permitted ? 'PERMITTED' : 'LOCKED'}
+          </Badge>
         </div>
       </div>
 
@@ -99,7 +102,7 @@ export default function Mt5Panel({ notify }) {
         {accounts.length === 0 ? (
           <p className="text-[11px] text-muted">
             No MT5 account is registered. Add one in Settings → Account registry (broker <code>mt5</code>,
-            environment <code>demo</code>), then store its login, password and server.
+            environment <code>demo</code> or <code>live</code>), then store its login, password and server.
           </p>
         ) : (
           accounts.map((account) => (
@@ -117,7 +120,7 @@ export default function Mt5Panel({ notify }) {
                     {account.credentials_present ? 'credentials stored' : 'no credentials'}
                   </Badge>
                 </div>
-                <Badge variant={account.link?.verified_demo ? 'success' : 'neutral'}>
+                <Badge variant={account.link?.verified ? 'success' : 'neutral'}>
                   {account.link?.state || 'DISCONNECTED'}
                 </Badge>
               </div>
@@ -140,12 +143,12 @@ export default function Mt5Panel({ notify }) {
                     act(
                       `open-${account.id}`,
                       () => endpoints.mt5OpenSession(account.id),
-                      'MT5 demo session verified'
+                      'MT5 session verified'
                     )
                   }
                   className="rounded border border-white/10 px-2 py-1 text-[11px] disabled:opacity-40"
                 >
-                  Open demo session
+                  Open session
                 </button>
                 <button
                   type="button"

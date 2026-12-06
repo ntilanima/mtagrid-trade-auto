@@ -11,6 +11,7 @@ never has to be copied into the trading application's environment.
 from __future__ import annotations
 
 import logging
+from typing import Literal
 
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -76,6 +77,18 @@ class BridgeSettings(BaseSettings):
     #: When set, a session's terminal path must live under this directory.  It
     #: stops a request from pointing the gateway at an arbitrary executable.
     mt5_bridge_terminal_root: str = ""
+    #: AM-2: may this gateway carry a **live** (real-money) session at all?
+    #: Default ``false``, and a live session request is refused while it is off.
+    #: This is the Windows half of a two-host decision: the Ubuntu deployment
+    #: decides policy (the AM-1 conjunction plus the account's own recorded
+    #: authorisation) and this switch decides whether *this host* will carry it
+    #: out.  The gateway never reads the application database, so it can only
+    #: refuse a live session — it can never grant one on its own.
+    mt5_bridge_allow_live: bool = False
+    #: AM-2: which environment this terminal session declared.  Set by the
+    #: gateway from the session request, never by ``.env.bridge``; it is what the
+    #: terminal compares the broker's own account classification against.
+    mt5_bridge_account_environment: Literal["demo", "live"] = "demo"
 
     @field_validator("mt5_symbol_suffix")
     @classmethod

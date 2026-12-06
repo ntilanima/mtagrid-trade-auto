@@ -15,13 +15,17 @@ cache, so a bug in one cannot arm the others.
 
 | # | Where | What it refuses on | Code |
 |---|---|---|---|
-| 1 | `Settings` validator | `MT5_LIVE_TRADING_ENABLED=true` — the application does not start | `app/config.py` |
-| 2 | `MT5ConnectionManager.require_permitted` | `MT5_ENABLED` false, or `MT5_ENVIRONMENT` not exactly `demo` | `app/broker/mt5_connection.py` |
-| 3 | `verify_demo_environment` | Any payload that does not explicitly say demo, including a missing field | `app/broker/mt5_connection.py` |
-| 4 | `MT5AccountAdapter._account_from` (and `LiveAccountRefused` in the bridge) | The same verification, at the execution gate | `app/broker/mt5_account.py`, `bridge/mt5_bridge/terminal.py` |
+| 1 | `Settings` validator | `MT5_LIVE_TRADING_ENABLED=true` without the conjunction, `MT5_ENVIRONMENT=live` and `MT5_SIMULATED=false` — the application does not start | `app/config.py` |
+| 2 | `MT5ConnectionManager.require_permitted` | `MT5_ENABLED` false, `MT5_ENVIRONMENT=unset`, or `live` without `MT5_LIVE_TRADING_ENABLED` + the conjunction | `app/broker/mt5_connection.py` |
+| 3 | `verify_demo_environment` / `verify_live_environment` | Any payload that does not explicitly say the environment the session declared, including a missing field | `app/broker/mt5_connection.py` |
+| 4 | `MT5AccountAdapter._account_from` (and the bridge terminal) | The same verification, at the execution gate, in both directions | `app/broker/mt5_account.py`, `bridge/mt5_bridge/terminal.py` |
+| 5 | `parse_request` + `MT5Terminal` on the gateway | A live session request without `MT5_BRIDGE_ALLOW_LIVE=true` and without a `live_authorised` claim; a live declaration that finds a demo account (and the mirror) | `bridge/mt5_bridge/accounts.py`, `bridge/mt5_bridge/terminal.py` |
 
 Plus the API layer: `/api/mt5/accounts/{id}/…` answers `403 LIVE_ACCOUNT_LOCKED`
-for any account whose record says `live`, before any session is touched.
+for an account whose record says `live` when the conjunction or that account's
+authorisation is missing, before any session is touched. Since AM-2 that is a
+*condition*, not a permanent refusal: once the conjunction holds and the account
+is authorised, the live session opens.
 
 ---
 
