@@ -69,7 +69,37 @@ os.environ.update(
         # development workstation does.  Rate limiting is off for the same
         # reason: a test run is a burst, not an attack.
         "API_AUTH_ENABLED": "false",
+        # User accounts, self-registration and Telegram verification are pinned
+        # off for the same reason: a developer's `.env` that enables them — and
+        # holds a real bot token — must not change what the suite asserts. The
+        # tests that exercise these features set them with monkeypatch.
+        "AUTH_USERS_ENABLED": "false",
+        "AUTH_JWT_SECRET": "",
+        "AUTH_REGISTRATION_ENABLED": "false",
+        "AUTH_REGISTRATION_ROLE": "viewer",
+        "AUTH_TELEGRAM_VERIFICATION_ENABLED": "false",
+        "AUTH_TELEGRAM_LOGIN_REQUIRED": "false",
+        "AUTH_TELEGRAM_BOT_TOKEN": "",
+        "TELEGRAM_BOT_TOKEN": "",
+        "TELEGRAM_CHAT_ID": "",
         "RATE_LIMIT_ENABLED": "false",
+        # The host allow-list is a deployed-environment requirement
+        # (``app/security.py`` installs ``TrustedHostMiddleware`` when it is set).
+        # A test client calls the app as ``testserver``, so a developer's
+        # ``ALLOWED_HOSTS`` — required the moment ``APP_ENV`` is staging or
+        # production — must not leak into the suite.  Pinned empty for the same
+        # reason as authentication above; the tests that exercise it set it.
+        "ALLOWED_HOSTS": "",
+        # The MT5 connector's default posture the suite asserts: off, with an
+        # unset environment and a simulated terminal. A workstation `.env` that
+        # switches the connector on (needed to reach a real Windows gateway) must
+        # not rewrite what `test_mt5_config.py` proves about a missing value.
+        "MT5_ENABLED": "false",
+        "MT5_ENVIRONMENT": "unset",
+        "MT5_SIMULATED": "true",
+        "MT5_BRIDGE_URL": "",
+        "MT5_BRIDGE_TOKEN": "",
+        "MT5_LIVE_TRADING_ENABLED": "false",
         "CREDENTIAL_ENCRYPTION_KEY": _TEST_CREDENTIAL_KEY,
         "OWNER_SCOPE": "default",
     }

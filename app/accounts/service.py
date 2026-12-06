@@ -656,9 +656,17 @@ class AccountService:
         session = self._session()
         try:
             rows = session.execute(
-                select(TradingAccount, AccountCredential)
+                select(TradingAccount, AccountCredential, TradingEngineRecord)
                 .outerjoin(
                     AccountCredential, AccountCredential.account_id == TradingAccount.id
+                )
+                # The list is what the console renders, and "does this account have
+                # an engine?" is a column there. Leaving it out of the list made
+                # every row read "no engine" while the engine record existed — the
+                # very mistake the onboarding checklist exists to stop.
+                .outerjoin(
+                    TradingEngineRecord,
+                    TradingEngineRecord.account_id == TradingAccount.id,
                 )
                 .where(
                     TradingAccount.owner_scope == scope,
@@ -670,10 +678,12 @@ class AccountService:
                     TradingAccount.name,
                 )
             ).all()
-            return [
-                self._public_account(account, credential=credential)
-                for account, credential in rows
-            ]
+            accounts: list[dict] = []
+            for account, credential, engine in rows:
+                public = self._public_account(account, credential=credential)
+                public["engine"] = self._public_engine(engine) if engine else None
+                accounts.append(public)
+            return accounts
         finally:
             session.close()
 

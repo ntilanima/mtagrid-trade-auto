@@ -116,3 +116,39 @@ whatever scheduler the deployment uses.
   acknowledgement, which matters once more than one person uses the console.
 * **Telegram remains the only channel**, and it is monitoring only: it cannot open,
   close or resize anything, and trading never depends on delivery.
+
+---
+
+## 7. Configuring Telegram from the console
+
+The channel can be configured without editing `.env`: **Settings → Telegram**
+(`frontend/src/pages/settings/TelegramPanel.jsx`), backed by:
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/api/telegram` | status: configured, masked token, source, bot username, chat id, verification on/off |
+| `PUT` | `/api/telegram` | save `bot_token`, `chat_id`, `verification_token`, `verification_enabled` |
+| `DELETE` | `/api/telegram` | forget console overrides and fall back to `.env` |
+| `POST` | `/api/telegram/test` | send one plain message; reports `orders_sent: 0` |
+
+The bot token is a credential, so it follows the **broker-credential** rules rather
+than the runtime-settings document:
+
+* **Encrypted at rest.** It is stored under its own `app_settings` key as
+  `mgc1:…` (Fernet via `app/credentials/cipher.py`), never as plaintext.
+* **Write-only.** No endpoint returns it; `GET /api/telegram` returns only
+  `****abcd` and a `token_source` of `settings` / `environment` / `none`.
+* **Validated before it is stored.** Saving calls Telegram `getMe`; a token
+  Telegram refuses is rejected (`400 TELEGRAM_TOKEN_INVALID`) and nothing is
+  written.
+* **Redacted in audit.** The change row records the field names and
+  `***REDACTED***`, never the value.
+* **Fail closed without a key.** With no `CREDENTIAL_ENCRYPTION_KEY`, a token save
+  is refused (`503 CREDENTIAL_KEY_MISSING`) rather than stored in the clear.
+
+An **empty** box keeps the stored token; clearing it is explicit (`DELETE`, or an
+empty `bot_token` in `PUT`), after which the deployment value takes over again.
+`verification_enabled` turns on the one-time-code gate for self-registered
+accounts (`docs/AUTH.md` §8). A test message can be sent from the same panel; it
+cannot place, close or resize an order.
+

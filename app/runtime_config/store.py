@@ -72,6 +72,54 @@ class SettingsStore:
         finally:
             session.close()
 
+    # --- one named key (non-section documents) ------------------------
+    #: A non-section document (the Telegram credential, for example) lives under
+    #: its own key. These helpers deliberately do **not** bump ``__meta__.version``:
+    #: changing a notification channel is not a change to the runtime-settings
+    #: document, and bumping its version would make the console report a settings
+    #: edit that never happened.
+    def load_key(self, key: str) -> dict[str, Any]:
+        session = self._session()
+        try:
+            row = session.get(AppSetting, key)
+            return dict(row.value or {}) if row is not None else {}
+        finally:
+            session.close()
+
+    def save_key(self, key: str, value: dict[str, Any], *, actor: str) -> None:
+        session = self._session()
+        try:
+            row = session.get(AppSetting, key)
+            if row is None:
+                row = AppSetting(key=key, value=value, version=1, updated_by=actor)
+                session.add(row)
+            else:
+                row.value = value
+                row.version = int(row.version or 0) + 1
+                row.updated_by = actor
+                row.updated_at = datetime.now(timezone.utc)
+            session.commit()
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    def delete_key(self, key: str) -> bool:
+        session = self._session()
+        try:
+            row = session.get(AppSetting, key)
+            if row is None:
+                return False
+            session.delete(row)
+            session.commit()
+            return True
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
     def save_section(
         self,
         section: str,

@@ -101,9 +101,35 @@ class Settings(BaseSettings):
     #: Failed logins before the account locks, and for how long.
     auth_max_failed_logins: int = 8
     auth_lockout_minutes: int = 15
-    #: Public half of the auth surface: a client must be able to log in before it
-    #: can present a token.
-    auth_public_paths: str = "/api/auth/login,/api/auth/refresh"
+    # --- open registration + Telegram verification (M1b) --------------
+    # Off by default. A public sign-up form on a trading control surface is a
+    # deliberate decision, never an accident; a missing value means "no route".
+    auth_registration_enabled: bool = False
+    #: The role a self-registered account receives. Least authority by default:
+    #: a verified stranger may read, never change anything.
+    auth_registration_role: str = "viewer"
+    #: Require a one-time Telegram code before a self-registered account may sign
+    #: in. When on, a registration is unusable until the code is entered.
+    auth_telegram_verification_enabled: bool = False
+    #: Bot that carries verification codes. Falls back to TELEGRAM_BOT_TOKEN so a
+    #: single bot can both monitor the platform and verify people.
+    auth_telegram_bot_token: SecretStr = SecretStr("")
+    auth_verification_code_ttl_seconds: int = 600
+    auth_verification_max_attempts: int = 5
+    auth_verification_resend_seconds: int = 60
+    #: Require a Telegram one-time code on **every** login, not only once at
+    #: registration. Off by default; it requires verification and a bot token.
+    auth_telegram_login_required: bool = False
+    #: Lifetime of a "link this chat" deep-link token.
+    telegram_link_token_ttl_seconds: int = 900
+    #: Public half of the auth surface: a client must be able to log in *or*
+    #: register before it can present a token.
+    auth_public_paths: str = (
+        "/api/auth/login,/api/auth/refresh,/api/auth/register,"
+        "/api/auth/verify-telegram,/api/auth/verification/resend,"
+        "/api/auth/login/verify,/api/auth/telegram/link/start,"
+        "/api/auth/telegram/link/status"
+    )
     #: Per-client fixed-window rate limit.  ``0`` disables it (development);
     #: staging and production refuse to boot with it disabled.
     rate_limit_enabled: bool = True
@@ -637,6 +663,36 @@ class Settings(BaseSettings):
             )
         return value
 
+    @field_validator("auth_registration_role")
+    @classmethod
+    def _registration_role_shape(cls, value: str) -> str:
+        text = (value or "").strip().lower()
+        if text not in ("viewer", "operator", "admin"):
+            raise ValueError(
+                "AUTH_REGISTRATION_ROLE must be viewer, operator or admin; a "
+                "self-registered account defaults to the least authority"
+            )
+        return text
+
+    @field_validator("auth_verification_code_ttl_seconds")
+    @classmethod
+    def _verification_ttl_range(cls, value: int) -> int:
+        if not 60 <= int(value) <= 3600:
+            raise ValueError(
+                "AUTH_VERIFICATION_CODE_TTL_SECONDS must be between 60 and 3600: "
+                "shorter is unusable, longer is a code that outlives its purpose"
+            )
+        return value
+
+    @field_validator("auth_verification_max_attempts")
+    @classmethod
+    def _verification_attempts_range(cls, value: int) -> int:
+        if not 1 <= int(value) <= 20:
+            raise ValueError(
+                "AUTH_VERIFICATION_MAX_ATTEMPTS must be between 1 and 20"
+            )
+        return value
+
     @field_validator("mt5_connection_timeout")
     @classmethod
     def _mt5_connection_timeout_range(cls, value: float) -> float:
@@ -747,6 +803,29 @@ class Settings(BaseSettings):
             raise ValueError(
                 "AUTH_USERS_ENABLED requires API_AUTH_ENABLED: user tokens are an "
                 "additional gate, not a replacement for the deployment key"
+            )
+        if self.auth_registration_enabled and not self.user_login_available:
+            raise ValueError(
+                "AUTH_REGISTRATION_ENABLED requires AUTH_USERS_ENABLED and "
+                "AUTH_JWT_SECRET: a sign-up form whose accounts cannot then sign "
+                "in is a dead end"
+            )
+        if self.auth_telegram_verification_enabled and not self.verification_bot_token:
+            raise ValueError(
+                "AUTH_TELEGRAM_VERIFICATION_ENABLED requires a bot token "
+                "(AUTH_TELEGRAM_BOT_TOKEN, or TELEGRAM_BOT_TOKEN as a fallback): "
+                "a verification nobody can deliver locks every new account out"
+            )
+        if self.auth_telegram_login_required and not self.auth_telegram_verification_enabled:
+            raise ValueError(
+                "AUTH_TELEGRAM_LOGIN_REQUIRED requires AUTH_TELEGRAM_VERIFICATION_ENABLED: "
+                "a login gate whose accounts were never linked to Telegram would "
+                "lock everyone out"
+            )
+        if self.auth_telegram_login_required and not self.verification_bot_token:
+            raise ValueError(
+                "AUTH_TELEGRAM_LOGIN_REQUIRED requires a bot token to deliver the "
+                "login code"
             )
         return self
 
@@ -1074,6 +1153,42 @@ class Settings(BaseSettings):
             self.auth_users_enabled
             and self.auth_jwt_secret.get_secret_value().strip()
         )
+
+    @property
+    def verification_bot_token(self) -> str:
+        """The bot that carries verification codes, or empty when none is set.
+
+        A dedicated token is preferred so the monitoring bot and the verification
+        bot can be separated; ``TELEGRAM_BOT_TOKEN`` is the fallback so a single
+        bot deployment needs no extra configuration.
+        """
+
+        return (
+            self.auth_telegram_bot_token.get_secret_value().strip()
+            or self.telegram_bot_token.get_secret_value().strip()
+        )
+
+    @property
+    def telegram_verification_required(self) -> bool:
+        """A code is required, and there is a bot that can deliver it."""
+
+        return bool(
+            self.auth_telegram_verification_enabled and self.verification_bot_token
+        )
+
+    @property
+    def telegram_login_required(self) -> bool:
+        """Every human login needs a Telegram code, and a bot can deliver it."""
+
+        return bool(
+            self.auth_telegram_login_required and self.verification_bot_token
+        )
+
+    @property
+    def registration_available(self) -> bool:
+        """Self-registration is on *and* the resulting account could sign in."""
+
+        return bool(self.auth_registration_enabled and self.user_login_available)
 
     @property
     def mt5_connector_ready(self) -> bool:

@@ -318,6 +318,12 @@ export const endpoints = {
   testNotification: () => api.post('/api/settings/notifications/test'),
   testBroker: (broker) => api.post(`/api/settings/brokers/${broker}/test`),
 
+  // --- Telegram channel (token is write-only, encrypted at rest) ---------
+  telegramSettings: () => api.get('/api/telegram'),
+  telegramSave: (payload) => api.put('/api/telegram', payload),
+  telegramReset: () => api.del('/api/telegram'),
+  telegramTest: () => api.post('/api/telegram/test'),
+
   // --- account registry --------------------------------------------------
   accounts: () => api.get('/api/accounts'),
   accountOptions: () => api.get('/api/accounts/options'),
@@ -460,6 +466,13 @@ export const endpoints = {
   //: These are the second credential. The API key stays available for a host
   //: console or a script; a person uses a token so audit rows can name them.
   authLogin: (payload) => api.post('/api/auth/login', payload),
+  //: The second step when Telegram login is required: the code, exchanged for tokens.
+  authLoginVerify: (payload) => api.post('/api/auth/login/verify', payload),
+  //: Link a Telegram chat from the console. The server returns a t.me deep link
+  //: carrying a single-use token; the status call detects the /start.
+  authLinkStart: (payload) => api.post('/api/auth/telegram/link/start', payload),
+  authLinkStatus: (token) =>
+    api.get(`/api/auth/telegram/link/status?token=${encodeURIComponent(token)}`),
   //: Public: the console must know whether a login exists before it holds a
   //: credential, so it is told rather than left to infer it from a 401.
   authPosture: () => api.get('/api/auth/status'),
@@ -470,6 +483,12 @@ export const endpoints = {
   authRevokeDevice: (deviceId) => api.del(`/api/auth/devices/${deviceId}`),
   authUsers: () => api.get('/api/auth/users'),
   authCreateUser: (payload) => api.post('/api/auth/users', payload),
+  //: Self-registration (off unless the deployment enables it). A new account is
+  //: the least role by default and may need a Telegram code before it can sign in.
+  authRegister: (payload) => api.post('/api/auth/register', payload),
+  authVerifyTelegram: (payload) => api.post('/api/auth/verify-telegram', payload),
+  authResendVerification: (payload) =>
+    api.post('/api/auth/verification/resend', payload),
 
   // --- scoped configuration ---------------------------------------------
   configSections: () => api.get('/api/config/sections'),

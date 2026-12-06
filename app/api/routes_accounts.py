@@ -166,9 +166,23 @@ def list_accounts() -> dict:
 
 @router.post("", status_code=201)
 def create_account(payload: AccountCreate, request: Request) -> dict:
+    """Create an account **and** its engine record.
+
+    The registry and the engine record used to be two separate ceremonies, so a
+    freshly created account looked tradable on the Accounts page while
+    ``/api/engines`` had never heard of it — the console's four-step onboarding
+    (create → credentials → OAuth → *register engine*) was really three steps plus
+    a step everyone forgot. Registration is idempotent, leaves the engine
+    ``STOPPED`` (nothing starts itself) and is audited as its own action.
+
+    A registration failure does not lose the account: the row exists, and the
+    payload carries ``engine_registration_error`` so the console can show it
+    instead of pretending the account is complete.
+    """
+
     service = AccountService()
     try:
-        return service.create_account(
+        created = service.create_account(
             payload.model_dump(exclude_none=True), actor=_actor(request)
         )
     except AccountError as exc:
@@ -177,6 +191,26 @@ def create_account(payload: AccountCreate, request: Request) -> dict:
             extra={"event": "account_create_refused", "code": exc.code},
         )
         raise _http(exc) from exc
+
+    try:
+        service.register_engine(created["id"], actor=_actor(request))
+        account = service.get_account(created["id"])
+        account["engine_registered_on_create"] = True
+        return account
+    except AccountError as exc:
+        logger.warning(
+            "Engine auto-registration refused",
+            extra={
+                "event": "account_engine_autoregister_refused",
+                "code": exc.code,
+            },
+        )
+        created = dict(created)
+        created["engine_registration_error"] = {
+            "code": exc.code,
+            "message": str(exc),
+        }
+        return created
 
 
 @router.get("/{account_id}")

@@ -87,7 +87,7 @@ from app.broker.errors import (
     LiveTradingRefused,
 )
 from app.config import Settings, settings
-from app.market_data.instruments import get_instrument
+from app.market_data.instruments import SUPPORTED_SYMBOLS, get_instrument
 
 __all__ = [
     "ALLOWED_SESSION_TYPES",
@@ -782,12 +782,22 @@ class CTraderWebSocketExecutionBackend:
         return self._account
 
     def symbols(self) -> list[Mapping[str, Any]]:
-        """Broker symbol records for the configured ids, with real specs."""
+        """Broker symbol records for the configured ids, with real specs.
+
+        A configuration may name a broker symbol this platform does not model
+        (a stock, an index, a CFD): those are skipped rather than passed to
+        ``get_instrument``, which raises. The engine factory already restricts the
+        per-account map, so this is the second half of the same rule — one of the
+        two is enough, and neither guesses a specification for a symbol it does
+        not know.
+        """
 
         suffix = self.config.ctrader_symbol_suffix or ""
         specs = self.symbol_records()
         records: list[dict[str, Any]] = []
         for symbol, symbol_id in sorted(self._symbol_ids.items()):
+            if symbol not in SUPPORTED_SYMBOLS:
+                continue
             spec = specs.get(symbol_id, {})
             instrument = get_instrument(symbol)
             name = str(spec.get("symbolName") or "") or symbol + suffix

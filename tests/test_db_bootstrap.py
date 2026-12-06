@@ -256,3 +256,56 @@ def test_a_quarantined_parent_does_not_leave_children_pointing_at_the_copy(tmp_p
     # A second boot has nothing left to repair.
     assert prepare_database(engine) == []
 
+
+
+def test_a_non_null_column_with_a_server_default_is_added_in_place(tmp_path):
+    """A required column must not quarantine a populated ``users`` table.
+
+    M1b adds ``is_verified`` with ``server_default=1`` precisely so an existing
+    account is grandfathered instead of the whole table being moved aside. The
+    bootstrap has to render that default into ``ALTER TABLE ADD COLUMN`` or
+    SQLite refuses the statement.
+    """
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'users_verified.db'}")
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "CREATE TABLE users (id VARCHAR(36) PRIMARY KEY, "
+                "owner_scope VARCHAR(64), email VARCHAR(190), "
+                "display_name VARCHAR(80), role VARCHAR(16), password_hash TEXT, "
+                "is_active BOOLEAN, failed_logins INTEGER, locked_until DATETIME, "
+                "last_login_at DATETIME, created_at DATETIME, updated_at DATETIME)"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO users (id, owner_scope, email, role, is_active) "
+                "VALUES ('u1', 'default', 'ops@example.com', 'admin', 1)"
+            )
+        )
+
+    quarantined = prepare_database(engine)
+    assert quarantined == []
+    tables = inspect(engine).get_table_names()
+    assert "users_legacy_v0" not in tables
+    assert "auth_verifications" in tables
+
+    columns = {c["name"] for c in inspect(engine).get_columns("users")}
+    assert {
+        "telegram_chat_id",
+        "telegram_username",
+        "is_verified",
+        "verified_at",
+    } <= columns
+
+    with engine.connect() as connection:
+        row = connection.execute(
+            text("SELECT email, is_verified, telegram_chat_id FROM users")
+        ).one()
+    assert row[0] == "ops@example.com"
+    assert row[1] in (1, True)  # grandfathered as verified
+    assert row[2] in ("", None)
+
+    # A second boot has nothing left to do.
+    assert prepare_database(engine) == []

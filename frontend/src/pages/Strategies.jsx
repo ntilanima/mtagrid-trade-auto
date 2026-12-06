@@ -97,7 +97,7 @@ export default function Strategies({ navigate, notify }) {
         badge={<Badge variant={strategies.length ? 'success' : 'warning'}>{strategies.length || '—'} REGISTERED</Badge>}
         right={
           <div className="flex flex-wrap items-center gap-2">
-            <Button variant="secondary" onClick={() => navigate('settings')}>
+            <Button variant="secondary" onClick={() => navigate('settings', { tab: 'strategy' })}>
               Configure in settings
             </Button>
             <Button variant="secondary" onClick={() => navigate('backtesting')}>

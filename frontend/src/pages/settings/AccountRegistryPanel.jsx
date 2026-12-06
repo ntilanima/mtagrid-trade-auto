@@ -71,7 +71,7 @@ function CreateAccountForm({ options, onCreated, notify }) {
         timeframes: splitList(form.timeframes),
         leverage: 0,
       });
-      notify(`Account ${created.name} created`);
+      notify(`Account ${created.name} created${created.engine ? ' · engine registered (STOPPED)' : ''}`);
       setForm(EMPTY_FORM);
       onCreated(created);
     } catch (err) {
@@ -153,7 +153,8 @@ function CreateAccountForm({ options, onCreated, notify }) {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <p className="text-[11px] text-muted">
           Environment is part of the account identity: it cannot be edited later. A demo account can never run a live
-          execution mode, and vice versa.
+          execution mode, and vice versa. Creating the account also registers its engine — left STOPPED, because
+          nothing starts by itself.
         </p>
         <Button onClick={submit} disabled={busy || !form.name.trim()}>
           <Plus className="w-3.5 h-3.5" /> {busy ? 'Creating…' : 'Create account'}
@@ -248,6 +249,123 @@ function CredentialForm({ account, options, onSaved, notify }) {
   );
 }
 
+/**
+ * What still stands between this account and a running engine.
+ *
+ * The registry could create an account and then leave the operator to discover
+ * three separate steps — credentials, OAuth, engine registration — with nothing
+ * saying which were done. Creation now registers the engine itself
+ * (``routes_accounts.create_account``), and this panel lists the remaining work
+ * in order. Every value is read from the account payload: a step is ticked
+ * because the server said so, never because a click happened.
+ */
+function BringUpChecklist({ account, onChanged, notify }) {
+  const [busy, setBusy] = useState(false);
+  const engine = account.engine || null;
+  const steps = [
+    {
+      id: 'registered',
+      done: true,
+      title: 'Account in the registry',
+      detail: `${(account.broker || '').toUpperCase()} · ${account.environment} · ${account.currency}`,
+    },
+    {
+      id: 'engine',
+      done: Boolean(engine),
+      title: 'Engine record registered',
+      detail: engine
+        ? `${engine.state} · ${engine.engine_id.slice(0, 8)} · nothing starts by itself`
+        : 'not registered — the account cannot start until it is',
+    },
+    {
+      id: 'credentials',
+      done: Boolean(account.credentials?.present),
+      title: account.broker === 'ctrader' ? 'cTrader OAuth tokens' : 'MT5 login, password and server',
+      detail: account.credentials?.present
+        ? `stored ${account.credentials.hint || ''}`.trim()
+        : 'write-only; store them below',
+    },
+    {
+      id: 'session',
+      done: account.status === 'verified',
+      title: 'Broker session verified',
+      detail: account.verification_detail || (account.status === 'verified' ? 'verified' : 'not checked yet'),
+    },
+    {
+      id: 'mode',
+      done: account.execution_mode !== 'disabled',
+      title: 'Execution mode / enabled',
+      detail:
+        account.execution_mode === 'disabled'
+          ? 'disabled — the engine refuses to start'
+          : `${account.execution_mode} · ${account.is_enabled ? 'enabled' : 'disabled'}`,
+    },
+    {
+      id: 'authorisation',
+      done: account.environment === 'live' ? Boolean(account.live_trading_authorised) : true,
+      title: account.environment === 'live' ? 'Live authorisation recorded' : 'Demo: no live authorisation needed',
+      detail:
+        account.environment === 'live'
+          ? account.live_trading_authorised
+            ? 'authorised'
+            : 'request it below; it activates only when the deployment permits live trading'
+          : 'a demo account cannot place a real-money order',
+    },
+  ];
+  const remaining = steps.filter((step) => !step.done).length;
+
+  const registerEngine = async () => {
+    setBusy(true);
+    try {
+      await endpoints.registerEngine(account.id);
+      notify?.('Engine registered (STOPPED)', 'success');
+      await onChanged?.();
+    } catch (error) {
+      notify?.(error.message || 'The engine could not be registered', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Card className="p-4 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h3 className="text-sm font-semibold">Bring-up checklist</h3>
+          <p className="text-[11px] text-muted">
+            Steps in the order they block each other. Each tick comes from the account payload, not from this
+            panel&apos;s own memory.
+          </p>
+        </div>
+        <Badge variant={remaining ? 'warning' : 'success'}>
+          {remaining ? `${remaining} STEP(S) LEFT` : 'READY TO START'}
+        </Badge>
+      </div>
+      <ol className="space-y-1.5 text-[11px]">
+        {steps.map((step) => (
+          <li key={step.id} className="flex items-start gap-2">
+            <span
+              className={`mt-0.5 font-mono ${step.done ? 'text-emerald-300' : 'text-amber-300'}`}
+              aria-hidden="true"
+            >
+              {step.done ? '✓' : '✗'}
+            </span>
+            <span className="min-w-0">
+              <span className={step.done ? 'text-zinc-200' : 'text-zinc-300'}>{step.title}</span>
+              <span className="block text-[10px] text-muted font-mono break-words">{step.detail}</span>
+            </span>
+          </li>
+        ))}
+      </ol>
+      {!engine ? (
+        <Button variant="secondary" onClick={registerEngine} disabled={busy}>
+          {busy ? 'Registering…' : 'Register the engine'}
+        </Button>
+      ) : null}
+    </Card>
+  );
+}
+
 function AccountDetail({ account, options, onChanged, notify }) {
   const [busy, setBusy] = useState(null);
   const [result, setResult] = useState(null);
@@ -330,6 +448,8 @@ function AccountDetail({ account, options, onChanged, notify }) {
           </div>
         ) : null}
       </Card>
+
+      <BringUpChecklist account={account} onChanged={onChanged} notify={notify} />
 
       <AccountEditForm
         key={account.id}

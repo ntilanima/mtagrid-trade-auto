@@ -32,6 +32,11 @@ def test_the_auth_posture_route_is_public_and_says_nothing_personal(client):
         "api_key_required",
         "users_enabled",
         "user_login_available",
+        #: Deployment posture, not a person: whether a sign-up route exists and
+        #: whether a new account must confirm a Telegram code before signing in.
+        "registration_available",
+        "telegram_verification_required",
+        "telegram_login_required",
         "roles",
         "note",
     }
@@ -72,6 +77,12 @@ def test_the_console_offers_a_sign_in_and_holds_the_token():
     assert "Bearer" in api
     # A 401 on a protected route is retried once after a refresh, and no more.
     assert "retryAuth" in api
+    #: The two sign-in surfaces are mutually exclusive and wait for the public
+    #: posture. Without this the 401s from /api/status opened the API-key prompt
+    #: before /api/auth/status answered, and it was never closed.
+    assert "if (posture.loading) return;" in app
+    assert "setKeyDialog(false);" in app
+    assert "setLoginDialog(false);" in app
 
 
 def test_signing_in_never_becomes_a_way_to_enable_live_trading():

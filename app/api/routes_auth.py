@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from app.auth.service import ROLES, AuthError, AuthService
@@ -46,6 +46,43 @@ class UserRequest(BaseModel):
     display_name: str = Field(default="", max_length=80)
 
 
+class RegisterRequest(BaseModel):
+    """A person creating their own account on a deployment that allows it."""
+
+    email: str = Field(min_length=5, max_length=190)
+    password: str = Field(min_length=12, max_length=256)
+    display_name: str = Field(default="", max_length=80)
+    #: Required at sign-up. The number Telegram shares must match it.
+    phone: str = Field(min_length=6, max_length=32)
+    telegram_chat_id: str = Field(default="", max_length=64)
+
+
+class VerifyTelegramRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=190)
+    code: str = Field(min_length=4, max_length=12)
+
+
+class ResendVerificationRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=190)
+
+
+class LoginVerifyRequest(BaseModel):
+    """The second step of a login: the code Telegram delivered."""
+
+    email: str = Field(min_length=3, max_length=190)
+    code: str = Field(min_length=4, max_length=12)
+    device_name: str | None = Field(default=None, max_length=80)
+    device_fingerprint: str | None = Field(default=None, max_length=120)
+    device_platform: str | None = Field(default=None, max_length=16)
+
+
+class LinkStartRequest(BaseModel):
+    """Re-authenticate with the password before starting a Telegram link."""
+
+    email: str = Field(min_length=3, max_length=190)
+    password: str = Field(min_length=1, max_length=256)
+
+
 #: HTTP status per failure code.  A wrong password is 401, a disabled account is
 #: 403, a replay is 401 because the client must sign in again.
 _STATUS = {
@@ -68,6 +105,26 @@ _STATUS = {
     "PASSWORD_REJECTED": 400,
     "TOKEN_STALE": 401,
     "TOKEN_WRONG_TYPE": 401,
+    # --- self-registration + Telegram verification -----------------------
+    "REGISTRATION_DISABLED": 403,
+    "ACCOUNT_UNVERIFIED": 403,
+    "VERIFICATION_REQUIRED": 400,
+    "VERIFICATION_INVALID": 400,
+    "VERIFICATION_EXPIRED": 410,
+    "VERIFICATION_NOT_REQUESTED": 400,
+    "VERIFICATION_LOCKED": 429,
+    "RESEND_TOO_SOON": 429,
+    "TELEGRAM_REQUIRED": 400,
+    "TELEGRAM_INVALID": 400,
+    "TELEGRAM_NOT_CONFIGURED": 503,
+    # --- Telegram login + linking ---------------------------------------
+    "TELEGRAM_NOT_LINKED": 403,
+    "LINK_REQUIRED": 400,
+    "LINK_INVALID": 400,
+    "LINK_EXPIRED": 410,
+    "PHONE_REQUIRED": 400,
+    "PHONE_INVALID": 400,
+    "PHONE_MISMATCH": 409,
 }
 
 
@@ -80,6 +137,19 @@ def _http(exc: AuthError) -> HTTPException:
 
 def _service() -> AuthService:
     return AuthService()
+
+
+def _device(payload: Any) -> dict[str, Any] | None:
+    """The device label from a login-shaped body, or ``None``."""
+
+    fingerprint = getattr(payload, "device_fingerprint", None)
+    if not fingerprint:
+        return None
+    return {
+        "fingerprint": fingerprint,
+        "name": getattr(payload, "device_name", "") or "",
+        "platform": getattr(payload, "device_platform", None) or "web",
+    }
 
 
 def _current(request: Request) -> dict[str, Any]:
@@ -111,17 +181,89 @@ def _require_admin(request: Request) -> dict[str, Any]:
 
 @router.post("/login")
 def login(payload: LoginRequest) -> dict:
-    """Exchange email + password for an access token and a refresh token."""
+    """Exchange email + password for an access token and a refresh token.
 
-    device = None
-    if payload.device_fingerprint:
-        device = {
-            "fingerprint": payload.device_fingerprint,
-            "name": payload.device_name or "",
-            "platform": payload.device_platform or "web",
-        }
+    When Telegram login is required, the response is instead a challenge
+    (``{"challenge": "telegram", ...}``); finish with ``/login/verify``.
+    """
+
     try:
-        return _service().login(payload.email, payload.password, device=device)
+        return _service().login(
+            payload.email, payload.password, device=_device(payload)
+        )
+    except AuthError as exc:
+        raise _http(exc) from exc
+
+
+@router.post("/login/verify")
+def login_verify(payload: LoginVerifyRequest) -> dict:
+    """Exchange the Telegram login code for an access token and refresh token."""
+
+    try:
+        return _service().verify_login(
+            payload.email, payload.code, device=_device(payload)
+        )
+    except AuthError as exc:
+        raise _http(exc) from exc
+
+
+@router.post("/telegram/link/start")
+def telegram_link_start(payload: LinkStartRequest) -> dict:
+    """Return a single-use deep link that binds a Telegram chat to the account."""
+
+    try:
+        return _service().start_link(payload.email, payload.password)
+    except AuthError as exc:
+        raise _http(exc) from exc
+
+
+@router.get("/telegram/link/status")
+def telegram_link_status(token: str = Query(min_length=8, max_length=128)) -> dict:
+    """Poll Telegram for the ``/start`` that completes a link."""
+
+    try:
+        return _service().poll_link(token)
+    except AuthError as exc:
+        raise _http(exc) from exc
+
+
+@router.post("/register", status_code=201)
+def register(payload: RegisterRequest) -> dict:
+    """Create an account. Off unless the deployment allows self-registration.
+
+    The account receives the least role by default and, when Telegram
+    verification is on, cannot sign in until the code is entered. Creating an
+    account never grants authority: live trading stays a deployment decision.
+    """
+
+    try:
+        return _service().register(
+            payload.email,
+            payload.password,
+            display_name=payload.display_name,
+            telegram_chat_id=payload.telegram_chat_id,
+            phone=payload.phone,
+        )
+    except AuthError as exc:
+        raise _http(exc) from exc
+
+
+@router.post("/verify-telegram")
+def verify_telegram(payload: VerifyTelegramRequest) -> dict:
+    """Consume the one-time Telegram code and mark this account verified."""
+
+    try:
+        return _service().verify_telegram(payload.email, payload.code)
+    except AuthError as exc:
+        raise _http(exc) from exc
+
+
+@router.post("/verification/resend")
+def resend_verification(payload: ResendVerificationRequest) -> dict:
+    """Send a fresh code, throttled. The response never reveals an address."""
+
+    try:
+        return _service().resend_verification(payload.email)
     except AuthError as exc:
         raise _http(exc) from exc
 
@@ -140,10 +282,16 @@ def auth_status() -> dict[str, Any]:
         "api_key_required": bool(settings.auth_required),
         "users_enabled": bool(settings.auth_users_enabled),
         "user_login_available": bool(settings.user_login_available),
+        "registration_available": bool(settings.registration_available),
+        "telegram_verification_required": bool(
+            settings.telegram_verification_required
+        ),
+        "telegram_login_required": bool(settings.telegram_login_required),
         "roles": list(ROLES),
         "note": (
             "A user token carries identity and a role; it cannot enable live "
-            "trading, which is read from the process environment."
+            "trading, which is read from the process environment. Telegram "
+            "verification proves who a person is, not what they may do."
         ),
     }
 

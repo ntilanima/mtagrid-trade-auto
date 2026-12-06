@@ -32,7 +32,7 @@ export default function Risk({ status, navigate }) {
         subtitle="Server-enforced limits. This page reports them; it cannot change them, and no request can bypass them."
         badge={<Badge variant="success">ENFORCED SERVER-SIDE</Badge>}
         right={
-          <Button variant="secondary" onClick={() => navigate('settings')}>
+          <Button variant="secondary" onClick={() => navigate('settings', { tab: 'risk' })}>
             <Sliders className="w-3.5 h-3.5" /> Open settings
           </Button>
         }

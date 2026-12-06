@@ -579,6 +579,23 @@ def test_the_symbol_spec_comes_from_the_broker_not_the_configuration():
     assert eurusd["digits"] == 5
 
 
+def test_a_broker_symbol_outside_the_instrument_table_is_skipped_not_fatal():
+    """A cTrader broker lists stocks and CFDs beside FX.
+
+    The per-account overlay used to carry every listed symbol, and ``symbols()``
+    called ``get_instrument`` on each one — so the first foreign ticker raised
+    ``ValueError: Unsupported symbol '1.XHKG'`` and no cTrader engine could pass
+    startup. The unknown id is skipped; the FX records are still returned.
+    """
+
+    server = FakeServer()
+    connection = session(server, ctrader_symbol_ids="EURUSD=1,GBPUSD=2,1.XHKG=99")
+    connection.connect()
+
+    symbols = {record["symbolName"] for record in connection.symbols()}
+    assert symbols == {"EURUSD", "GBPUSD"}
+
+
 def test_a_spot_subscription_prices_the_quote():
     server = FakeServer()
     connection = session(server)

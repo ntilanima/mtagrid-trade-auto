@@ -6,7 +6,7 @@
  * have, rather than offering a form that cannot work.
  */
 import { useState } from 'react';
-import { Info, Lock, RefreshCw, ShieldCheck } from 'lucide-react';
+import { Info, Lock, Plus, RefreshCw, ShieldCheck } from 'lucide-react';
 import { Badge, Button, Callout, Card, ErrorNote, Loading, SectionHeader } from '../components/ui.jsx';
 import { endpoints } from '../lib/api.js';
 import { useApi } from '../lib/hooks.js';
@@ -87,7 +87,7 @@ function BrokerStateCard({ name, health, error, note }) {
   );
 }
 
-export default function Brokers({ notify, status }) {
+export default function Brokers({ notify, status, navigate }) {
   const autotrader = useApi(() => endpoints.autotrader(), [], { pollMs: 20000 });
   const health = useApi(() => endpoints.marketDataHealth(), [], { pollMs: 30000 });
   const ctrader = useApi(() => endpoints.ctraderAccount(), [], { pollMs: 30000 });
@@ -297,10 +297,15 @@ export default function Brokers({ notify, status }) {
             </table>
           </div>
         ) : (
-          <p className="text-[11px] text-amber-200">
-            No account is registered. Add one in Settings → Account registry (broker, environment, demo), then
-            its engine can be started from the same panel.
-          </p>
+          <div className="space-y-2">
+            <p className="text-[11px] text-amber-200">
+              No account is registered. Adding one now also registers its engine (left `STOPPED`), so the
+              remaining steps are its credentials and its execution mode.
+            </p>
+            <Button variant="secondary" onClick={() => navigate?.('settings', { tab: 'account-registry' })}>
+              <Plus className="w-3.5 h-3.5" /> Add an account
+            </Button>
+          </div>
         )}
       </Card>
 

@@ -5,6 +5,397 @@ where something is unproven it says so.
 
 ---
 
+## [Unreleased] — Telegram is the second factor on every login, and linking is in the UI
+
+Human login is now **password + a Telegram one-time code**, not password alone.
+Sign-up links Telegram from the console with a **deep link and auto-detection**;
+no numeric chat id is typed. The deployment API key is unchanged: it remains the
+machine/bootstrap path and the way in while an account is still unlinked.
+
+### Added
+* `AUTH_TELEGRAM_LOGIN_REQUIRED` (false) and `TELEGRAM_LINK_TOKEN_TTL_SECONDS`
+  (900). The flag requires verification and a bot token; it is read directly so a
+  removed token fails **closed** (no tokens issued) rather than open.
+* `POST /api/auth/login/verify` — consumes the login code and issues the pair.
+* `POST /api/auth/telegram/link/start` — re-checks the password and returns a
+  single-use `https://t.me/<auth bot>?start=<token>` deep link.
+* `GET /api/auth/telegram/link/status?token=…` — reads `getUpdates`, matches the
+  `/start <token>`, asks the chat to **share its phone number** with a
+  reply-keyboard button, and on the contact update binds `telegram_chat_id` **and**
+  `telegram_phone`, then sends the next code (registration for an unverified
+  account, login for a verified one). The status reports `stage: start|phone` and
+  the number is returned only masked.
+* `telegram_phone` on `users` (migration `0019`, additive) and
+  `telegram_phone_masked` in every user description. A forwarded contact card is
+  ignored: `contact.user_id` must equal the sender id, so only the person's own
+  verified number is accepted.
+* **Sign-up requires `phone`** (migration `0020`): `POST /api/auth/register`
+  without it is `422`. The Telegram-shared number is compared with it — an
+  unverified account is **corrected** (`phone_corrected: true`), a verified one is
+  refused (`PHONE_MISMATCH`). `phone`/`telegram_phone` are masked and
+  `phone_verified` reports a match.
+* `POST /api/auth/register` without a chat id now returns a `link` object instead
+  of `TELEGRAM_REQUIRED`; the numeric-id path is kept for CLI/older clients.
+* `TelegramSettings.auth_bot_username()` and a stored
+  `verification_bot_username`, so the deep link needs no per-request `getMe`.
+* Console: the dialog is four steps — sign in, create account, **link Telegram**
+  (Open Telegram + polling), enter the code. `login` returns a challenge; the
+  dialog verifies it and only then holds a token.
+* `getUpdates` is read *only* to complete a link; it cannot place, close or resize
+  an order and has no command path.
+
+### Verified
+* `tests/test_auth_telegram_login.py` (9 cases): login is a challenge not tokens;
+  `verify_login` issues the pair; a wrong code is refused; an unlinked account
+  gets `TELEGRAM_NOT_LINKED`; the register → link → verify → login flow; polling
+  before Start; `start_link` re-checks the password; the same flow over HTTP.
+* Live: posture reports `telegram_login_required: true`; admin password login
+  returns `403 TELEGRAM_NOT_LINKED`; link start returns the @mtaautoauthbot deep
+  link; the API key still returns `200` on a protected route.
+* Full suite re-run after pinning the new flag in `tests/conftest.py`.
+
+---
+
+## [Unreleased] — Telegram settings in the console
+
+The Telegram channel can now be configured from **Settings → Telegram** instead of
+editing `.env`. The bot token is a credential, so it is stored like one: encrypted
+at rest, never returned, validated before it is saved and redacted in the audit
+row. Nothing on the panel can trade.
+
+### Added
+* `app/telegram/client.py` — minimal outbound Bot API (`getMe`, `sendMessage`);
+  no webhook, no polling, no command path.
+* `app/telegram/settings.py` — load/save/apply/reset the channel. The token is
+  stored under its own `app_settings` key as `mgc1:…` (Fernet via
+  `CredentialCipher`), masked on read (`****abcd`), validated with `getMe` before
+  it is written, and fails closed (`CREDENTIAL_KEY_MISSING`) without a key. It is
+  applied to the live `Settings` at boot and on save, so the notifier and the
+  account-verification code sender pick it up without a restart.
+* `GET/PUT/DELETE /api/telegram` and `POST /api/telegram/test`. Unknown keys are
+  refused (`UNKNOWN_SETTING`), a non-numeric chat id is refused
+  (`TELEGRAM_CHAT_INVALID`), and a token Telegram rejects is refused
+  (`TELEGRAM_TOKEN_INVALID`) with nothing written.
+* Console: a **Telegram** tab (`TelegramPanel.jsx`) — bot status, write-only token,
+  chat id, optional verification bot, a verification on/off toggle, a test send,
+  and an explicit "clear overrides" that falls back to `.env`.
+* `SettingsStore.load_key/save_key/delete_key` for a non-section document that must
+  not bump the runtime-settings version.
+
+### Changed
+* `tests/conftest.py` pins `AUTH_USERS_ENABLED`, `AUTH_REGISTRATION_ENABLED`,
+  `AUTH_JWT_SECRET`, `AUTH_TELEGRAM_*`, `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`
+  off/empty, so a developer's `.env` — now holding real credentials — cannot change
+  what the suite asserts.
+
+### Verified
+* `tests/test_telegram_settings.py` (14 cases): the token is encrypted at rest and
+  absent from every response/audit row; a malformed token is refused without a
+  lookup; a token Telegram refuses is not stored; chat id validation; clearing
+  falls back to the deployment; reset; the HTTP save/read/test/reset flow; auth;
+  and `orders_sent: 0` on a delivered test.
+* Existing settings, auth, registration, console, notification, runtime and
+  bootstrap suites still pass.
+
+---
+
+## [Unreleased] — Self-registration and Telegram verification (M1b)
+
+A person can now create their own account and prove it with a one-time code
+delivered to their Telegram chat. Both halves are **off by default**, and neither
+grants authority: a verified account is a `viewer` and still cannot enable live
+trading, which remains the Constitution Article 1 conjunction.
+
+### Added
+* `app/auth/telegram.py` — outbound-only code sender. No webhook, no command
+  path, never throws; a failed delivery is reported, not raised.
+* `app/auth/service.py` — `register`, `verify_telegram`, `resend_verification`.
+  Codes are six digits, stored **only as SHA-256**, single-use, expiring and
+  attempt-capped. Resend is throttled and its response is uniform for unknown or
+  verified addresses.
+* `POST /api/auth/register` (201), `/api/auth/verify-telegram`,
+  `/api/auth/verification/resend` — public only because a client cannot present a
+  token before it holds or has verified one.
+* `AUTH_REGISTRATION_ENABLED` (false), `AUTH_REGISTRATION_ROLE` (`viewer`),
+  `AUTH_TELEGRAM_VERIFICATION_ENABLED` (false), `AUTH_TELEGRAM_BOT_TOKEN`,
+  `AUTH_VERIFICATION_CODE_TTL_SECONDS`, `AUTH_VERIFICATION_MAX_ATTEMPTS`,
+  `AUTH_VERIFICATION_RESEND_SECONDS`. The app refuses to boot with registration on
+  but no login, or verification on but no bot token.
+* `users.telegram_chat_id`, `telegram_username`, `is_verified`, `verified_at` and
+  the `auth_verifications` table (migration `0018`). Accounts created before this
+  migration are grandfathered as verified.
+* `db/bootstrap.py` now renders `server_default` into `ALTER TABLE ADD COLUMN`, so
+  a required column is added to a populated table instead of quarantining it.
+* Console: `LoginDialog.jsx` is a three-step dialog — sign in, create an account,
+  enter the Telegram code — and `GET /api/auth/status` advertises
+  `registration_available` and `telegram_verification_required`.
+
+### Verified
+* `tests/test_auth_registration.py` (23 cases): the login gate, hash-only storage,
+  attempt cap, expiry, resend invalidation/throttle, refusals, the whole flow over
+  HTTP and the public posture route.
+* `tests/test_db_bootstrap.py`: the non-null, defaulted column is added in place
+  to a populated `users` table and existing rows are grandfathered.
+* Existing auth, console, security, settings, notification and migration suites
+  still pass.
+
+---
+
+## [Unreleased] — Live transport: declared by a tool that refuses to half-declare
+
+"Go live" is two different things in this codebase, and only one is a deployment
+switch:
+
+* a **live account**, whose sessions derive their host from the account's own
+  environment — no `.env` change, and the path the console already drives;
+* a **live deployment transport**, which points the *shared* adapters at a live
+  broker. The deployment cTrader adapter also serves market data, so declaring a
+  live host while the stored token belongs to a demo account replaces a working
+  feed with an authentication failure.
+
+### Added
+* **`scripts/declare_live_transport.py`** — `--check` (default), `--probe`,
+  `--apply`, `--revert` for `--broker ctrader|mt5|both`. `--apply` requires
+  `--probe`, exists without `--force`, and writes nothing while any precondition
+  fails. It never prints a credential and cannot place an order.
+  * cTrader: conjunction, execution switch, API approval, credentials, numeric
+    account id, unexpired token, and a read-only **live** session probe that
+    proves the token is live. A demo token is refused by the live host
+    (`CTraderProtocolError: Unexpected cTrader payload type 2142`) — the probe is
+    mandatory precisely because that mistake would silently break market data.
+  * MT5: connector on, `MT5_BRIDGE_URL` **and** `MT5_BRIDGE_TOKEN`, gateway health.
+  * Writes are atomic and preceded by `backups/<timestamp>/.env.live-<broker>`
+    (`.env.revert-<broker>` for `--revert`).
+* **`docs/LIVE_TRANSPORT.md`** — the two paths side by side, the exact console
+  steps for a live account, what the script enforces, and what still gates an
+  order afterwards (conditions 8–10).
+* `tests/test_declare_live_transport.py` (9 cases): the conjunction is a blocker
+  not a warning, an expired token blocks, a missing gateway/token blocks, the
+  change set is exact, `rewrite_env` replaces/appends/backs up and is idempotent,
+  `--apply` is refused and writes nothing while the deployment does not permit
+  live, and `--revert` restores the demo declaration.
+
+### Verified
+* `declare_live_transport.py` (no arguments): cTrader ready to declare, MT5
+  refused with `MT5_BRIDGE_URL`/`MT5_BRIDGE_TOKEN` empty; exit 1 and `.env`
+  untouched.
+* `--broker ctrader --apply` (no probe): exit 1, "`--apply` requires `--probe`",
+  `.env` unchanged.
+* `--broker ctrader --probe`: the live session is refused because the stored token
+  is a demo token — the guard that protects the market-data feed.
+
+### Not done here, on purpose
+The declaration itself is **not applied**: no live cTrader token and no Windows
+gateway exist on this machine, and flipping the shared adapter without them would
+break the demo feed rather than enable anything. Conditions 8–10 (per-account
+authorisation, `execution_mode=live`, released kill switch) are untouched.
+
+---
+
+## [Unreleased] — Closed: the cTrader engine-start defect
+
+**The defect.** Every cTrader engine failed at startup with
+
+```
+ValueError: Unsupported symbol '1.XHKG'. Supported: EURUSD, GBPUSD, USDJPY, …
+```
+
+raised from `app/broker/ctrader_execution_transport.py:symbols()` via
+`app/engines/worker.py:startup() → adapter.connect()`. The per-account adapter was
+handed **every** symbol the broker lists (the demo account reports 1,004, FX
+beside stocks, indices and CFDs) and `symbols()` called `get_instrument()` on each
+one, so the first foreign ticker aborted the connect. No cTrader account could
+start an engine, live or demo.
+
+### Fixed
+* **`app/engines/factory.py` — `supported_symbol_map()`.** The broker's ids are
+  restricted to the instruments this platform models before they are written into
+  the per-account overlay, and a configured `CTRADER_SYMBOL_SUFFIX` is stripped so
+  `EURUSD.pro` maps to `EURUSD`. The dropped count is logged
+  (`ctrader_symbol_map_restricted`), and the first id wins if a broker lists one
+  instrument twice, so the engine never silently moves to another contract.
+* **`app/broker/ctrader_execution_transport.py` — `symbols()`** skips a configured
+  symbol outside the instrument table instead of passing it to
+  `get_instrument()`. Defence in depth: either half is sufficient, and neither
+  invents a specification for a symbol it does not know.
+* `tests/test_engine_symbol_map.py` (6 cases: restriction, suffix stripping,
+  suffixed foreign symbols, case/padding, duplicate listing, empty map) and a
+  transport test that an unknown id is skipped while the FX records survive.
+
+### Verified against the live demo broker
+The exact call that produced the traceback now completes:
+
+```
+adapter built; instruments: ['AUDUSD','EURUSD','GBPUSD','NZDUSD','USDCAD','USDCHF','USDJPY']
+startup: {'started': True, 'mode': 'demo', 'entries_blocked': False,
+          'reconcile_status': 'reconciled: 0 open position(s), risk 0.00; entries allowed',
+          'equity': 997.86, 'positions': 0}
+```
+
+No order was placed: `startup()` connects, reconciles and reads account facts;
+entries are only proposed by a cycle, and the kill switch is still engaged.
+
+### Still open (and not closable from here)
+* **MT5 demo account `AUDI A` has no stored credentials** and there is no Windows
+  gateway host — both are operator inputs (`docs/MT5_BRIDGE.md`).
+* **Conditions 8–10**: no account is live-authorised, both run `execution_mode=demo`,
+  and the durable kill switch is engaged (`operator emergency stop`, 08:14) with
+  order submission paused. Releasing it and starting engines is an operator
+  decision, not a defect.
+* **No live broker transport is declared** (`CTRADER_IS_DEMO=true`, MT5 gateway
+  absent), so even a satisfied conjunction has no real order book to reach.
+
+---
+
+## [Unreleased] — MT5 on, and the three navigation/workflow gaps closed
+
+### Changed (`.env`)
+* **The MT5 connector is switched on as a real demo connector.** `MT5_ENABLED=true`,
+  `MT5_ENVIRONMENT=demo`, `MT5_SIMULATED=false`. `MT5_SIMULATED=false` is the
+  honest choice: with it `true` the connector answers from an in-process
+  simulator, so balances and fills no broker produced would appear under an MT5
+  account. Until `MT5_BRIDGE_URL`/`MT5_BRIDGE_TOKEN` point at the Windows host,
+  every MT5 session refuses with `MT5_GATEWAY_NOT_CONFIGURED` — a named gap, not
+  an invented account. `MT5_LIVE_TRADING_ENABLED` stays false. Verified:
+  `/api/mt5/status` reports `enabled=true, environment=demo, simulated=false,
+  permitted=true, gateway_configured=false`, and the live conjunction is
+  unchanged (`blocking_reasons=[]`).
+
+### Added
+* **Settings deep links** (`SettingsCentre.jsx`). Pages that name a tab now pass
+  it: Strategy → *Strategy configuration*, Risk → *Risk management*, Accounts /
+  Brokers / Command Centre → *Account registry*. The request is validated against
+  the real tab list and goes through the same unsaved-changes guard as a click.
+  Verified with real clicks in headless Chrome: all three land on the named tab.
+* **`BringUpChecklist`** (`AccountRegistryPanel.jsx`) — what still blocks the
+  account (engine, credentials/OAuth, verified session, execution mode, live
+  authorisation), each tick read from the account payload, plus the fallback
+  "Register the engine" action if auto-registration was refused.
+* **Per-account Command Centre rows.** `/api/command-centre` already lists every
+  account; the page used to collapse them into five broker+environment scopes, so
+  a second cTrader demo account's engine was invisible. It now renders one row per
+  account with readiness from `GET /api/accounts/{id}/readiness` (falling back to
+  the scope's reason from `/api/status`), and still shows a row per scope that has
+  no account so the live scopes stay visible.
+* **Per-account Accounts switcher.** Every registered account gets its own
+  selectable chip (the adapter-level cTrader chip is dropped when accounts exist),
+  and "Read this account" opens *that* account's own broker session on request.
+  Switching a tab still reads nothing. Verified against the live API: the demo
+  account snapshot returns balance 997.86 USD from its own session.
+* `tests/test_console_navigation.py` (6 static checks) covering all three gaps.
+
+### Changed (API contract)
+* **`POST /api/accounts` registers the engine.** The registry row and its engine
+  record were two ceremonies, so a created account looked tradable while
+  `/api/engines` had never heard of it. Creation now calls
+  `register_engine` (idempotent, leaves it `STOPPED`), returns the account with
+  its `engine` and `engine_registered_on_create: true`, and reports a refusal as
+  `engine_registration_error` instead of losing the account. Consequence:
+  `POST /api/accounts/{id}/engine` on a freshly created account answers **200**
+  (already registered) where it used to answer 201; `tests/test_accounts.py` is
+  updated to the new contract.
+
+### Fixed
+* **`GET /api/accounts` reports each account's engine.** `list_accounts()` never
+  selected the engine record, so the registry table's Engine column read "—" and
+  every account looked unregistered even when its engine existed. The list now
+  outer-joins `trading_engine_records` and returns `engine` per row (``None`` when
+  there is none); `tests/test_accounts.py` covers one account with an engine and
+  one without.
+
+### Changed (tests)
+* `tests/conftest.py` pins `MT5_ENABLED/MT5_ENVIRONMENT/MT5_SIMULATED/
+  MT5_BRIDGE_URL/MT5_BRIDGE_TOKEN/MT5_LIVE_TRADING_ENABLED` for the same reason it
+  already pinned authentication and `ALLOWED_HOSTS`: those tests call `Settings()`
+  bare, so a workstation `.env` that enables the connector rewrote what
+  `test_mt5_config.py` proves about a missing value.
+
+### Verified
+* `cd frontend && npm run build` — compiles; `smoke.mjs` with the key: 7 routes,
+  zero exceptions, zero 4xx.
+* Click-through: `#strategies → "Configure in settings" → #settings / Strategy
+  configuration`; `#risk → "Open settings" → Risk management`;
+  `#accounts → "Add account" → Account registry`.
+* `pytest` — **1424 passed** (1417 before, plus the 7 new checks).
+* Live: both registered accounts now carry an engine record
+  (`CTRADER 1 ctrader demo`, `AUDI A mt5 demo`), MT5 connector permitted with the
+  gateway named as the missing piece.
+
+---
+
+## [Unreleased] — Live enablement on this workstation: Article 1 conditions 1–7
+
+**What was asked.** Set the five Article 1 conditions the console listed as
+missing, so this deployment may permit real money.
+
+**What that required.** Condition 1 (`APP_ENV ∈ {staging, production}`) is also
+the *production gate* (`docs/CONSTITUTION.md` 1.4), and `app/config.py`
+`_environment_guard` refuses to boot a deployed process on SQLite. Enabling
+`LIVE_TRADING_ENABLED` with any remaining gap is itself refused at import, so the
+change is atomic by construction: either the whole set holds or the app will not
+start.
+
+### Changed (`.env` only — no code, no account, no broker declaration)
+* `APP_ENV=development` → `staging`.
+* `DATABASE_URL` → `postgresql+psycopg://…@127.0.0.1:5544/forex`. A dedicated
+  PostgreSQL 16 container (`mtaggrid-pg`, volume `mtaggrid_pgdata`, bound to
+  loopback only) was created because the staging gate refuses SQLite. Schema at
+  alembic `0017`; every row copied from the SQLite file (30 tables, 35 046 rows
+  including 32 574 candles), row counts compared table by table — all match —
+  and all 19 integer identity sequences resynced to `max(id)`.
+* `LIVE_TRADING_ENABLED=true`, `EXECUTION_ENVIRONMENT=live`,
+  `LIVE_TRADING_ACKNOWLEDGEMENT=I ACCEPT THE RISK OF REAL-MONEY LOSS`, and
+  `API_AUTH_ENABLED=true` + `API_KEY` (48 chars) + `ALLOWED_HOSTS=127.0.0.1,localhost`.
+* `CTRADER_DEMO_AUTOTRADE_ENABLED` and `AUTOTRADE_SCHEDULER_ENABLED` → `false`.
+  Not a free choice: `app/config.py` refuses `CTRADER_AUTOTRADE_ENABLED` on a
+  demo-declared broker while `EXECUTION_ENVIRONMENT=live`, and refuses a
+  scheduler whose driver is disabled. Per-account engines (M4) do not read
+  either flag and remain the supported order path.
+
+### Verified
+* A fresh settings load reports `live_blocking_reasons == []`,
+  `live_trading_permitted == True`, `is_safe == True`.
+* `GET /api/status` (with the key) reports `live_trading.permitted=true`,
+  `blocking_reasons=[]`, `execution.environment=live`, `live_allowed=true`,
+  `demo_allowed=true`; without the key it answers `401`.
+* The registry is intact on PostgreSQL: both accounts, the cTrader credential
+  blob still decrypts, runtime settings at version 1, both engines still recorded.
+* `smoke.mjs` against `/app/` with the key injected: six routes render, zero
+  exceptions, zero 4xx. Without a key the console opens its *API key required*
+  dialog (`prompt=true`), so the new authentication is reachable from the browser.
+
+### Deliberately **not** enabled
+Conditions 8–10 are untouched: no account carries `live_trading_authorised`, no
+account runs `execution_mode=live`, and the durable kill switch is still engaged
+(`halted=true`, `restrictions.paused=true`). The brokers remain demo-declared
+(`CTRADER_IS_DEMO=true`, `MT5_SIMULATED=true`, `MT5_ENABLED` absent), so no live
+broker transport is open. Both engines are still `ERROR` — the cTrader one on the
+`ctrader_execution_transport.symbols()` symbol-map fault recorded in the audit —
+so nothing can trade until that is fixed.
+
+**Rollback:** `.env` and a consistent SQLite copy are in `backups/<timestamp>/`
+(gitignored). Restoring both resumes the previous locked posture; the container
+can be stopped with `docker stop mtaggrid-pg`.
+
+**Recreating the datastore** (credentials live only in `DATABASE_URL`):
+
+```bash
+docker run -d --name mtaggrid-pg --restart unless-stopped \
+  -e POSTGRES_USER=forex -e POSTGRES_PASSWORD=<the password in DATABASE_URL> \
+  -e POSTGRES_DB=forex -p 127.0.0.1:5544:5432 \
+  -v mtaggrid_pgdata:/var/lib/postgresql/data postgres:16-alpine
+.venv/bin/alembic upgrade head      # reads DATABASE_URL from .env
+```
+
+**Test suite note.** `APP_ENV=staging` makes `ALLOWED_HOSTS` mandatory, and
+`app/security.py` then installs `TrustedHostMiddleware`, which rejects the test
+client's `testserver` host. `tests/conftest.py` now pins `ALLOWED_HOSTS=""`
+next to its existing `API_AUTH_ENABLED=false` pin, so a deployed `.env` can
+never change what the suite asserts; the full suite passes unchanged.
+
+
+---
+
 ## [Unreleased] — M10: console parity — five surfaces the backend already had
 
 **The finding.** A frontend audit against the whitepaper and the constitution

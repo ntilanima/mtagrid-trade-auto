@@ -7,7 +7,7 @@
  * performs no broker I/O, and the page says so instead of implying a live balance
  * it never read. Broker positions stay one click away on the account page.
  */
-import { Activity, Bell, Gauge, RefreshCw, ShieldAlert, Wallet } from 'lucide-react';
+import { Activity, Bell, Gauge, Plus, RefreshCw, ShieldAlert, Wallet } from 'lucide-react';
 import {
   Area,
   AreaChart,
@@ -42,13 +42,12 @@ const STATE_TONE = {
   STOPPED: 'neutral',
 };
 
-//: The console's five account scopes, in the order every other page uses: the
-//: internal paper ledger, then demo and live for each broker.
-//:
-//: This page used to render only the accounts that had a registry row, so four of
-//: the five scopes — including both live ones, whose entire purpose is to be
-//: visibly refused — were simply absent. An operator reading "Accounts 1" had no
-//: way to know the console tracks five.
+//: The console's scopes, in the order every other page uses. They are now a
+//: *fallback*: a scope with no registered account still gets a row, so the live
+//: scopes — whose entire purpose is to be visibly refused — never disappear. A
+//: scope that **does** have accounts is represented by one row per account, not
+//: one row for all of them: two cTrader demo accounts used to collapse into a
+//: single row and the second one's engine was invisible here.
 const SCOPES = [
   { id: 'paper', label: 'Paper account', kind: 'paper' },
   { id: 'ctrader_demo', label: 'cTrader demo', broker: 'ctrader', environment: 'demo' },
@@ -73,94 +72,147 @@ function readableReason(reason) {
   return String(reason).replace(/_/g, ' ');
 }
 
-/**
- * One row per account scope, from three sources that answer different questions.
- *
- * The durable snapshot knows which engines exist and what they have done;
- * ``/api/status`` knows whether an account may take an order *right now* and why
- * not; the paper ledger supplies the only simulated balance shown here. Nothing
- * is inferred: a scope with no registry row says so, and a scope with no session
- * reports the reason the server gave rather than an assumed one.
- */
-function buildAccountRows(snapshotAccounts, automation, paper) {
-  const registered = new Map(
-    (snapshotAccounts || []).map((account) => [
-      `${account.broker}_${account.environment}`,
-      account,
-    ])
-  );
-  const ready = new Set(automation?.accounts?.ready || []);
-  const blocked = automation?.accounts?.blocked || {};
-
-  return SCOPES.map((scope) => {
-    const account = scope.kind === 'paper' ? null : registered.get(scope.id) || null;
-    const engine = account?.engine || null;
-    const halted = Boolean(account?.halted?.halted);
-
-    let readiness;
-    if (scope.kind === 'paper') {
-      readiness = {
-        text: 'LEDGER ONLY',
-        tone: READINESS_TONE.LEDGER_ONLY,
-        why: 'The paper ledger never places a broker order, so it is not part of automation readiness.',
-      };
-    } else if (ready.has(scope.id)) {
-      readiness = { text: 'READY', tone: READINESS_TONE.READY, why: 'This account can take an order now.' };
-    } else if (blocked[scope.id]) {
-      readiness = {
-        text: readableReason(blocked[scope.id]),
-        tone: READINESS_TONE[blocked[scope.id]] || 'warning',
-        why: `The server reports ${blocked[scope.id]} for this account.`,
-      };
-    } else {
-      readiness = {
-        text: 'NOT REPORTED',
-        tone: 'warning',
-        why: 'The status payload reported neither ready nor blocked for this scope.',
+/** Per-account readiness from ``/api/accounts/{id}/readiness``, or the scope's reason. */
+function accountReadinessCell(scopeId, report, ready, blocked) {
+  if (report && !report.error) {
+    if (report.ready) {
+      return {
+        text: 'READY',
+        tone: READINESS_TONE.READY,
+        why: 'Every gate this account is checked against is open. Readiness is a diagnosis, not an order.',
       };
     }
-
+    const failing = (report.gates || []).filter((gate) => !gate.ok);
     return {
-      id: scope.id,
-      label: scope.label,
-      //: The registry's own account name is kept (the old table showed it), but the
-      //: execution mode is only printed when it differs from the environment:
-      //: "demo · demo" told an operator nothing.
-      sub:
-        scope.kind === 'paper'
-          ? `${paper?.currency || 'USD'} · internal ledger, no broker order`
-          : account
-            ? [
-                account.name,
-                account.execution_mode && account.execution_mode !== account.environment
-                  ? `${account.environment} · ${account.execution_mode}`
-                  : account.environment,
-                account.currency,
-              ]
-                .filter(Boolean)
-                .join(' · ')
-            : `${scope.broker.toUpperCase()} · ${scope.environment} · no registered account`,
-      registered: Boolean(account),
+      text: failing.length ? readableReason(failing[0].gate) : 'BLOCKED',
+      tone: 'warning',
+      why:
+        failing.map((gate) => `${gate.gate}: ${gate.detail}`).join('; ') ||
+        report.note ||
+        'At least one gate is closed.',
+    };
+  }
+  if (ready.has(scopeId)) {
+    return {
+      text: 'READY',
+      tone: READINESS_TONE.READY,
+      why: 'The server reports this account scope as ready to trade.',
+    };
+  }
+  if (blocked[scopeId]) {
+    return {
+      text: readableReason(blocked[scopeId]),
+      tone: READINESS_TONE[blocked[scopeId]] || 'warning',
+      why: `The server reports ${blocked[scopeId]} for this account's scope.`,
+    };
+  }
+  if (report?.error) {
+    return {
+      text: 'UNKNOWN',
+      tone: 'warning',
+      why: `Readiness could not be read: ${report.error}`,
+    };
+  }
+  return {
+    text: 'NOT REPORTED',
+    tone: 'warning',
+    why: 'The status payload reported neither ready nor blocked for this account.',
+  };
+}
+
+/**
+ * One row per **registered account**, plus one per scope that has none.
+ *
+ * ``/api/command-centre`` lists the accounts and their engines, ``/api/status``
+ * says which *scopes* may take an order right now and
+ * ``/api/accounts/{id}/readiness`` answers it for one account. All three are
+ * used; an account with no readiness report falls back to its scope's reason and
+ * the row says so rather than inventing a verdict.
+ */
+function buildAccountRows(snapshotAccounts, automation, paper, reports = {}) {
+  const accounts = snapshotAccounts || [];
+  const ready = new Set(automation?.accounts?.ready || []);
+  const blocked = automation?.accounts?.blocked || {};
+  const covered = new Set(accounts.map((account) => `${account.broker}_${account.environment}`));
+
+  const paperRow = {
+    id: 'paper',
+    label: 'Paper account',
+    sub: `${paper?.currency || 'USD'} · internal ledger, no broker order`,
+    registered: true,
+    engine: null,
+    stateLabel: 'LEDGER',
+    stateTone: 'neutral',
+    readiness: {
+      text: 'LEDGER ONLY',
+      tone: READINESS_TONE.LEDGER_ONLY,
+      why: 'The paper ledger never places a broker order, so it is not part of automation readiness.',
+    },
+    ticks: null,
+    orders: null,
+    heartbeat: null,
+    risk: { text: '—', tone: 'neutral' },
+    balance: paper ? money(paper.balance, paper.currency) : '—',
+  };
+
+  const accountRows = accounts.map((account) => {
+    const engine = account.engine || null;
+    const scopeId = `${account.broker}_${account.environment}`;
+    const halted = Boolean(account.halted?.halted);
+    return {
+      id: account.id,
+      label: account.name,
+      //: Broker and environment are printed per row: with two accounts of one
+      //: broker, the name alone no longer identifies the environment.
+      sub: [
+        String(account.broker || '').toUpperCase(),
+        account.execution_mode && account.execution_mode !== account.environment
+          ? `${account.environment} · ${account.execution_mode}`
+          : account.environment,
+        account.currency,
+      ]
+        .filter(Boolean)
+        .join(' · '),
+      registered: true,
       engine,
-      stateLabel: engine ? engine.state : scope.kind === 'paper' ? 'LEDGER' : 'NO ACCOUNT',
+      stateLabel: engine ? engine.state : 'NO ENGINE',
       stateTone: engine ? STATE_TONE[engine.state] || 'neutral' : 'neutral',
-      readiness,
+      readiness: accountReadinessCell(scopeId, reports[account.id], ready, blocked),
       ticks: engine ? engine.ticks : null,
       orders: engine ? `${engine.orders_submitted}/${engine.orders_rejected}` : null,
       heartbeat: engine?.heartbeat_at || null,
       risk: halted
         ? { text: 'halted', tone: 'danger' }
-        : Object.keys(account?.policies || {}).length
+        : Object.keys(account.policies || {}).length
           ? { text: Object.keys(account.policies).join(', '), tone: 'warning' }
-          : { text: account ? 'clear' : '—', tone: 'neutral' },
-      balance:
-        scope.kind === 'paper'
-          ? paper
-            ? money(paper.balance, paper.currency)
-            : '—'
-          : null,
+          : { text: 'clear', tone: 'neutral' },
+      balance: null,
     };
   });
+
+  const scopeRows = SCOPES.filter(
+    (scope) => scope.kind !== 'paper' && !covered.has(scope.id)
+  ).map((scope) => ({
+    id: `scope:${scope.id}`,
+    label: scope.label,
+    sub: `${String(scope.broker).toUpperCase()} · ${scope.environment} · no registered account`,
+    registered: false,
+    engine: null,
+    stateLabel: 'NOT REGISTERED',
+    stateTone: 'neutral',
+    readiness: {
+      text: 'NOT REGISTERED',
+      tone: READINESS_TONE.NOT_REGISTERED,
+      why: 'No account is registered for this broker and environment, so there is nothing to run.',
+    },
+    ticks: null,
+    orders: null,
+    heartbeat: null,
+    risk: { text: '—', tone: 'neutral' },
+    balance: null,
+  }));
+
+  return [paperRow, ...accountRows, ...scopeRows];
 }
 
 /**
@@ -277,6 +329,29 @@ export default function CommandCentre({ navigate }) {
   //: readiness is a property of the current session. /api/status opens no broker
   //: session either, so this page still touches nothing external.
   const status = useApi(() => endpoints.status(), [], { pollMs: 15000 });
+  //: Per-**account** readiness. ``/api/status`` answers per *scope*, and a scope
+  //: verdict is not a verdict about either of two accounts sharing it. This route
+  //: opens no broker session and sends nothing, so polling it costs no broker
+  //: traffic — and a failure is carried into the row instead of hiding the account.
+  const readinessIds = (snapshot.data?.accounts?.items || [])
+    .map((account) => account.id)
+    .join(',');
+  const accountReadiness = useApi(
+    () => {
+      const rows = snapshot.data?.accounts?.items || [];
+      return Promise.all(
+        rows.map(async (row) => {
+          try {
+            return [row.id, await endpoints.accountReadiness(row.id)];
+          } catch (error) {
+            return [row.id, { error: error.message || 'readiness unavailable' }];
+          }
+        })
+      ).then((pairs) => Object.fromEntries(pairs));
+    },
+    [readinessIds],
+    { pollMs: 15000, enabled: Boolean(readinessIds) }
+  );
   const data = snapshot.data;
 
   if (snapshot.loading && !data) return <Loading label="Reading the command centre…" />;
@@ -297,7 +372,8 @@ export default function CommandCentre({ navigate }) {
   const accountRows = buildAccountRows(
     accounts.items,
     automation,
-    status.data?.paper?.account
+    status.data?.paper?.account,
+    accountReadiness.data || {}
   );
   const readyCount = (automation?.accounts?.ready || []).length;
 
@@ -305,7 +381,7 @@ export default function CommandCentre({ navigate }) {
     <div className="space-y-5">
       <SectionHeader
         title="Command centre"
-        subtitle="All five account scopes with their engines and readiness, the order ledger, risk and realised performance. The snapshot is built from the platform’s own records; readiness comes from /api/status. This page opens no broker session."
+        subtitle="Every registered account with its engine and its own readiness, plus a row for each scope that has no account. The snapshot is built from the platform’s own records; readiness comes from /api/accounts/{id}/readiness and /api/status. This page opens no broker session."
         badge={
           <Badge variant={deployment.global_halt?.halted ? 'danger' : 'success'}>
             {deployment.global_halt?.halted ? 'GLOBAL HALT' : 'KILL SWITCH CLEAR'}
@@ -334,12 +410,12 @@ export default function CommandCentre({ navigate }) {
           tone={engines.errors ? 'danger' : 'neutral'}
         />
         <StatTile
-          label="Account scopes"
-          value={accountRows.length}
-          sub={`${accounts.total ?? 0} registered · ${readyCount} ready`}
+          label="Accounts"
+          value={accounts.total ?? 0}
+          sub={`${readyCount} ready · ${accountRows.length} matrix row(s)`}
           title={
             automation?.detail ||
-            'Five scopes: the paper ledger, and demo and live for each broker. Readiness comes from /api/status.'
+            'One row per registered account, plus a row per broker/environment scope that has none. Readiness is per account where the server answers, and per scope otherwise.'
           }
         />
         <StatTile
@@ -379,11 +455,12 @@ export default function CommandCentre({ navigate }) {
                 <Gauge className="w-4 h-4 text-violet-300" /> Accounts &amp; engines
               </h2>
               <p className="text-[11px] text-muted max-w-xl">
-                All five scopes, registered or not: the paper ledger, and demo and live for each broker.
+                One row per registered account, then one row per scope with none.
                 <span className="font-mono"> engine</span> comes from the durable snapshot,
-                <span className="font-mono"> readiness</span> from
-                <span className="font-mono"> /api/status</span>. A live scope is refused by policy, which is a
-                posture, not a fault.
+                <span className="font-mono"> readiness</span> from that account&apos;s own
+                <span className="font-mono"> /readiness</span> (falling back to the scope&apos;s reason from
+                <span className="font-mono"> /api/status</span>). A live row refused by policy is a posture, not a
+                fault.
               </p>
             </div>
             {/* On a phone this is secondary detail, so it takes its own line
@@ -412,11 +489,15 @@ export default function CommandCentre({ navigate }) {
 
           {!accounts.total ? (
             <p className="text-[11px] text-muted">
-              No account is registered yet, so four of these five scopes have nothing to run. Register one in
-              Settings → Account registry, then register and start its engine.
+              No account is registered yet, so every broker row below has nothing to run. Adding one now also
+              registers its engine (left <span className="font-mono">STOPPED</span>), so the remaining steps are
+              its credentials and its execution mode.
             </p>
           ) : null}
           <div className="flex flex-wrap gap-2 pt-1">
+            <Button variant="ghost" onClick={() => navigate('settings', { tab: 'account-registry' })}>
+              <Plus className="w-3.5 h-3.5" /> Add account
+            </Button>
             <Button variant="ghost" onClick={() => navigate('accounts')}>
               <Wallet className="w-3.5 h-3.5" /> Accounts
             </Button>

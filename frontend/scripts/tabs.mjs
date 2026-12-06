@@ -105,6 +105,7 @@ const TAB_LABELS = [
   'Trading sessions',
   'Execution permissions',
   'Notifications',
+  'Telegram',
   'Security & audit',
 ];
 

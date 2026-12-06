@@ -6,7 +6,8 @@
  * nothing here can open a position. Every panel is read from that account's own
  * API payload.
  */
-import { RefreshCw } from 'lucide-react';
+import { useState } from 'react';
+import { Plus, RefreshCw } from 'lucide-react';
 import { useApi, useLocalState } from '../lib/hooks.js';
 import { endpoints } from '../lib/api.js';
 import { Badge, Button, Callout, Card, ErrorNote, Loading, SectionHeader } from '../components/ui.jsx';
@@ -242,7 +243,7 @@ function ExecutionLedger({ rows, brokerName }) {
     </TableCard>
   );
 }
-export default function Accounts({ status }) {
+export default function Accounts({ status, navigate }) {
   const account = useApi(() => endpoints.paperAccount(), []);
   const positions = useApi(() => endpoints.paperPositions(), [], { pollMs: 20000 });
   const autotrader = useApi(() => endpoints.autotrader(), [], { pollMs: 20000 });
@@ -310,7 +311,10 @@ export default function Accounts({ status }) {
       sub: `${money(broker.balance, broker.currency)} · ${broker.environment}`,
       title: `Masked account ${broker.account} · ${broker.environment}`,
     })),
-    ...(ctraderAccount
+    //: The deployment-level cTrader adapter chip is shown only when no cTrader
+    //: account is registered: once accounts exist, each one has its own chip and
+    //: the adapter reading would be a second, less specific copy of the same fact.
+    ...(ctraderAccount && !registered.some((row) => row.broker === 'ctrader')
       ? [
           {
             id: 'ctrader',
@@ -327,27 +331,20 @@ export default function Accounts({ status }) {
           },
         ]
       : []),
-    //: A registered account with no session has no balance to show, but it exists and its
-    //: engine may be running: listing it disabled says so instead of pretending the
-    //: deployment has no accounts. Skipped when the broker entry above already covers it.
-    ...registered
-      .filter(
-        (account) =>
-          !brokers.some(([name]) => name === account.broker) &&
-          !(account.broker === 'ctrader' && ctraderVerified),
-      )
-      .map((account) => {
-        const engine = engineByAccount.get(account.id);
-        return {
-          id: `registry:${account.id}`,
-          label: account.name,
-          tag: engine?.state || 'NO ENGINE',
-          badgeVariant: engine?.state === 'RUNNING' ? 'success' : 'neutral',
-          sub: `${account.broker} · ${account.environment} · no session`,
-          title: `Registered ${account.execution_mode} account${account.account ? ` ${account.account}` : ''} with engine ${engine?.state || 'not registered'}. No broker session is open, so there is no balance to display: connect it from Automated trading or Broker connections.`,
-          disabled: true,
-        };
-      }),
+    //: One chip per *registered account*, not per broker. The old list collapsed
+    //: every account of a broker into a single chip (and dropped it entirely when
+    //: an adapter was connected), so two cTrader demo accounts were one tab.
+    ...registered.map((account) => {
+      const engine = engineByAccount.get(account.id);
+      return {
+        id: `registry:${account.id}`,
+        label: account.name,
+        tag: engine?.state || 'NO ENGINE',
+        badgeVariant: engine?.state === 'RUNNING' ? 'success' : 'neutral',
+        sub: `${account.broker} · ${account.environment} · no session until read`,
+        title: `Registered ${account.execution_mode} account${account.account ? ` ${account.account}` : ''} with engine ${engine?.state || 'not registered'}. Selecting it opens no broker session; "Read this account" does that on request.`,
+      };
+    }),
     ...offline.map((broker) => ({
       id: `offline:${broker.name}`,
       label: `${broker.name.toUpperCase()} broker`,
@@ -380,6 +377,26 @@ export default function Accounts({ status }) {
   const selectedBroker = focusId?.startsWith('broker:') ? focusId.slice('broker:'.length) : null;
   const broker = selectedBroker ? data?.accounts?.[selectedBroker] : null;
   const brokerDaily = selectedBroker ? daily[selectedBroker] : null;
+  //: A registered account in focus. Its figures come from its *own* broker
+  //: session, opened only when the operator asks — switching a tab still reads
+  //: nothing and sends nothing.
+  const selectedAccount = focusId?.startsWith('registry:')
+    ? registered.find((row) => `registry:${row.id}` === focusId) || null
+    : null;
+  const selectedAccountEngine = selectedAccount ? engineByAccount.get(selectedAccount.id) : null;
+  const [accountRead, setAccountRead] = useState({ id: null, data: null, error: null, loading: false });
+  const readingAccount = accountRead.loading && accountRead.id === selectedAccount?.id;
+  const accountSnapshot = accountRead.id === selectedAccount?.id ? accountRead.data : null;
+
+  const readSelectedAccount = async (account) => {
+    setAccountRead({ id: account.id, data: null, error: null, loading: true });
+    try {
+      const payload = await endpoints.accountSnapshot(account.id);
+      setAccountRead({ id: account.id, data: payload, error: null, loading: false });
+    } catch (error) {
+      setAccountRead({ id: account.id, data: null, error, loading: false });
+    }
+  };
 
   const refreshAll = () => {
     account.refresh();
@@ -396,9 +413,14 @@ export default function Accounts({ status }) {
         subtitle="Each account keeps its own balance, risk and history. Switch the ledger in focus without merging, copying or falling back."
         badge={<Badge variant="purple">ISOLATED LEDGERS</Badge>}
         right={
-          <Button variant="secondary" onClick={refreshAll} disabled={account.loading || autotrader.loading}>
-            <RefreshCw className={`w-3.5 h-3.5 ${account.loading || autotrader.loading ? 'animate-spin' : ''}`} /> Refresh
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="secondary" onClick={() => navigate?.('settings', { tab: 'account-registry' })}>
+              <Plus className="w-3.5 h-3.5" /> Add account
+            </Button>
+            <Button variant="secondary" onClick={refreshAll} disabled={account.loading || autotrader.loading}>
+              <RefreshCw className={`w-3.5 h-3.5 ${account.loading || autotrader.loading ? 'animate-spin' : ''}`} /> Refresh
+            </Button>
+          </div>
         }
       />
 
@@ -589,6 +611,66 @@ export default function Accounts({ status }) {
             </div>
           ) : null}
 
+          {selectedAccount ? (
+            <div className="space-y-4">
+              <AccountCard
+                title={selectedAccount.name}
+                subtitle={`${String(selectedAccount.broker || '').toUpperCase()} · ${selectedAccount.environment} · ${selectedAccount.execution_mode} · masked ${selectedAccount.account || '—'}`}
+                badge={selectedAccountEngine?.state || 'NO ENGINE'}
+                badgeVariant={selectedAccountEngine?.state === 'RUNNING' ? 'success' : 'neutral'}
+                rows={[
+                  [
+                    'Balance',
+                    accountSnapshot
+                      ? accountSnapshot.balance != null
+                        ? money(accountSnapshot.balance, accountSnapshot.currency || selectedAccount.currency)
+                        : 'Unavailable'
+                      : 'Not read',
+                  ],
+                  [
+                    'Equity',
+                    accountSnapshot
+                      ? accountSnapshot.equity != null
+                        ? money(accountSnapshot.equity, accountSnapshot.currency || selectedAccount.currency)
+                        : 'Unavailable'
+                      : 'Not read',
+                  ],
+                  ['Open positions', accountSnapshot ? accountSnapshot.positions_count ?? 0 : '—'],
+                  ['Pending orders', accountSnapshot ? accountSnapshot.pending_orders_count ?? 0 : '—'],
+                ]}
+                footer={
+                  <div className="space-y-2 text-[11px] text-zinc-400">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        variant="secondary"
+                        onClick={() => readSelectedAccount(selectedAccount)}
+                        disabled={readingAccount}
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${readingAccount ? 'animate-spin' : ''}`} />
+                        {readingAccount ? 'Reading…' : 'Read this account'}
+                      </Button>
+                      <Button variant="ghost" onClick={() => navigate?.('settings', { tab: 'account-registry' })}>
+                        Manage in the registry
+                      </Button>
+                    </div>
+                    <p>
+                      Reading opens <em>this</em> account&apos;s own broker session and closes it again. Switching tabs
+                      opens nothing: no balance is combined, copied or used as a fallback.
+                    </p>
+                    {Array.isArray(accountSnapshot?.warnings)
+                      ? accountSnapshot.warnings.map((warning) => (
+                          <p key={warning} className="text-amber-200/80">
+                            {warning}
+                          </p>
+                        ))
+                      : null}
+                  </div>
+                }
+              />
+              <ErrorNote error={accountRead.error} onRetry={() => readSelectedAccount(selectedAccount)} />
+            </div>
+          ) : null}
+
           {focusId === 'live' ? (
             <div className="space-y-4">
               <AccountCard
@@ -638,8 +720,11 @@ export default function Accounts({ status }) {
               </div>
               <p className="text-xs text-zinc-400">
                 No broker adapter is connected, so there is no broker balance to display or switch to. The console does
-                not invent one.
+                not invent one. A registered account can still be read on request from its own session.
               </p>
+              <Button variant="secondary" onClick={() => navigate?.('settings', { tab: 'account-registry' })}>
+                <Plus className="w-3.5 h-3.5" /> Add an account
+              </Button>
             </Card>
           ) : null}
 

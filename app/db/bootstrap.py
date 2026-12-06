@@ -23,6 +23,7 @@ import logging
 from sqlalchemy import (
     CreateTable,
     inspect,
+    literal,
     text,
 )
 from sqlalchemy.engine import Engine
@@ -83,6 +84,38 @@ def _dangling_foreign_keys(inspector, table_name: str) -> list[dict]:  # noqa: A
         for key in keys
         if (key.get("referred_table") or "").endswith(LEGACY_SUFFIX)
     ]
+
+
+def _column_ddl(column, dialect) -> str:  # noqa: ANN001
+    """A column type plus its server default, for ``ALTER TABLE ADD COLUMN``.
+
+    Adding a *non-nullable* column to a populated table requires a default:
+    SQLite and PostgreSQL both refuse the statement otherwise. The model carries
+    ``server_default`` for exactly this case, so render it here rather than
+    quarantining a table that holds real audit rows.
+    """
+
+    ddl = column.type.compile(dialect=dialect)
+    default = getattr(column, "server_default", None)
+    if default is None:
+        return ddl
+    arg = getattr(default, "arg", None)
+    if arg is None:
+        return ddl
+    try:
+        if hasattr(arg, "compile"):
+            rendered = str(
+                arg.compile(dialect=dialect, compile_kwargs={"literal_binds": True})
+            )
+        else:
+            rendered = str(
+                literal(arg, type_=column.type).compile(
+                    dialect=dialect, compile_kwargs={"literal_binds": True}
+                )
+            )
+    except Exception:  # noqa: BLE001 - a default we cannot render is omitted
+        return ddl
+    return f"{ddl} DEFAULT {rendered}"
 
 
 def _orphan_count(connection, table, foreign_keys) -> int:  # noqa: ANN001
@@ -269,7 +302,7 @@ def prepare_database(engine: Engine) -> list[str]:
             # Additive change: keep every row where it is.
             with engine.begin() as connection:
                 for column in additions:
-                    ddl = column.type.compile(dialect=engine.dialect)
+                    ddl = _column_ddl(column, engine.dialect)
                     connection.execute(
                         text(
                             f'ALTER TABLE "{table.name}" ADD COLUMN '

@@ -13,15 +13,47 @@ with that reason instead of running a half-configured worker.
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from typing import Any
 
 from app.config import Settings, settings
 from app.engines.service import EngineService
 from app.engines.worker import EngineWorker
 
-__all__ = ["build_worker", "scoped_settings"]
+__all__ = ["build_worker", "scoped_settings", "supported_symbol_map"]
 
 logger = logging.getLogger(__name__)
+
+
+def supported_symbol_map(
+    symbol_map: Mapping[str, int], suffix: str = ""
+) -> dict[str, int]:
+    """The broker's symbol ids, restricted to the instruments this platform models.
+
+    A cTrader broker lists stocks, indices and CFDs beside FX — the demo account
+    used during M9 reported 1,004 symbols. Handing all of them to the per-account
+    adapter made ``get_instrument`` raise on the first foreign ticker
+    (``Unsupported symbol '1.XHKG'``) inside ``symbols()``, so every cTrader
+    engine failed at startup before it evaluated a single bar.
+
+    The broker's ids remain the source of truth for the symbols that *are* in
+    scope; anything outside the instrument table is dropped rather than guessed
+    at, and a configured suffix is stripped so ``EURUSD.pro`` maps to ``EURUSD``.
+    """
+
+    from app.market_data.instruments import SUPPORTED_SYMBOLS
+
+    suffix = (suffix or "").strip().upper()
+    supported: dict[str, int] = {}
+    for name, symbol_id in (symbol_map or {}).items():
+        key = str(name).strip().upper()
+        if key not in SUPPORTED_SYMBOLS and suffix and key.endswith(suffix):
+            key = key[: -len(suffix)]
+        if key in SUPPORTED_SYMBOLS:
+            #: First id wins: a broker that lists one instrument twice must not
+            #: silently switch which contract the engine trades.
+            supported.setdefault(key, int(symbol_id))
+    return supported
 
 
 def scoped_settings(
@@ -129,8 +161,25 @@ def _execution_adapter(account: dict[str, Any], credentials: dict[str, str], con
             symbol_map = session.symbol_ids()
         finally:
             session.close()
+        #: Only the instruments this platform models are handed over: a broker
+        #: lists stocks and CFDs beside FX, and the adapter maps application
+        #: symbols only. This is the fix for the engine-start failure where
+        #: ``symbols()`` raised on the first foreign ticker.
+        supported = supported_symbol_map(
+            symbol_map, getattr(config, "ctrader_symbol_suffix", "") or ""
+        )
+        if len(supported) != len(symbol_map):
+            logger.info(
+                "Restricted the cTrader symbol map to the instrument table",
+                extra={
+                    "event": "ctrader_symbol_map_restricted",
+                    "account": account.get("id"),
+                    "broker_symbols": len(symbol_map),
+                    "supported": len(supported),
+                },
+            )
         return build_account_execution_adapter(
-            account, credentials, config=config, symbols=symbol_map
+            account, credentials, config=config, symbols=supported
         )
     raise ValueError(f"no execution adapter exists for {broker!r}")  # pragma: no cover
 

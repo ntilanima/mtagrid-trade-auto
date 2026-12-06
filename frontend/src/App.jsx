@@ -258,12 +258,21 @@ export default function App() {
   const signedIn = Boolean(session && hasUserToken());
 
   //: Two sign-in surfaces, never both: a deployment with user accounts gets the
-  //: password form, one without gets the API-key prompt. Neither can enable
-  //: live trading — that is a deployment decision, not a login's permission.
+  //: password form, one without gets the API-key prompt. Wait for the public
+  //: posture answer before choosing: ``/api/status`` and ``/api/meta`` answer 401
+  //: before any credential, and reacting to that alone opened the API-key prompt
+  //: a moment before the login form — leaving both dialogs on screen, with the
+  //: key prompt on top. Each branch now closes the other.
   useEffect(() => {
-    if (userLoginAvailable && !signedIn) setLoginDialog(true);
-    else if (authRequired && !userLoginAvailable) setKeyDialog(true);
-  }, [authRequired, userLoginAvailable, signedIn]);
+    if (posture.loading) return;
+    if (userLoginAvailable && !signedIn) {
+      setKeyDialog(false);
+      setLoginDialog(true);
+    } else if (authRequired && !userLoginAvailable) {
+      setLoginDialog(false);
+      setKeyDialog(true);
+    }
+  }, [posture.loading, authRequired, userLoginAvailable, signedIn]);
 
   const signIn = useCallback(
     (payload) => {

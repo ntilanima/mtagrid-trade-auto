@@ -20,6 +20,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    true,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -871,6 +872,34 @@ class User(Base):
     #: viewer | operator | admin. Authority is enforced by the auth middleware.
     role: Mapped[str] = mapped_column(String(16), default="viewer")
     password_hash: Mapped[str] = mapped_column(Text, default="")
+    #: Telegram delivery address for a verification code. It is an address, never
+    #: a credential: holding it lets nobody sign in.
+    telegram_chat_id: Mapped[str] = mapped_column(
+        String(64), default="", server_default=""
+    )
+    telegram_username: Mapped[str] = mapped_column(
+        String(64), default="", server_default=""
+    )
+    #: The phone number typed at sign-up (international format, digits only).
+    #: The number Telegram shares must match it before the link completes.
+    phone: Mapped[str] = mapped_column(String(24), default="", server_default="")
+    #: The phone number the person shared with the auth bot (Telegram's
+    #: request-contact button). Stored so linking is by phone, not just a chat id;
+    #: masked in every API response.
+    telegram_phone: Mapped[str] = mapped_column(
+        String(32), default="", server_default=""
+    )
+    #: False until the one-time Telegram code is entered. ``server_default`` is
+    #: true so an account created before verification existed is grandfathered
+    #: rather than locked out; a self-registered account is written with ``False``
+    #: explicitly. Verification is identity, not authority: it never enables
+    #: trading, which the process environment decides.
+    is_verified: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=true()
+    )
+    verified_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
     failed_logins: Mapped[int] = mapped_column(Integer, default=0)
     locked_until: Mapped[datetime | None] = mapped_column(
@@ -956,6 +985,44 @@ class AuthSession(Base):
     )
     #: ``login`` | ``refresh`` | ``operator`` — how the lineage started.
     origin: Mapped[str] = mapped_column(String(24), default="login")
+
+class AuthVerification(Base):
+    """One one-time Telegram code issued to a user.
+
+    Only a SHA-256 of the code is stored: a database compromise must not be
+    enough to complete a verification. Attempts and expiry are enforced here,
+    server-side, so the browser cannot extend or guess its way through.
+    ``consumed_at`` marks a used or superseded code; a new request invalidates
+    the previous one in the same transaction.
+    """
+
+    __tablename__ = "auth_verifications"
+    __table_args__ = (
+        Index("ix_auth_verification_user", "user_id", "consumed_at"),
+        Index("ix_auth_verification_expiry", "expires_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    #: registration | login — what the code is proving.
+    purpose: Mapped[str] = mapped_column(String(24), default="registration")
+    #: telegram today; kept explicit so another channel can be added later.
+    channel: Mapped[str] = mapped_column(String(16), default="telegram")
+    #: The chat id the code was sent to (an address, never a secret).
+    destination: Mapped[str] = mapped_column(String(64), default="")
+    #: SHA-256 of the numeric code. The code itself is never stored.
+    code_hash: Mapped[str] = mapped_column(String(64), index=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    consumed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now
+    )
+
 
 class NotificationEvent(Base):
     """One monitoring event, recorded whether or not it was delivered.

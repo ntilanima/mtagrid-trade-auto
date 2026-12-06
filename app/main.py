@@ -33,6 +33,7 @@ from app.api import (
     routes_strategies,
     routes_settings,
     routes_system,
+    routes_telegram,
 )
 from app.api.middleware import SafetyMiddleware
 from app.config import settings
@@ -81,6 +82,22 @@ def create_app() -> FastAPI:
         logger.error(
             "Runtime settings could not be loaded; deployment defaults are in force",
             extra={"event": "settings_load_failed", "reason": type(exc).__name__},
+        )
+    # A Telegram token stored from the console must be live before the first
+    # notification or account verification. A failure here falls back to the
+    # deployment values rather than stopping the app.
+    try:
+        from app.telegram.settings import telegram_settings
+
+        telegram_settings.apply()
+        logger.info(
+            "Telegram settings applied",
+            extra={"event": "telegram_settings_applied"},
+        )
+    except Exception as exc:  # pragma: no cover - schema not ready on first boot
+        logger.error(
+            "Telegram settings could not be applied; deployment values are in force",
+            extra={"event": "telegram_settings_failed", "reason": type(exc).__name__},
         )
     logger.info(
         "Starting %s %s in %s mode (live trading disabled)",
@@ -197,6 +214,7 @@ def create_app() -> FastAPI:
 
     application.include_router(routes_system.router)
     application.include_router(routes_settings.router)
+    application.include_router(routes_telegram.router)
     application.include_router(routes_accounts.router)
     application.include_router(routes_auth.router)
     application.include_router(routes_connections.router)

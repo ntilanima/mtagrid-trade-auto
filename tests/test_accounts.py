@@ -483,11 +483,22 @@ def test_api_live_authorisation_is_accepted_but_not_activated(client):
 
 
 def test_api_reports_engine_registration(client):
+    """Creation now registers the engine, and the explicit route stays idempotent.
+
+    The engine record is part of *creating* an account (see
+    ``routes_accounts.create_account``), so a second POST is a 200 that changes
+    nothing rather than the 201 that used to mean "first registration".
+    """
+
     created = _create_via_api(client)
+    assert created["engine_registered_on_create"] is True
+    assert created["engine"] is not None
+    assert created["engine"]["state"] == "STOPPED"
+
     first = client.post(f"/api/accounts/{created['id']}/engine")
     second = client.post(f"/api/accounts/{created['id']}/engine")
 
-    assert first.status_code == 201
+    assert first.status_code == 200
     assert second.status_code == 200
     engine = client.get(f"/api/accounts/{created['id']}/engine").json()
     assert engine["state"] == "STOPPED"
@@ -503,3 +514,26 @@ def test_api_requires_the_key_when_authentication_is_on(client, monkeypatch):
     assert client.get("/api/accounts").status_code == 401
     ok = client.get("/api/accounts", headers={"X-API-Key": "k" * 32})
     assert ok.status_code == 200
+
+
+def test_the_account_list_reports_each_accounts_engine(clean_db):
+    """The registry table and the bring-up checklist both read the *list* payload.
+
+    The list used to omit ``engine`` entirely, so every row read "NO ENGINE" while
+    the engine record existed, and an operator was told to register one they
+    already had. One account with an engine and one without, so a join that
+    silently drops or duplicates rows is caught too.
+    """
+
+    service = _service()
+    with_engine = _demo_account(service, name="with engine")
+    without = _demo_account(service, name="without engine", symbols=["EURUSD"])
+    service.register_engine(with_engine["id"])
+
+    listed = {row["name"]: row for row in service.list_accounts()}
+
+    assert len(listed) == 2
+    assert listed["with engine"]["engine"]["state"] == "STOPPED"
+    assert listed["with engine"]["engine"]["account_id"] == with_engine["id"]
+    assert listed["without engine"]["engine"] is None
+    assert listed["without engine"]["id"] == without["id"]

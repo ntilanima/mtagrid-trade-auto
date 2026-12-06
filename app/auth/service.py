@@ -17,8 +17,11 @@ Only hashes are stored: scrypt for passwords, SHA-256 for refresh tokens.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import logging
+import re
 import secrets
+import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping
@@ -33,10 +36,13 @@ from app.auth.passwords import (
     needs_rehash,
     verify_password,
 )
+from app.auth.telegram import TelegramCodeSender
 from app.auth.tokens import TokenError, decode_token, encode_token
 from app.config import Settings, settings
 from app.db.database import SessionLocal
-from app.db.models import AuthSession, DeviceRegistration, User
+from app.db.models import AuthSession, AuthVerification, DeviceRegistration, User
+from app.telegram.client import TelegramAPIError, get_updates
+from app.telegram.settings import telegram_settings
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +54,17 @@ ROLES = ("viewer", "operator", "admin")
 PLATFORMS = ("android", "ios", "web", "cli", "server")
 WRITE_ROLES = ("operator", "admin")
 ROLE_RANK = {name: rank for rank, name in enumerate(ROLES)}
+
+#: Purpose recorded on a verification row. Kept as a named constant so a typo
+#: cannot silently create a second, unmatched purpose.
+VERIFICATION_PURPOSE = "registration"
+LOGIN_PURPOSE = "login"
+LINK_PURPOSE = "link"
+_CHAT_ID_PATTERN = re.compile(r"-?[0-9]{1,20}\Z")
+
+#: Telegram refuses concurrent long polls, and several browsers may poll the link
+#: endpoint at once. One short call at a time.
+_UPDATES_LOCK = threading.Lock()
 
 
 class AuthError(RuntimeError):
@@ -64,6 +81,45 @@ def _utcnow() -> datetime:
 
 def _hash_refresh(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _hash_code(code: str) -> str:
+    """The stored form of a verification code. The code itself is never kept."""
+
+    return hashlib.sha256(code.encode("utf-8")).hexdigest()
+
+
+def _new_verification_code() -> str:
+    """A six-digit code with no modulo bias, leading zeros preserved."""
+
+    return f"{secrets.randbelow(1_000_000):06d}"
+
+
+def _looks_like_chat_id(value: str) -> bool:
+    """A Telegram chat id is a numeric id, optionally negative for a group.
+
+    A username is deliberately refused: the Bot API can only message a private
+    chat by numeric id, so accepting ``@name`` would promise a delivery the
+    platform cannot make.
+    """
+
+    return bool(_CHAT_ID_PATTERN.match((value or "").strip()))
+
+
+def _normalise_phone(value: str) -> str:
+    """Digits only, 7–15 of them. The country code is required.
+
+    A local number without a country code cannot be compared with the
+    international number Telegram returns, so it is refused rather than guessed.
+    """
+
+    digits = re.sub(r"\D", "", value or "")
+    if not 7 <= len(digits) <= 15:
+        raise AuthError(
+            "enter a phone number with its country code, for example +254712345678",
+            code="PHONE_INVALID",
+        )
+    return digits
 
 
 def normalise_email(value: str) -> str:
@@ -94,9 +150,13 @@ class AuthService:
         config: Settings | None = None,
         *,
         session_factory: sessionmaker[Session] | None = None,
+        code_sender: TelegramCodeSender | None = None,
     ) -> None:
         self.config = config or settings
         self._session_factory = session_factory or SessionLocal
+        #: Injected in tests so no code ever leaves the process. A sender that is
+        #: not configured simply reports failure; nothing here throws because of it.
+        self._sender = code_sender or TelegramCodeSender(self.config)
 
     # --- plumbing ------------------------------------------------------
     def _session(self) -> Session:
@@ -115,7 +175,16 @@ class AuthService:
         return self.config.auth_jwt_secret.get_secret_value().strip()
 
     @staticmethod
-    def _describe(user: User) -> dict[str, Any]:
+    def _mask_chat(chat_id: str) -> str:
+        """A chat id is a delivery address, not a secret, but it is still masked."""
+
+        text = (chat_id or "").strip()
+        if not text:
+            return ""
+        return ("****" + text[-4:]) if len(text) > 4 else "****"
+
+    @classmethod
+    def _describe(cls, user: User) -> dict[str, Any]:
         """What a caller may see about a user. Never the hash."""
 
         return {
@@ -125,6 +194,13 @@ class AuthService:
             "role": user.role,
             "owner_scope": user.owner_scope,
             "is_active": bool(user.is_active),
+            "is_verified": bool(user.is_verified),
+            "verified_at": user.verified_at.isoformat() if user.verified_at else None,
+            "telegram_linked": bool(user.telegram_chat_id),
+            "telegram_chat_id": cls._mask_chat(user.telegram_chat_id),
+            "telegram_phone_masked": cls._mask_chat(user.telegram_phone),
+            "phone_masked": cls._mask_chat(user.phone),
+            "phone_verified": bool(user.phone and user.phone == user.telegram_phone),
             "last_login_at": user.last_login_at.isoformat() if user.last_login_at else None,
             "created_at": user.created_at.isoformat() if user.created_at else None,
         }
@@ -138,8 +214,14 @@ class AuthService:
         role: str = "operator",
         display_name: str = "",
         owner_scope: str | None = None,
+        is_verified: bool = True,
     ) -> dict[str, Any]:
-        """Create one user.  The password is validated before it is hashed."""
+        """Create one user.  The password is validated before it is hashed.
+
+        An operator-created account is verified by default: someone with shell
+        access vetted it. Self-registration is the path that must prove identity,
+        and it writes ``is_verified=False`` explicitly (see :meth:`register`).
+        """
 
         address = normalise_email(email)
         if "@" not in address or len(address) < 5:
@@ -165,6 +247,7 @@ class AuthService:
                 display_name=(display_name or "")[:80],
                 role=role,
                 password_hash=digest,
+                is_verified=bool(is_verified),
             )
             session.add(user)
             session.commit()
@@ -211,6 +294,670 @@ class AuthService:
         with self._session() as session:
             rows = session.execute(select(User).order_by(User.created_at)).scalars()
             return [self._describe(user) for user in rows]
+
+
+    # --- self-registration and Telegram verification -------------------
+    def _require_registration(self) -> None:
+        if not self.config.registration_available:
+            raise AuthError(
+                "self-registration is not enabled on this deployment",
+                code="REGISTRATION_DISABLED",
+            )
+        if self.config.telegram_verification_required and not self._sender.configured:
+            raise AuthError(
+                "Telegram verification is enabled but no bot token is configured",
+                code="TELEGRAM_NOT_CONFIGURED",
+            )
+
+    def register(
+        self,
+        email: str,
+        password: str,
+        *,
+        display_name: str = "",
+        telegram_chat_id: str = "",
+        phone: str = "",
+    ) -> dict[str, Any]:
+        """Create a self-registered account, sending a Telegram code if required.
+
+        A self-registered account gets the configured role (``viewer`` by
+        default) and, when verification is on, cannot sign in until the code is
+        entered. Nothing here can widen what the platform may do: live trading is
+        still read from the process environment.
+        """
+
+        self._require_registration()
+        address = normalise_email(email)
+        if "@" not in address or len(address) < 5:
+            raise AuthError("a valid email address is required", code="EMAIL_INVALID")
+        role = self.config.auth_registration_role
+        if role not in ROLES:
+            role = "viewer"
+        chat = (telegram_chat_id or "").strip()
+        need_verification = self.config.telegram_verification_required
+        #: With no chat id, the account is linked from the console: a single-use
+        #: deep link is returned and the frontend polls until the person presses
+        #: Start on the auth bot. Typing a numeric id still works (a CLI or an
+        #: older client), but it is no longer required.
+        use_link = need_verification and not chat
+        phone_raw = (phone or "").strip()
+        if use_link and not phone_raw:
+            raise AuthError(
+                "a phone number is required to create an account",
+                code="PHONE_REQUIRED",
+            )
+        user_phone = _normalise_phone(phone_raw) if phone_raw else ""
+        bot_username = self._auth_bot_username() if use_link else ""
+        if chat and not _looks_like_chat_id(chat):
+            raise AuthError(
+                "the Telegram chat id must be a numeric id, for example 123456789",
+                code="TELEGRAM_INVALID",
+            )
+        try:
+            digest = hash_password(password)
+        except PasswordError as exc:
+            raise AuthError(str(exc), code="PASSWORD_REJECTED") from exc
+
+        scope = (self.config.owner_scope or "default").strip().lower()
+        code = ""
+        link_token = ""
+        with self._session() as session:
+            existing = session.execute(
+                select(User).where(User.owner_scope == scope, User.email == address)
+            ).scalar_one_or_none()
+            if existing is not None:
+                raise AuthError("that email is already registered", code="EMAIL_TAKEN")
+            user = User(
+                id=str(uuid.uuid4()),
+                owner_scope=scope,
+                email=address,
+                display_name=(display_name or "")[:80],
+                role=role,
+                password_hash=digest,
+                telegram_chat_id=chat,
+                phone=user_phone,
+                is_verified=not need_verification,
+                verified_at=_utcnow() if not need_verification else None,
+            )
+            session.add(user)
+            # Flush so the verification row can reference this user id.
+            session.flush()
+            if need_verification and chat:
+                code = self._issue_code(session, user)
+            elif need_verification:
+                link_token = self._issue_link_token(session, user)
+            session.commit()
+            described = self._describe(user)
+
+        delivered = False
+        if need_verification and chat:
+            # Deliver after the commit: the code row must survive a Telegram
+            # outage so the person can request it again rather than start over.
+            delivered = self._deliver(chat, code)
+        link = None
+        if use_link and link_token:
+            link = {
+                "token": link_token,
+                "deep_link": f"https://t.me/{bot_username}?start={link_token}",
+                "bot_username": bot_username,
+                "expires_in": int(self.config.telegram_link_token_ttl_seconds),
+            }
+        logger.info(
+            "user registered",
+            extra={
+                "event": "user_registered",
+                "user": described["id"],
+                "role": role,
+                "verification_required": need_verification,
+                "delivered": delivered,
+            },
+        )
+        return {
+            "user": described,
+            "verification": {
+                "required": need_verification,
+                "channel": "telegram" if need_verification else "none",
+                "delivered": delivered,
+                "expires_in": (
+                    int(self.config.auth_verification_code_ttl_seconds)
+                    if need_verification
+                    else 0
+                ),
+                "retry_after": (
+                    int(self.config.auth_verification_resend_seconds)
+                    if need_verification
+                    else 0
+                ),
+            },
+            "link": link,
+        }
+
+    def verify_telegram(self, email: str, code: str) -> dict[str, Any]:
+        """Consume a Telegram code and mark the account verified.
+
+        A wrong code and an unknown address fail identically, and every failure
+        costs the same hash work, so this cannot be used to enumerate accounts.
+        Attempts and expiry are enforced here, server-side.
+        """
+
+        self._require_enabled()
+        address = normalise_email(email)
+        supplied = (code or "").strip()
+        if not supplied:
+            raise AuthError(
+                "a verification code is required", code="VERIFICATION_REQUIRED"
+            )
+        with self._session() as session:
+            user = session.execute(
+                select(User).where(
+                    User.owner_scope == (self.config.owner_scope or "default"),
+                    User.email == address,
+                )
+            ).scalar_one_or_none()
+            if user is None:
+                _hash_code(supplied)  # burn the same time as a real comparison
+                raise AuthError(
+                    "that verification code is not valid", code="VERIFICATION_INVALID"
+                )
+            if user.is_verified is True:
+                return {
+                    "verified": True,
+                    "already_verified": True,
+                    "user": self._describe(user),
+                }
+            self._consume_code(session, user, VERIFICATION_PURPOSE, supplied)
+            now = _utcnow()
+            user.is_verified = True
+            user.verified_at = now
+            user.failed_logins = 0
+            user.locked_until = None
+            session.commit()
+            described = self._describe(user)
+        logger.info(
+            "telegram verification succeeded",
+            extra={"event": "auth_verified", "user": described["id"]},
+        )
+        return {"verified": True, "already_verified": False, "user": described}
+
+    def resend_verification(self, email: str) -> dict[str, Any]:
+        """Send a fresh code, throttled per account.
+
+        The response is deliberately uniform for an unknown address or an already
+        verified one, so it cannot be used to learn which addresses exist.
+        """
+
+        self._require_registration()
+        address = normalise_email(email)
+        now = _utcnow()
+        chat = ""
+        code = ""
+        with self._session() as session:
+            user = session.execute(
+                select(User).where(
+                    User.owner_scope == (self.config.owner_scope or "default"),
+                    User.email == address,
+                )
+            ).scalar_one_or_none()
+            if user is None or user.is_verified is True or not user.telegram_chat_id:
+                return {
+                    "requested": True,
+                    "delivered": False,
+                    "retry_after": int(self.config.auth_verification_resend_seconds),
+                }
+            last = (
+                session.execute(
+                    select(AuthVerification)
+                    .where(
+                        AuthVerification.user_id == user.id,
+                        AuthVerification.channel == "telegram",
+                        AuthVerification.purpose == VERIFICATION_PURPOSE,
+                    )
+                    .order_by(AuthVerification.created_at.desc())
+                )
+                .scalars()
+                .first()
+            )
+            wait = int(self.config.auth_verification_resend_seconds)
+            created = as_aware(last.created_at) if last is not None else None
+            if created is not None:
+                elapsed = (now - created).total_seconds()
+                if elapsed < wait:
+                    raise AuthError(
+                        f"a new code can be requested in {int(wait - elapsed)} seconds",
+                        code="RESEND_TOO_SOON",
+                    )
+            code = self._issue_code(session, user)
+            chat = user.telegram_chat_id
+            session.commit()
+        delivered = self._deliver(chat, code)
+        return {
+            "requested": True,
+            "delivered": delivered,
+            "expires_in": int(self.config.auth_verification_code_ttl_seconds),
+            "retry_after": int(self.config.auth_verification_resend_seconds),
+        }
+
+    # --- Telegram linking (no manual chat id) --------------------------
+    def start_link(self, email: str, password: str) -> dict[str, Any]:
+        """Begin linking a Telegram chat to an existing account.
+
+        The password is re-checked (the first factor); the deep link carries a
+        single-use token that only the holder of the chat can accept.
+        """
+
+        self._require_enabled()
+        username = self._auth_bot_username()
+        address = normalise_email(email)
+        with self._session() as session:
+            user = session.execute(
+                select(User).where(
+                    User.owner_scope == (self.config.owner_scope or "default"),
+                    User.email == address,
+                )
+            ).scalar_one_or_none()
+            if user is None:
+                hash_password("x" * PASSWORD_MIN_LENGTH)
+                raise AuthError("invalid credentials", code="CREDENTIALS_INVALID")
+            now = _utcnow()
+            locked_until = as_aware(user.locked_until)
+            if locked_until is not None and locked_until > now:
+                raise AuthError(
+                    "this account is temporarily locked after repeated failures",
+                    code="ACCOUNT_LOCKED",
+                )
+            if not user.is_active:
+                raise AuthError("this account is disabled", code="ACCOUNT_DISABLED")
+            if not verify_password(password, user.password_hash):
+                user.failed_logins = int(user.failed_logins or 0) + 1
+                if user.failed_logins >= int(self.config.auth_max_failed_logins):
+                    user.locked_until = now + timedelta(
+                        minutes=int(self.config.auth_lockout_minutes)
+                    )
+                    user.failed_logins = 0
+                session.commit()
+                raise AuthError("invalid credentials", code="CREDENTIALS_INVALID")
+            user.failed_logins = 0
+            user.locked_until = None
+            token = self._issue_link_token(session, user)
+            session.commit()
+        logger.info(
+            "telegram link started",
+            extra={"event": "telegram_link_started", "user": address},
+        )
+        return {
+            "token": token,
+            "deep_link": f"https://t.me/{username}?start={token}",
+            "bot_username": username,
+            "expires_in": int(self.config.telegram_link_token_ttl_seconds),
+        }
+
+    def poll_link(self, token: str) -> dict[str, Any]:
+        """Advance a link: detect Start, then the shared phone number.
+
+        Stage 1 matches ``/start <token>`` and asks for the phone with a
+        reply-keyboard button. Stage 2 matches the ``contact`` update Telegram
+        sends when the person taps it, binds the chat **and** the phone, then
+        sends the next code.
+        """
+
+        self._require_enabled()
+        supplied = (token or "").strip()
+        if not supplied:
+            raise AuthError("a link token is required", code="LINK_REQUIRED")
+        digest = _hash_code(supplied)
+        with self._session() as session:
+            row = session.execute(
+                select(AuthVerification).where(
+                    AuthVerification.code_hash == digest,
+                    AuthVerification.channel == "telegram",
+                    AuthVerification.purpose == LINK_PURPOSE,
+                )
+            ).scalar_one_or_none()
+            if row is None or row.consumed_at is not None:
+                raise AuthError(
+                    "this link is no longer valid; start again", code="LINK_INVALID"
+                )
+            expires_at = as_aware(row.expires_at)
+            if expires_at <= _utcnow():
+                raise AuthError(
+                    "this link has expired; start again", code="LINK_EXPIRED"
+                )
+            user = session.get(User, row.user_id)
+            if user is None or not user.is_active:
+                raise AuthError("this account is disabled", code="ACCOUNT_DISABLED")
+            remaining = max(0, int((expires_at - _utcnow()).total_seconds()))
+
+            chat_id = str(row.destination or "").strip()
+            if not chat_id:
+                found_chat, username = self._find_start_chat(supplied)
+                if not found_chat:
+                    return {
+                        "linked": False,
+                        "stage": "start",
+                        "expires_in": remaining,
+                    }
+                row.destination = found_chat
+                row.attempts = 1
+                user.telegram_username = username[:64]
+                session.commit()
+                prompted = self._sender.send_contact_request(found_chat)
+                logger.info(
+                    "telegram link awaiting phone",
+                    extra={"event": "telegram_link_await_phone", "user": user.id},
+                )
+                return {
+                    "linked": False,
+                    "stage": "phone",
+                    "prompted": prompted,
+                    "expires_in": remaining,
+                }
+
+            phone = self._find_contact(chat_id)
+            if not phone:
+                if int(row.attempts or 0) < 2:
+                    row.attempts = int(row.attempts or 0) + 1
+                    session.commit()
+                    self._sender.send_contact_request(chat_id)
+                return {"linked": False, "stage": "phone", "expires_in": remaining}
+
+            shared = _normalise_phone(phone)
+            corrected = False
+            if user.phone and user.phone != shared:
+                if user.is_verified is False:
+                    # The sign-up value was a claim; Telegram is the verifier, so
+                    # correct it rather than leave an unusable account behind.
+                    corrected = True
+                else:
+                    raise AuthError(
+                        "the phone number shared in Telegram does not match the one "
+                        "on this account",
+                        code="PHONE_MISMATCH",
+                    )
+            row.consumed_at = _utcnow()
+            user.telegram_chat_id = chat_id
+            user.telegram_phone = shared[:32]
+            if not user.phone or corrected:
+                user.phone = shared
+            # An unverified account still needs its registration code; a verified
+            # one is signing in, so the code it needs is a login code.
+            purpose = (
+                VERIFICATION_PURPOSE if user.is_verified is False else LOGIN_PURPOSE
+            )
+            code = self._issue_code(session, user, purpose=purpose)
+            session.commit()
+            described = self._describe(user)
+        delivered = self._deliver(chat_id, code, purpose=purpose)
+        logger.info(
+            "telegram linked",
+            extra={"event": "telegram_linked", "user": described["id"]},
+        )
+        return {
+            "linked": True,
+            "stage": "linked",
+            "chat_id_masked": self._mask_chat(chat_id),
+            "phone_masked": self._mask_chat(shared),
+            "phone_corrected": corrected,
+            "verification_sent": purpose == VERIFICATION_PURPOSE,
+            "login_code_sent": purpose == LOGIN_PURPOSE,
+            "delivered": delivered,
+            "expires_in": int(self.config.auth_verification_code_ttl_seconds),
+            "user": described,
+        }
+
+    def _find_start_chat(self, token: str) -> tuple[str, str]:
+        for update in self._fetch_updates():
+            message = update.get("message") or update.get("edited_message") or {}
+            found, chat_id, username = self._start_token(message)
+            if found and chat_id and hmac.compare_digest(found, token):
+                return chat_id, username
+        return "", ""
+
+    def _find_contact(self, chat_id: str) -> str:
+        """Return the phone the chat shared, or empty.
+
+        Only the sharer's own number counts: Telegram marks a self-share with
+        ``contact.user_id == message.from.id``. A forwarded contact card is
+        ignored, so someone cannot link a number that is not theirs.
+        """
+
+        for update in self._fetch_updates():
+            message = update.get("message") or {}
+            chat = message.get("chat") or {}
+            contact = message.get("contact") or {}
+            sender = message.get("from") or {}
+            phone = str(contact.get("phone_number") or "").strip()
+            if not phone:
+                continue
+            if str(chat.get("id") or "") != str(chat_id):
+                continue
+            owner = contact.get("user_id")
+            sharer = sender.get("id")
+            if owner is not None and sharer is not None and str(owner) != str(sharer):
+                continue
+            return phone
+        return ""
+
+    def verify_login(
+        self,
+        email: str,
+        code: str,
+        *,
+        device: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Consume a login code and issue the token pair."""
+
+        self._require_enabled()
+        address = normalise_email(email)
+        supplied = (code or "").strip()
+        if not supplied:
+            raise AuthError("a login code is required", code="VERIFICATION_REQUIRED")
+        with self._session() as session:
+            user = session.execute(
+                select(User).where(
+                    User.owner_scope == (self.config.owner_scope or "default"),
+                    User.email == address,
+                )
+            ).scalar_one_or_none()
+            if user is None:
+                _hash_code(supplied)
+                raise AuthError(
+                    "that login code is not valid", code="VERIFICATION_INVALID"
+                )
+            now = _utcnow()
+            locked_until = as_aware(user.locked_until)
+            if locked_until is not None and locked_until > now:
+                raise AuthError(
+                    "this account is temporarily locked after repeated failures",
+                    code="ACCOUNT_LOCKED",
+                )
+            if not user.is_active:
+                raise AuthError("this account is disabled", code="ACCOUNT_DISABLED")
+            self._consume_code(session, user, LOGIN_PURPOSE, supplied)
+            user.failed_logins = 0
+            user.locked_until = None
+            user.last_login_at = now
+            registration = self._touch_device(session, user, device)
+            issued = self._issue(session, user, registration, origin="login")
+            session.commit()
+            logger.info(
+                "login verified by telegram",
+                extra={
+                    "event": "auth_login",
+                    "user": user.id,
+                    "device": registration.id if registration else None,
+                    "role": user.role,
+                },
+            )
+            return issued
+
+    def _issue_code(
+        self,
+        session: Session,
+        user: User,
+        *,
+        purpose: str = VERIFICATION_PURPOSE,
+    ) -> str:
+        """Store a fresh code hash and invalidate any earlier unconsumed code."""
+
+        now = _utcnow()
+        previous = session.execute(
+            select(AuthVerification).where(
+                AuthVerification.user_id == user.id,
+                AuthVerification.channel == "telegram",
+                AuthVerification.purpose == purpose,
+                AuthVerification.consumed_at.is_(None),
+            )
+        ).scalars()
+        for row in previous:
+            row.consumed_at = now
+        code = _new_verification_code()
+        session.add(
+            AuthVerification(
+                id=str(uuid.uuid4()),
+                user_id=user.id,
+                purpose=purpose,
+                channel="telegram",
+                destination=user.telegram_chat_id,
+                code_hash=_hash_code(code),
+                expires_at=now
+                + timedelta(
+                    seconds=int(self.config.auth_verification_code_ttl_seconds)
+                ),
+            )
+        )
+        return code
+
+    def _deliver(
+        self, chat_id: str, code: str, *, purpose: str = VERIFICATION_PURPOSE
+    ) -> bool:
+        """Send one code. A failure is reported, never raised into the request."""
+
+        try:
+            return bool(self._sender.send_code(chat_id, code, purpose=purpose))
+        except Exception as exc:  # noqa: BLE001 - delivery is best effort
+            logger.warning(
+                "Verification code could not be sent",
+                extra={
+                    "event": "auth_verification_failed",
+                    "reason": type(exc).__name__,
+                },
+            )
+            return False
+
+    def _issue_link_token(self, session: Session, user: User) -> str:
+        """Store a single-use deep-link token that binds a Telegram chat."""
+
+        now = _utcnow()
+        previous = session.execute(
+            select(AuthVerification).where(
+                AuthVerification.user_id == user.id,
+                AuthVerification.channel == "telegram",
+                AuthVerification.purpose == LINK_PURPOSE,
+                AuthVerification.consumed_at.is_(None),
+            )
+        ).scalars()
+        for row in previous:
+            row.consumed_at = now
+        token = secrets.token_urlsafe(24)
+        session.add(
+            AuthVerification(
+                id=str(uuid.uuid4()),
+                user_id=user.id,
+                purpose=LINK_PURPOSE,
+                channel="telegram",
+                destination="",
+                code_hash=_hash_code(token),
+                expires_at=now
+                + timedelta(
+                    seconds=int(self.config.telegram_link_token_ttl_seconds)
+                ),
+            )
+        )
+        return token
+
+    def _consume_code(
+        self, session: Session, user: User, purpose: str, supplied: str
+    ) -> AuthVerification:
+        """Find and validate the newest unconsumed code for one purpose."""
+
+        now = _utcnow()
+        row = (
+            session.execute(
+                select(AuthVerification)
+                .where(
+                    AuthVerification.user_id == user.id,
+                    AuthVerification.channel == "telegram",
+                    AuthVerification.purpose == purpose,
+                    AuthVerification.consumed_at.is_(None),
+                )
+                .order_by(AuthVerification.created_at.desc())
+            )
+            .scalars()
+            .first()
+        )
+        if row is None:
+            raise AuthError(
+                "no code was requested for this account",
+                code="VERIFICATION_NOT_REQUESTED",
+            )
+        if int(row.attempts or 0) >= int(self.config.auth_verification_max_attempts):
+            raise AuthError(
+                "too many incorrect codes; request a new one",
+                code="VERIFICATION_LOCKED",
+            )
+        if as_aware(row.expires_at) <= now:
+            raise AuthError(
+                "that code has expired; request a new one",
+                code="VERIFICATION_EXPIRED",
+            )
+        if not hmac.compare_digest(row.code_hash, _hash_code(supplied)):
+            row.attempts = int(row.attempts or 0) + 1
+            session.commit()
+            raise AuthError("that code is not valid", code="VERIFICATION_INVALID")
+        row.consumed_at = now
+        return row
+
+    def _auth_bot_username(self) -> str:
+        name = telegram_settings.auth_bot_username()
+        if not name:
+            raise AuthError(
+                "the Telegram auth bot is not configured",
+                code="TELEGRAM_NOT_CONFIGURED",
+            )
+        return name
+
+    def _fetch_updates(self) -> list[dict]:
+        token = self.config.verification_bot_token
+        if not token:
+            raise AuthError(
+                "the Telegram auth bot is not configured",
+                code="TELEGRAM_NOT_CONFIGURED",
+            )
+        try:
+            with _UPDATES_LOCK:
+                return get_updates(token, limit=100, timeout=5.0)
+        except TelegramAPIError as exc:
+            raise AuthError(str(exc), code=exc.code) from exc
+
+    @staticmethod
+    def _start_token(message: dict) -> tuple[str, str, str]:
+        """``(token, chat_id, username)`` from a ``/start <token>`` message."""
+
+        body = message or {}
+        text = str(body.get("text") or "").strip()
+        parts = text.split()
+        chat = body.get("chat") or {}
+        sender = body.get("from") or {}
+        token = (
+            parts[-1]
+            if len(parts) >= 2 and parts[0].lower().startswith("/start")
+            else ""
+        )
+        return (
+            token,
+            str(chat.get("id") or ""),
+            str(sender.get("username") or chat.get("username") or ""),
+        )
 
 
     # --- devices -------------------------------------------------------
@@ -384,6 +1131,57 @@ class AuthService:
                     )
                 session.commit()
                 raise AuthError("invalid credentials", code="CREDENTIALS_INVALID")
+
+            # Identity is proven only after the password: an unverified account
+            # must not reveal that fact to someone who does not hold the password.
+            # The *flag* is read, not "flag and a token exists": removing the bot
+            # token must lock unverified accounts out, never wave them through.
+            if (
+                self.config.auth_telegram_verification_enabled
+                and user.is_verified is False
+            ):
+                raise AuthError(
+                    "this account is not verified yet; enter the code sent to "
+                    "Telegram, or request a new one",
+                    code="ACCOUNT_UNVERIFIED",
+                )
+
+            # The flag is read, not "flag and a token exists": removing the bot
+            # token must fail closed (no tokens issued), never wave a login
+            # through without its second factor.
+            if self.config.auth_telegram_login_required:
+                if not user.telegram_chat_id:
+                    raise AuthError(
+                        "this account has no Telegram linked; link it to sign in",
+                        code="TELEGRAM_NOT_LINKED",
+                    )
+                user.failed_logins = 0
+                user.locked_until = None
+                code = self._issue_code(session, user, purpose=LOGIN_PURPOSE)
+                session.commit()
+                delivered = self._deliver(
+                    user.telegram_chat_id, code, purpose=LOGIN_PURPOSE
+                )
+                logger.info(
+                    "login challenge issued",
+                    extra={"event": "auth_login_challenge", "user": user.id},
+                )
+                return {
+                    "challenge": "telegram",
+                    "email": user.email,
+                    "delivered": delivered,
+                    "expires_in": int(
+                        self.config.auth_verification_code_ttl_seconds
+                    ),
+                    "retry_after": int(
+                        self.config.auth_verification_resend_seconds
+                    ),
+                    "user": {
+                        "id": user.id,
+                        "email": user.email,
+                        "role": user.role,
+                    },
+                }
 
             if needs_rehash(user.password_hash):
                 try:

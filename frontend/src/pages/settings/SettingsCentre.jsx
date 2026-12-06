@@ -6,13 +6,14 @@
  * configuration registry, trading mode, security and audit). Nothing here can
  * enable execution, and every save is validated and audited server-side.
  */
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { RefreshCw, ShieldCheck } from 'lucide-react';
 import { Badge, Button, Callout, Card, ConfirmDialog, ErrorNote, Loading, SectionHeader } from '../../components/ui.jsx';
 import SectionForm from './SectionForm.jsx';
 import AccountRegistryPanel from './AccountRegistryPanel.jsx';
 import ConfigRegistryPanel from './ConfigRegistryPanel.jsx';
 import { AccountsPanel, BrokersPanel, SecurityPanel, TradingModePanel } from './panels.jsx';
+import TelegramPanel from './TelegramPanel.jsx';
 import { endpoints } from '../../lib/api.js';
 import { useApi } from '../../lib/hooks.js';
 import { relativeAge, timestamp } from '../../lib/format.js';
@@ -34,14 +35,31 @@ const TABS = [
   { id: 'sessions', label: 'Trading sessions', kind: 'section', section: 'sessions' },
   { id: 'execution', label: 'Execution permissions', kind: 'section', section: 'restrictions' },
   { id: 'notifications', label: 'Notifications', kind: 'section', section: 'notifications' },
+  { id: 'telegram', label: 'Telegram', kind: 'panel' },
   { id: 'security', label: 'Security & audit', kind: 'panel' },
 ];
 
-export default function SettingsCentre({ status, meta, notify, navigate, onDirtyChange }) {
+export default function SettingsCentre({ status, meta, notify, navigate, onDirtyChange, focus }) {
   const settings = useApi(() => endpoints.settings(), []);
-  const [tab, setTab] = useState('general');
+  //: Cross-page handoff. "Configure strategy parameters" and "Add an account"
+  //: used to land on *General* regardless, because the tab was local state with
+  //: no way in — so every instruction that named a tab was one click wrong.
+  const requestedTab = TABS.some((item) => item.id === focus?.tab) ? focus.tab : null;
+  const [tab, setTab] = useState(requestedTab || 'general');
   const [pendingTab, setPendingTab] = useState(null);
   const [dirty, setDirty] = useState(false);
+
+  //: A later handoff (the settings page stays mounted while the operator works)
+  //: is honoured the same way a click is: unsaved changes still ask first.
+  useEffect(() => {
+    if (!requestedTab || requestedTab === tab) return;
+    if (dirty) {
+      setPendingTab(requestedTab);
+      return;
+    }
+    setTab(requestedTab);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [requestedTab, dirty]);
 
   const document = settings.data;
   const active = TABS.find((item) => item.id === tab) || TABS[0];
@@ -153,6 +171,8 @@ export default function SettingsCentre({ status, meta, notify, navigate, onDirty
           <ConfigRegistryPanel notify={notify} />
         ) : active.id === 'trading-mode' ? (
           <TradingModePanel document={document} status={status} navigate={navigate} />
+        ) : active.id === 'telegram' ? (
+          <TelegramPanel notify={notify} />
         ) : (
           <SecurityPanel document={document} notify={notify} />
         )
