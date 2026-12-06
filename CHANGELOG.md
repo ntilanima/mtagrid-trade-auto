@@ -5,6 +5,385 @@ where something is unproven it says so.
 
 ---
 
+## [Unreleased] — The MT5 transport can be changed from the console (admin only)
+
+Decision **B** from the transport discussion, implemented: a host-level switch,
+not a per-account one. `Settings → MT5 transport` reads `MT5_BRIDGE_URL` /
+`MT5_BRIDGE_TOKEN` and can change them — as a **process** setting, so the answer is
+always `restart_required`, and nothing pretends otherwise.
+
+### Added
+* **`app/deployment/env_file.py`** — the one env-file writer in the repository:
+  parse, writability check, timestamped backup, write-then-`os.replace`, mode
+  `0600`, "unchanged means no write". `scripts/declare_live_transport.py` now
+  delegates to it, so a change from a shell and a change from the console cannot
+  diverge.
+* **`app/deployment/mt5_transport.py`** — validation and the decision:
+  * URL must be `http(s)` with a host, no credentials/query/fragment; plain `http`
+    only to loopback or a private address (a bearer token on the public wire is
+    refused);
+  * token ≥ 16 characters; a URL without a token is half a transport;
+  * setting a URL also writes `MT5_SIMULATED=false` — otherwise the legacy adapter
+    would keep using the simulator while the console claimed a gateway;
+  * `clear` removes the transport and says every MT5 session will refuse with
+    `MT5_GATEWAY_NOT_CONFIGURED` until one is set again.
+* **`GET`/`POST /api/deployment/mt5-transport`** — posture and change:
+  * `GET` reports **in effect** vs **in file** and `restart_pending`, the env file
+    path and whether this process can write it, plus a token **fingerprint**;
+  * `POST` defaults to a **check** (`apply: false`) that writes nothing; `apply:
+    true` writes with a backup and returns `restart_required: true`;
+  * **admin only**: the API key counts as admin; a user token needs the `admin`
+    role. An `operator` is refused with `ADMIN_REQUIRED` — the transport decides
+    the endpoint every order is sent to;
+  * audited both ways (`settings_audit`, `source: deployment-api`), including
+    refusals, with no token in the row.
+* **`DEPLOYMENT_ENV_FILE`** setting (default `.env`) naming the file a restart
+  actually reads.
+* **`Settings → MT5 transport`** console tab: effective vs file, restart-pending
+  badge, check/apply/clear, blockers and notes, backup path, and — when the file is
+  not writable (the production compose is `read_only: true` with the env injected)
+  — the handler says so and shows the host CLI instead of a dead button.
+* The account card no longer claims "Read through the Windows gateway": it names
+  `MT5_BRIDGE_URL` and leaves the implementation to the deployment (Article 4).
+
+### Verified
+* `tests/test_mt5_transport_api.py` (18): posture without the token and with
+  `restart_pending`; check writes nothing; apply writes URL/token/`MT5_SIMULATED`
+  with a timestamped backup and mode `0600`; idempotent re-apply; `clear`; seven
+  refusal cases each leaving the file byte-identical; an unwritable path refused
+  with its reason; operator → `ADMIN_REQUIRED`; viewer → refused by the
+  middleware; admin and API key allowed; the audit row carries no token.
+* `tests/test_declare_live_transport.py` still green against the shared writer.
+* `tests/test_deployment.py` — the old invariant ("the deployment API has no
+  controls") became "exactly one route writes, and it is the transport switch".
+  The assertion changed with the decision, not around it; readiness and info stay
+  read-only, and a second writing route now has to be deliberate.
+* Frontend build green (`vite build`), with the new tab wired to working endpoints.
+* `python -m pytest tests` — 1,595 tests, exit 0.
+* On this deployment: `GET /api/deployment/mt5-transport` returns
+  `transport: unconfigured`, `env_file: .env`, `writable: true`, no token, and
+  `restart_pending: false` — the honest state, since no bridge is configured here.
+
+### Not done, on purpose
+* **No hot switch.** Mutating the running `Settings` was rejected: clients cache
+  base URLs, a mid-flight change splits the fleet, and a restart would silently
+  revert it — the worst of the three.
+* **No per-account transport** (decision D3 stays deferred): one URL, deployment-wide.
+* **Nothing here can enable live trading.** It changes where an order would go, not
+  whether one may exist.
+
+---
+
+## [Unreleased] — The provider MT5 bridge: implemented against a sealed provider seam
+
+The third MT5 transport from `docs/MT5_PROVIDER_PLAN.md` now exists as code, with
+all six decisions taken as recommended. It implements **the same HTTP contract** as
+the Windows gateway, so the application, its engines and its verifier are
+unchanged: switching transport is a change of `MT5_BRIDGE_URL`.
+
+### Added
+* **`bridge/mt5_provider/`** — the service:
+  * `settings.py`: token required at start-up (16+ chars), `MT5_PROVIDER_ALLOW_LIVE`
+    default **false**, and a combination that is **refused**: `ALLOW_LIVE=true`
+    while `SIMULATED=true`. A simulator cannot carry real money, so it may not
+    look like it can.
+  * `provider.py`: the `ProviderClient` protocol plus `SimulatedProvider` — a
+    deterministic contract exerciser (fixed quotes, arithmetic fills, closed bars
+    only, `None` for an unpublished commission). No network, no credentials.
+  * `service.py`: the gateway semantics — identity fixed per session, environment
+    verified **in both directions and on every read**, the **two-key** live rule,
+    volume/step/stop/pending validation from the provider's own specs,
+    idempotency by `client_order_id`, `ORDER_OUTCOME_UNKNOWN` on a submit timeout,
+    and a TTL reaper.
+  * `app.py`: the contract surface (`/livez`, `/health`, `/accounts/...` including
+    order/modify/close/cancel/reconcile/order_result), bearer auth in constant
+    time, 401 for anonymous callers, no OpenAPI, `{code, detail}` refusals.
+* **`deploy/systemd/mtaagrid-mt5-provider.service`** and
+  **`bridge/.env.provider.example`** — unprivileged, loopback, no durable state.
+* **`docs/MT5_PROVIDER.md`** — what runs, what `GET /health` discloses, what a real
+  vendor client must implement, and the limitations.
+
+### The six decisions, as built
+| | Decision | How it appears in the code |
+| --- | --- | --- |
+| D1 | custody accepted with controls | `MT5_PROVIDER_CUSTODY` is reported by `/health`; the simulator states it holds nothing |
+| D2 | provider **bridge**, not in-app backend | a separate service; the app is untouched (R12 test) |
+| D3 | no mixed fleets in v1 | one `MT5_BRIDGE_URL`; documented as a limitation, not half-built |
+| D4 | provider region nearest the broker | operator setting; the service is region-agnostic |
+| D5 | custody disclosed, not implied | `transport`, `provider`, `custody`, `simulated` in `/health`; the verifier prints them |
+| D6 | outage stops, never retries | `ProviderError` → error status; a submit timeout is `ORDER_OUTCOME_UNKNOWN` |
+
+### Fixed — a defect the contract harness found
+* **Every pending MT5 order read as "none".** `MT5AccountAdapter.pending_orders()`
+  read `price`/`volume`, while the gateway publishes
+  `price_open`/`volume_current`; the parser now accepts both. An empty list is the
+  one answer that cannot be told apart from "there are no orders"
+  (`test_pending_orders_parse_the_gateway_shape_as_well_as_the_legacy_one`).
+* The provider bridge's `orders()` now mirrors the gateway shape exactly
+  (`type` as a word, `type_code` as the number, `side` as a word), which is what
+  made the mismatch visible.
+
+### Refined — the verifier, without weakening it
+`scripts/verify_mt5_gateway.py` now accepts the provider bridge's service name,
+and its `--require-terminal` check is satisfied by `transport_available` when a
+provider is answering. Against the **simulator** the detail reads
+“a provider transport is reachable (SIMULATED — not a broker)”, so a simulated
+bridge is never presented as a broker. `/health` also gained `transport`,
+`provider`, `custody` and `simulated` in the report.
+
+### Verified
+* `tests/test_mt5_provider_service.py` (25): the money rules — environment both
+  ways, two keys, validation, idempotency, unknown outcome, outage, history nulls,
+  custody disclosure.
+* `tests/test_mt5_provider_contract.py` (8): the **application's own**
+  `MT5GatewayClient` + `MT5AccountAdapter` against a live provider bridge on a
+  socket — connect, specs, quotes, candles, market order, replay, modify, close,
+  pending order, cancel, history, and `probe()` READY.
+* `tests/test_mt5_account_adapter.py` +1 regression for the pending-order shapes.
+* `python -m pytest tests` — 1,577 tests, exit 0.
+* End-to-end on Linux: the service ran from `bridge/.env.provider.example`, and
+  `scripts/verify_mt5_gateway.py --require-terminal` returned
+  `READY` with `livez: HTTP 200 (mt5-provider)`,
+  `auth_required: HTTP 401 without a token`, and
+  `terminal: a provider transport is reachable (SIMULATED — not a broker)`.
+
+### Not verified, and stated as such
+* **No vendor client is integrated.** With `MT5_PROVIDER_SIMULATED=false` and no
+  client, the service refuses to start; there is no silent fallback to the
+  simulator.
+* No real demo account has traded through this transport, so Article 4.5 is not
+  satisfied for a vendor — the harness proves the contract, not a broker.
+
+### Rollback
+Point `MT5_BRIDGE_URL` back at the Windows gateway, or stop the service. No
+migration, no schema change, no durable state, no credential at rest.
+
+---
+
+## [Unreleased] — Scoped, not built: a third-party managed MT5 provider transport
+
+**Nothing in this entry is implemented.** It records a scope, the decisions it
+needs from the operator, and the tests that would have to exist before a line of
+it could touch money. The document is `docs/MT5_PROVIDER_PLAN.md`.
+
+### What was scoped
+A third MT5 transport: a provider-hosted terminal (MetaApi-class) reached over
+HTTPS/WebSocket, instead of a Windows gateway you operate. The plan establishes
+that the application already defines the whole contract
+(`app/broker/mt5_gateway.py`), so the adapter is a **drop-in `MT5_BRIDGE_URL`**
+and the app, its ten-condition conjunction, its per-account authorisation, its
+ledger and `scripts/verify_mt5_gateway.py` stay unchanged.
+
+### The five things the scope pins down
+* **Shape A over B.** A provider-facing bridge (new service implementing the
+  existing HTTP contract) rather than an in-app backend: the money path is
+  untouched, and the same verifier proves it. Shape B is rejected for phase 1.
+* **Custody is a decision, not a detail (D1).** A provider necessarily stores the
+  MT5 password; today no third party does. `docs/SECURITY_MODEL.md` must name the
+  sub-processor and the controls, or the plan stops.
+* **Twelve hard requirements (R1–R12)**, each mapped to an existing rule and a
+  test. R1 — an explicit, trustworthy demo/live classification — is the viability
+  gate: without it the environment cannot be verified and Article 4.4 forbids
+  pretending otherwise.
+* **Six decisions (D1–D6)**, including mixed fleets, which would require
+  threading the already-stored-but-unused `broker_connections.gateway_url` into
+  the factory — a money-path change, hence a separate decision.
+* **Kill criteria and a vendor questionnaire.** No idempotency key, no symbol
+  specifications, or a vague environment answer ends the project; the Windows
+  gateway stays.
+
+### Phases and estimate
+P0 vendor spike (1–2 d, outside this repo) → P1 contract fake + harness (3–5 d) →
+P2 provider bridge (5–8 d) → P3 demo evidence (3–5 d) → P4 live enablement
+(2–3 d). **3–4 weeks** of one developer's focused time; nothing touches money
+before P4.
+
+### Not verified, and stated as such
+No provider account was created, no vendor API was contacted, and no provider
+specifics are asserted in the plan — vendor selection is P0 precisely because
+those answers are unknown.
+
+---
+
+## [Unreleased] — A managed cloud bridge for MT5, with no new credential custody
+
+**What this is.** The gateway in `bridge/mt5_bridge/` can now be provisioned and
+proven on a cloud Windows instance you control. The Ubuntu application is
+unchanged (it still speaks `MT5_BRIDGE_URL` + bearer token), and **no third party
+ever holds an MT5 password**: the gateway keeps one child process per account and
+stores no credential at rest.
+
+**What this is not.** A Linux/Wine container dressed up as a supported transport.
+`MetaTrader5` is Windows-only; Wine is unverified, unsupported by MetaQuotes, and
+shipping it as supported would break Article 4.4/4.5. The runbook says so in its
+first section and offers the verifier for anyone who wants to experiment.
+
+### Added
+* **`bridge/mt5_bridge/provision.py`** — the decisions an installer must not get
+  wrong, in Python and unit-tested on Linux:
+  * a 48-character bearer token is generated, and the **report never carries it**
+    (`--json` includes only its length and a 12-character fingerprint);
+  * `MT5_BRIDGE_ALLOW_LIVE=true` is written only with **both** `--allow-live` and
+    `--confirm-live` (`LIVE_CONFIRMATION_REQUIRED` otherwise);
+  * `--apply` is idempotent: an existing token is reused unless `--rotate-token`,
+    written `0600` where POSIX modes exist, write-then-replace so a crash cannot
+    leave a half-secret;
+  * `MT5_TERMINAL_PATH` must live under `MT5_BRIDGE_TERMINAL_ROOT`; the symbol
+    suffix must include its separator; a non-loopback bind without a declared TLS
+    proxy (or an empty server allow-list) is called out in `notes`;
+  * account credentials are deliberately **not** written: a cloud gateway is
+    multi-account and the secrets stay in the Ubuntu registry.
+* **`scripts/verify_mt5_gateway.py`** — read-only remote verification of a bridge
+  from the Ubuntu host: `transport` (TLS or loopback), `livez`, **`auth_required`
+  (an order surface must answer 401 without a token)**, `health`, `sessions`, and
+  optional `terminal`. Exit `0` ready · `1` a check failed · `2` not configured;
+  it prints no token and starts no session.
+* **`deploy/cloud-bridge/`** — `README.md` (instance sizing, network rules first,
+  the terminal's interactive-session requirement, Caddy/tunnel TLS, provisioning,
+  logon task, token rotation, upgrades, rollback, what is and is not verified) and
+  `provision.ps1`, a `-WhatIf`-capable wrapper that delegates every security
+  decision to the provisioner and only does Windows plumbing (venv, `icacls`,
+  firewall limited to the Ubuntu IP, `schtasks`).
+* `docs/MT5_BRIDGE.md` — a "Hosting the bridge in the cloud" section pointing at
+  the runbook.
+
+### Fixed during this work
+* **The report described a token that was never written.** On the generating
+  path, `plan()` and `render_env()` each resolved an empty token, so the printed
+  fingerprint belonged to a different secret than the file contained. Found by
+  running the CLI end-to-end, fixed by resolving once in `write_env`, and pinned
+  by `test_the_written_file_matches_the_token_the_report_described`.
+* A wildcard bind (`0.0.0.0`) produced `http://0.0.0.0:8765` as the client URL —
+  not a dialable address. It now yields a `<bridge-host>` placeholder with a note,
+  and `test_a_wildcard_bind_does_not_become_a_client_url` holds it.
+
+### Verified
+* `tests/test_mt5_bridge_provision.py` (20): token generation and non-disclosure,
+  the two-key live switch, idempotent reuse and explicit rotation, `0600`, dry
+  run, terminal-root and suffix validation, the wildcard-bind placeholder, the
+  CLI's check/apply/refuse paths — and the rendered file loaded back through the
+  **real** `BridgeSettings`, so an env-var typo fails on Linux rather than on the
+  cloud host.
+* `tests/test_verify_mt5_gateway.py` (9): the **real** bridge app served on a
+  loopback socket, the wrong-token path (`UNAUTHORIZED`), `--require-terminal`
+  (`TERMINAL_UNAVAILABLE`), `--expect-tls` (`TLS_REQUIRED`), an unreachable host,
+  the unconfigured case (exit 2), and a deliberately unauthenticated app caught as
+  `BRIDGE_UNAUTHENTICATED`.
+* On this deployment: `scripts/verify_mt5_gateway.py` reports
+  `MT5_GATEWAY_NOT_CONFIGURED` and exits 2 — which is the truth, since no gateway
+  is configured here.
+* `python -m pytest tests` — 1,543 tests, exit 0.
+* End-to-end on Linux: the bridge served a generated `.env.bridge` on a loopback
+  socket; the verifier returned `READY` (`auth_required: HTTP 401 without a
+  token`), and `--require-terminal` returned `NOT READY (TERMINAL_UNAVAILABLE)` on
+  a host without `MetaTrader5` — the same answer a freshly provisioned cloud VM
+  gives before the terminal is installed.
+
+### Not verified, and stated as such
+* No cloud VM was created for this work, and `provision.ps1` has not been run on
+  Windows in CI. The README marks §1–§6 as the authoritative path and the wrapper
+  as convenience; each step ends in a check the operator can see.
+* A real MT5 login through a cloud gateway remains the Article 4.5 evidence step
+  (`scripts/verify_mt5_account.py --account <uuid>` against a demo account).
+
+### Rollback
+Revert this commit series. Nothing here is a migration, a schema change or a
+change to the money path: the provisioner writes a config file that did not exist
+before, and the verifier only issues GETs.
+
+---
+
+## [Unreleased] — AM-3: the engine factory wires **live**, and readiness can no longer pretend
+
+**The defect.** AM-1/AM-2 made live trading *representable* and every adapter
+environment-aware, but the per-account engine factory still carried
+``if mode == "demo"``. A live account could therefore satisfy all ten Article 1
+conditions, report ``ready: true``, start an engine — and record every signal
+instead of placing an order, because no adapter had been built for it. Verified
+before the fix with a probe of ``build_worker``:
+
+```
+MODE live worker.mode live adapter None execution None submits False
+```
+
+The tests that were supposed to catch it asserted
+``worker("live").submits_to_broker is True`` with an adapter injected **by hand**
+(`tests/test_live_enablement.py`), which cannot see the factory.
+
+### Fixed
+* **`app/engines/wiring.py` (new).** One list — ``BROKER_MODES = ("demo",
+  "live")`` — and one report, :func:`engine_wiring`, read by the engine factory,
+  the worker and both readiness reports. ``paper`` and ``disabled`` are not in
+  it: they never submit, and the readiness report now says so instead of showing
+  every broker gate green.
+* **`app/engines/factory.py` — `build_worker`** builds the per-account adapter and
+  the execution engine for ``demo`` **and** ``live``. The refusal for a live
+  account (`LIVE_ACCOUNT_LOCKED` from the conjunction,
+  `LIVE_ACCOUNT_NOT_AUTHORISED` from the account record) is raised by
+  `_execution_adapter`; the factory now reaches that gate instead of skipping it.
+* **`app/engines/worker.py` — `submits_to_broker`** reads the same tuple, so the
+  factory and the worker cannot drift apart again.
+* **Readiness reports gained an `engine_wiring` gate** (`app/broker/
+  ctrader_account_execution.py`, `app/broker/mt5_account.py`). A paper account is
+  no longer reported ``ready`` — it cannot place an order, and the gate names the
+  mode. The console renders gates generically, so no frontend change was needed.
+* **Stale copy removed.** The cTrader readiness note said “this build never
+  activates live trading”, which AM-1 made false (Article 4 in both directions).
+* **MT5 gateway gap is named, not generic.** `MT5GatewayClient.__init__` now
+  raises `MT5_GATEWAY_NOT_CONFIGURED` (the code the session service and
+  verification already used) instead of a bare `BROKER_NOT_CONFIGURED`, so an
+  engine start, a console read and the runbook agree. `GET /api/mt5/status` gained
+  `blocking` (the settings this host is missing, in fix order), `gateway_probe`
+  (the next check once they are set — the route does no network I/O, so it never
+  claims "reachable") and `live_windows_requirements` (the Windows-host switch and
+  allow-list a live session additionally needs).
+* **`AuthService.set_role` + `scripts/create_user.py --role` on an existing user.**
+  A self-registered `intagemax@gmail.com` joins as ``viewer`` and could not write
+  anything, with no in-place fix. Promotion now exists, revokes that user's
+  sessions, and the CLI refuses to recreate an existing user by accident. A role
+  still cannot enable live trading (Article 1).
+
+### Added — proof
+* `tests/test_engine_factory.py` (9): a live engine is wired and would submit; a
+  demo engine still is; paper/disabled never are; a live engine in a test process
+  is refused with `LIVE_ACCOUNT_LOCKED`; a live engine without the account
+  authorisation is refused with `LIVE_ACCOUNT_NOT_AUTHORISED`; the readiness
+  report and the factory agree, including the paper case.
+* `tests/test_mt5_api.py` — the status route names `MT5_BRIDGE_URL`,
+  `MT5_BRIDGE_TOKEN` and the Windows-side `MT5_BRIDGE_ALLOW_LIVE`.
+* `tests/test_auth_service.py` — promotion revokes the token that carries the old
+  role; an unknown role is refused and changes nothing.
+
+### Verified
+* Six modules, 98 tests green (engine factory, cTrader per-account execution, MT5
+  adapter, live enablement, MT5 API, auth service).
+* `python -m pytest tests` — 1,514 tests, exit 0.
+* `app/engines/factory.py` probe after the fix (the test asserts it): a live-mode
+  account yields `adapter` ≠ None, `execution` ≠ None, `submits_to_broker True`.
+* Live deployment read: `GET /api/accounts/{id}/readiness` now names
+  `engine_wiring: ok` for a demo account and the real blockers separately
+  (`credentials` missing, `gateway` unset); `GET /api/mt5/status` returns
+  `blocking = ["MT5_BRIDGE_URL …", "MT5_BRIDGE_TOKEN …"]` on this host.
+* `scripts/create_user.py --list` on the deployment: the operator account exists
+  with role `admin`; promotion (`--role`) and its session revocation are covered by
+  `tests/test_auth_service.py`.
+
+### Unchanged on purpose
+* The ten-condition conjunction (`Settings.live_trading_permitted`) is untouched
+  and still the only implementation; a live engine refuses without it.
+* No HTTP order route, no funding path, no CLI execution. Orders are still placed
+  only inside a per-account engine through the risk gate, the idempotency ledger
+  and the durable kill switch.
+* A role remains a configuration authority, never a money authority: a promoted
+  user still cannot arm live trading.
+
+### Rollback
+Revert this commit series. Nothing here is a migration or a schema change; the
+revert restores the demo-only factory branch, which is fail-closed (a live
+account records signals) rather than unsafe.
+
+---
+
 ## [Unreleased] — Console data provenance, and engine scope enforcement
 
 Every console surface was audited for the two ways it could stop showing the

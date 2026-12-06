@@ -228,6 +228,19 @@ token** — `AUTH_TELEGRAM_BOT_TOKEN`, falling back to `TELEGRAM_BOT_TOKEN`.
    to learn that an address exists.
 5. `POST /api/auth/login/verify` — email + the login code → token pair.
 
+**Promotion.** A self-registered account is a `viewer`: it reads and cannot change
+anything. Promoting it is a host operation, not an API one:
+
+```
+python scripts/create_user.py --email person@example.com --role operator
+```
+
+That changes the role in place and revokes every session for that user, because an
+access token carries the role it was issued with — a demotion must not wait for
+expiry, and a promotion must not be shadowed by an older viewer token. A role can
+never enable live trading (Constitution Article 1); it only decides who may change
+configuration and start engines.
+
 `POST /api/auth/verification/resend` re-issues a code, invalidating the previous
 one, and is throttled by `AUTH_VERIFICATION_RESEND_SECONDS`. Its response is
 deliberately uniform for an unknown or already-verified address.

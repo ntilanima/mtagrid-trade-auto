@@ -32,6 +32,7 @@ from app.broker.ctrader_execution import CTraderExecutionAdapter
 from app.broker.ctrader_oauth import DEMO_HOST, LIVE_HOST
 from app.broker.errors import BrokerNotConfigured, LiveTradingRefused
 from app.config import Settings, settings
+from app.engines.wiring import engine_wiring
 
 __all__ = [
     "AccountExecutionRefused",
@@ -155,6 +156,8 @@ def execution_readiness(
     else:
         environment_ok, environment_detail = False, f"unknown environment {environment!r}"
     gate("environment", environment_ok, environment_detail)
+    wiring = engine_wiring(account)
+    gate("engine_wiring", wiring["wires_adapter"], wiring["detail"])
     gate(
         "credentials",
         bool(creds.get("access_token"))
@@ -201,9 +204,12 @@ def execution_readiness(
         "gates": gates,
         "simulated": bool(cfg.ctrader_execution_simulated),
         "note": (
-            "Readiness is not an order. The risk gate, the kill switch and the "
-            "idempotency ledger still decide at submission time, and this build "
-            "never activates live trading."
+            "Readiness is not an order. The engine factory builds this account an "
+            "adapter for demo and live only, and a live order additionally needs "
+            "the deployment conjunction, this account's recorded authorisation, "
+            "execution_mode=live, a released kill switch and intact daily "
+            "counters; the risk gate and the ledger still decide at submission "
+            "time."
         ),
     }
 

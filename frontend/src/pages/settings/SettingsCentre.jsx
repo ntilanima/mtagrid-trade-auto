@@ -1,10 +1,12 @@
 /**
- * Settings centre — 15 tabs.
+ * Settings centre — 16 tabs.
  *
  * Seven tabs are generated from the backend schema; the rest report state the
- * deployment owns (brokers, accounts, the account registry, the scoped
- * configuration registry, trading mode, security and audit). Nothing here can
- * enable execution, and every save is validated and audited server-side.
+ * deployment owns (brokers, accounts, the account registry, the MT5 transport
+ * endpoint, the scoped configuration registry, trading mode, security and audit).
+ * Nothing here can enable execution; the one tab that writes a deployment setting
+ * (MT5 transport) is admin-only, backed up and explicitly restart-required, and
+ * every save is validated and audited server-side.
  */
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { RefreshCw, ShieldCheck } from 'lucide-react';
@@ -12,6 +14,7 @@ import { Badge, Button, Callout, Card, ConfirmDialog, ErrorNote, Loading, Sectio
 import SectionForm from './SectionForm.jsx';
 import AccountRegistryPanel from './AccountRegistryPanel.jsx';
 import ConfigRegistryPanel from './ConfigRegistryPanel.jsx';
+import Mt5TransportPanel from './Mt5TransportPanel.jsx';
 import { AccountsPanel, BrokersPanel, SecurityPanel, TradingModePanel } from './panels.jsx';
 import TelegramPanel from './TelegramPanel.jsx';
 import { endpoints } from '../../lib/api.js';
@@ -26,6 +29,7 @@ const TABS = [
   { id: 'brokers', label: 'Broker connections', kind: 'panel' },
   { id: 'accounts', label: 'Account management', kind: 'panel' },
   { id: 'account-registry', label: 'Account registry', kind: 'panel' },
+  { id: 'mt5-transport', label: 'MT5 transport', kind: 'panel' },
   { id: 'config-registry', label: 'Configuration centre', kind: 'panel' },
   { id: 'trading-mode', label: 'Trading mode', kind: 'panel' },
   { id: 'routing', label: 'Broker routing', kind: 'section', section: 'routing' },
@@ -167,6 +171,8 @@ export default function SettingsCentre({ status, meta, notify, navigate, onDirty
           <AccountsPanel notify={notify} navigate={navigate} status={status} />
         ) : active.id === 'account-registry' ? (
           <AccountRegistryPanel notify={notify} />
+        ) : active.id === 'mt5-transport' ? (
+          <Mt5TransportPanel notify={notify} />
         ) : active.id === 'config-registry' ? (
           <ConfigRegistryPanel notify={notify} />
         ) : active.id === 'trading-mode' ? (

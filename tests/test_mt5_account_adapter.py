@@ -37,6 +37,7 @@ def account(**overrides) -> dict:
         "name": "EGM demo",
         "broker": "mt5",
         "environment": "demo",
+        "execution_mode": "demo",
         "symbols": ["EURUSD", "GBPUSD"],
     }
     values.update(overrides)
@@ -336,6 +337,48 @@ def test_positions_and_pending_orders_are_mapped_to_the_shared_models():
     assert orders[0].price == 1.12
 
 
+def test_pending_orders_parse_the_gateway_shape_as_well_as_the_legacy_one():
+    """Regression: the gateway publishes ``price_open``/``volume_current``.
+
+    Reading only ``price``/``volume`` — the older client's spelling — made every
+    pending MT5 order look like "none" against the real bridge. An empty list is
+    the one answer that cannot be told apart from "there are no orders".
+    """
+
+    class BridgeShapeClient(FakeClient):
+        def orders(self, account_id):
+            self._record("orders", account_id=account_id)
+            return [
+                {
+                    "ticket": 778,
+                    "symbol": "EURUSD.r",
+                    "type": "stop",
+                    "type_code": 4,
+                    "side": "buy",
+                    "volume_current": 0.2,
+                    "volume_initial": 0.2,
+                    "price_open": 1.13,
+                    "sl": 1.11,
+                    "tp": 1.16,
+                    "time_setup": 1767225600,
+                }
+            ]
+
+    instance = adapter(client=BridgeShapeClient())
+    instance.connect()
+
+    pending = instance.pending_orders()
+
+    assert len(pending) == 1
+    assert pending[0].order_id == "778"
+    assert pending[0].order_type is OrderType.STOP
+    assert pending[0].side is OrderSide.BUY
+    assert pending[0].volume == 0.2
+    assert pending[0].price == 1.13
+    assert pending[0].stop_price == 1.11
+    assert pending[0].target_price == 1.16
+
+
 # --- orders -------------------------------------------------------------
 
 
@@ -492,6 +535,7 @@ def test_readiness_names_every_gate():
     gates = {row["gate"]: row["ok"] for row in ready["gates"]}
     assert gates == {
         "environment": True,
+        "engine_wiring": True,
         "credentials": True,
         "gateway": True,
         "execution_layer": True,

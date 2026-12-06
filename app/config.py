@@ -241,6 +241,13 @@ class Settings(BaseSettings):
     #: (segfault, OOM kill) takes down exactly one account. Changing this needs a
     #: restart, which is why it is a deployment setting and not a runtime field.
     engine_runner: Literal["thread", "process"] = "thread"
+    #: The deployment's environment file. The admin transport change
+    #: (`POST /api/deployment/mt5-transport`) edits this file, takes a timestamped
+    #: backup first, and reports `restart_required` — it can never change a running
+    #: process. Point it at the file a restart actually reads: the host's `.env`
+    #: for a source install, `.env.production` for the compose file (which must then
+    #: be mounted writable, or the change must be made with the CLI on the host).
+    deployment_env_file: str = ".env"
     #: Seconds to wait for an engine child process to exit before it is killed.
     engine_process_stop_seconds: float = 10.0
     min_lot_size: float = 0.01

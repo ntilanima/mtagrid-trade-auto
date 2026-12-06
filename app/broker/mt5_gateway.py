@@ -105,7 +105,12 @@ class MT5GatewayClient:
         secret = (token or "").strip()
         if not url or not secret:
             raise BrokerNotConfigured(
-                "MT5_BRIDGE_URL and MT5_BRIDGE_TOKEN are required for the gateway"
+                "MT5_BRIDGE_URL and MT5_BRIDGE_TOKEN are required for the gateway",
+                # The same code the session service and the account verification
+                # report, so an engine start, a console read and the operator
+                # runbook all name this gap identically instead of surfacing a
+                # generic BROKER_NOT_CONFIGURED.
+                code="MT5_GATEWAY_NOT_CONFIGURED",
             )
         self.base_url = url
         self._token = secret

@@ -131,6 +131,28 @@ isolation.
    ```
    `state` becomes `connected` after a successful `POST /connect`.
 
+### Hosting the bridge in the cloud
+
+`deploy/cloud-bridge/` is the runbook for running this same gateway on a cloud
+Windows instance (no third party holds the MT5 password): instance and network
+rules, the terminal's interactive-session requirement, TLS in front, the
+`python -m bridge.mt5_bridge.provision` tool that generates the token and the
+two-key live switch, and `scripts/verify_mt5_gateway.py` for proving the path
+from the Ubuntu host. A Linux/Wine container is deliberately **not** offered —
+see that README's first section for why.
+
+The endpoint can also be changed from the console (`Settings → MT5 transport`,
+admin only): it writes this `MT5_BRIDGE_URL`/`MT5_BRIDGE_TOKEN` pair to the
+deployment's env file with a backup and answers `restart_required` — see
+`docs/LIVE_TRANSPORT.md` §C.
+
+A third option — a provider-hosted terminal (MetaApi-class) reached through a new
+adapter — is **scoped and partly built**: `docs/MT5_PROVIDER_PLAN.md` has the
+contract, requirements and decisions; `bridge/mt5_provider/` is the implemented
+provider **bridge** (same HTTP contract, so this app is unchanged) with a
+deterministic simulator and a sealed `ProviderClient` seam. A real vendor client is
+the outstanding phase, and `docs/MT5_PROVIDER.md` says exactly what it must do.
+
 ### Run it as a service
 
 Use [NSSM](https://nssm.cc/) so the bridge survives a reboot:
@@ -328,6 +350,19 @@ MT5_BRIDGE_IDLE_TTL_SECONDS=900    # an unused session is stopped
 MT5_BRIDGE_ALLOWED_SERVERS=        # empty = accept any server the operator sets
 MT5_BRIDGE_TERMINAL_ROOT=          # optional: terminal paths must live here
 ```
+
+### Diagnosing a missing gateway
+
+`GET /api/mt5/status` reports `gateway_configured` and a `blocking` list naming the
+exact settings this deployment is missing, in the order an operator would fix them
+(`MT5_ENABLED`, `MT5_BRIDGE_URL`, `MT5_BRIDGE_TOKEN`). Once both are set it returns
+a `gateway_probe` hint instead of claiming reachability — the route performs no
+network I/O, so "configured" is never reported as "reachable" — and
+`live_windows_requirements` for the two things only the Windows host can set
+(`MT5_BRIDGE_ALLOW_LIVE`, and the live server in `MT5_BRIDGE_ALLOWED_SERVERS`). An
+engine start or a console session with no gateway raises
+`MT5_GATEWAY_NOT_CONFIGURED` — the same code account verification uses — instead of
+a bare connection error, so the console and the runbook name the same gap.
 
 ### What the gateway refuses, and why
 

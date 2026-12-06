@@ -28,7 +28,11 @@ The Article 1 conjunction must already hold (`/api/status.live_trading.permitted
 4. **Edit this account** → execution mode `live`, enabled.
 5. Engine Fleet → **Start** that engine. Conditions 8–10 are now evaluated per
    attempt: the account's authorisation, `execution_mode=live`, and the durable
-   kill switch.
+   kill switch. The engine factory builds the same per-account adapter for
+   `demo` and `live` (`app/engines/wiring.py`); the refusal is the conjunction and
+   the account's own authorisation, never a factory that declines to look. The
+   account's readiness report says whether an engine would be wired at all
+   (`engine_wiring`), so a `paper` account cannot read `ready: true`.
 
 For MT5 the same flow needs `login`/`password`/`server` stored on the account and
 a Windows gateway that is reachable and itself allows live
@@ -62,6 +66,48 @@ What it enforces:
 `backups/<timestamp>/.env.live-<broker>` (or `.env.revert-<broker>`), so
 `--revert` and a restore are both one step. Restart the process (or
 `touch app/main.py`) for a declaration to take effect, then run the suite.
+
+## C. The MT5 bridge endpoint, from the console (admin)
+
+`Settings → MT5 transport` reads `MT5_BRIDGE_URL` / `MT5_BRIDGE_TOKEN` and can
+change them. It is a **process** setting, so the endpoint never pretends the change
+is live:
+
+1. the default action is a **check** — it validates and shows the exact redacted
+   change, and writes nothing;
+2. `apply` writes the deployment's environment file (`DEPLOYMENT_ENV_FILE`,
+   default `.env`), keeping a timestamped backup under `backups/`;
+3. the answer carries `restart_required: true`; a running engine keeps the
+   endpoint it started with until it is restarted.
+
+Blockers, never warnings: a non-`http(s)` scheme; credentials, a query or a
+fragment in the URL; plain `http` to a *public* host (the bearer token would be on
+the wire); a token shorter than 16 characters; an environment file this process
+cannot write. Setting a URL also writes `MT5_SIMULATED=false` — otherwise the
+legacy adapter would keep using the simulator while the console claimed a gateway.
+
+Authority: **admin only**. The API key counts as admin (machine authority); a user
+token must carry the `admin` role. An `operator` may change runtime settings, not
+the transport — this decides the endpoint every order is sent to. Every attempt,
+refused or applied, is written to `settings_audit` (`source: deployment-api`) with
+a 12-character token fingerprint and never the token itself.
+
+| Where | Can it write? | Why |
+| --- | --- | --- |
+| Source install (`DEPLOYMENT_ENV_FILE=.env`) | yes | the file is the one a restart reads |
+| systemd on the host | yes, if the unit's user owns the file | |
+| **production compose** | **no** — and it says so | the app runs `read_only: true` and `.env.production` is injected by `env_file:`, not mounted. The panel shows `writable: false` and points at §B / the CLI |
+
+To enable it in compose, mount the env file writable and set
+`DEPLOYMENT_ENV_FILE=/app/.env.production`; until then, use
+`scripts/declare_live_transport.py` on the host (which shares the same writer and
+the same backup rules).
+
+**What a transport change never does**: it does not enable live trading, does not
+touch the conjunction, a per-account authorisation or the kill switch, and cannot
+place an order. It changes *where* an order would go, not *whether* one may exist.
+
+---
 
 ## What remains true after either path
 

@@ -183,11 +183,12 @@ This file describes *what must always remain true*.
 
 | Rule | Enforced in | Proven by |
 | --- | --- | --- |
-| Live trading is a conjunction, not a switch | `app/config.py:live_trading_permitted`, `app/execution/authorisation.py` | `tests/test_live_enablement.py`, `tests/test_authorisation.py`, `tests/test_safety.py` |
+| Live trading is a conjunction, not a switch | `app/config.py:live_trading_permitted`, `app/execution/authorisation.py` | `tests/test_live_enablement.py`, `tests/test_authorisation.py`, `tests/test_safety.py`, `tests/test_engine_factory.py` |
 | Live trading impossible in development/test | `app/config.py:LIVE_ENVIRONMENTS`, `live_blocking_reasons` | `tests/test_live_enablement.py` |
 | Per-account live authorisation gates adapters | `app/accounts/session_service.py`, `app/engines/factory.py`, `app/broker/mt5_account.py` | `tests/test_live_enablement.py`, `tests/test_accounts.py` |
 | A broker's reported environment must match the declaration | `app/broker/ctrader_account.py`, `app/broker/mt5_account.py`, `bridge/mt5_bridge/terminal.py` | `tests/test_live_enablement.py`, `tests/test_live_brokers.py` |
 | Both brokers can trade demo **and** live; neither is demo-only in code | `app/config.py:mt5_connector_ready`, `app/broker/mt5_connection.py`, `app/broker/ctrader.py`, `app/execution/authorisation.py` | `tests/test_live_brokers.py` |
+| An engine is wired to the broker in exactly the modes that may trade — and the readiness report asks the same question | `app/engines/wiring.py`, `app/engines/factory.py`, `app/engines/worker.py`, `app/broker/{ctrader_account_execution,mt5_account}.py` | `tests/test_engine_factory.py`, `tests/test_live_enablement.py` |
 | The Windows gateway can only refuse a live session, never grant one | `bridge/mt5_bridge/settings.py:mt5_bridge_allow_live`, `bridge/mt5_bridge/accounts.py` | `tests/test_mt5_bridge.py` |
 | `TRADING_MODE=live` is representable without weakening any gate | `app/config.py:ALLOWED_TRADING_MODES`, `live_blocking_reasons` | `tests/test_live_brokers.py` |
 | No HTTP order/funding route at any configuration | `app/api/middleware.py`, `app/safety.py` | `tests/test_api.py`, `tests/test_safety.py` |

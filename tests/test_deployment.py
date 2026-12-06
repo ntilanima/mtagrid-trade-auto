@@ -162,10 +162,30 @@ def test_the_info_endpoint_never_leaks_a_secret(client):
 def test_deployment_paths_avoid_forbidden_segments(client):
     forbidden = ("orders", "execute", "execution", "live", "funding")
     document = client.get("/openapi.json").json()
-    paths = [path for path in document["paths"] if path.startswith("/api/deployment")]
-    assert len(paths) == 2
+    paths = {
+        path: operations
+        for path, operations in document["paths"].items()
+        if path.startswith("/api/deployment")
+    }
+
+    assert set(paths) == {
+        "/api/deployment/readiness",
+        "/api/deployment/info",
+        "/api/deployment/mt5-transport",
+    }
     for path in paths:
         assert not any(token in path.lower() for token in forbidden), path
+
+    # The invariant this test used to encode was "nothing here is a control".
+    # It is now "exactly one route writes, and it is the transport switch": the
+    # readiness report and the build info stay read-only, and a second writing
+    # route has to be a deliberate decision with its own tests.
+    writers = [
+        path
+        for path, operations in paths.items()
+        if set(operations) - {"get", "head", "options"}
+    ]
+    assert writers == ["/api/deployment/mt5-transport"]
 
 
 # --- the runner switch ----------------------------------------------------

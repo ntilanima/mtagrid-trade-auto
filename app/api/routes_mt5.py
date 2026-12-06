@@ -104,11 +104,31 @@ def _refusal(exc: Exception) -> HTTPException:
 
 @router.get("/status")
 def mt5_status() -> dict:
-    """Connector posture: the gates, the links, and the registered accounts."""
+    """Connector posture: the gates, the links, and the registered accounts.
+
+    ``blocking`` names, in the order an operator would fix them, what stops **any**
+    MT5 session on this deployment; ``gateway_probe`` is the next check once the
+    settings are present (this route does no network I/O, so "configured" is never
+    reported as "reachable"); ``live_windows_requirements`` names the Windows-host
+    switch a live session additionally needs. None of them is a permission: the
+    gateway's own ``MT5_BRIDGE_ALLOW_LIVE`` and the terminal it opens are still the
+    only things that can carry real money.
+    """
 
     manager = _manager()
     service = _accounts()
     accounts = [item for item in service.list_accounts() if item["broker"] == "mt5"]
+    bridge_url = (settings.mt5_bridge_url or "").strip()
+    bridge_token = settings.mt5_bridge_token.get_secret_value().strip()
+    blocking: list[str] = []
+    if not settings.mt5_enabled:
+        blocking.append("MT5_ENABLED=true on this host")
+    if not bridge_url:
+        blocking.append("MT5_BRIDGE_URL (the Windows gateway's base URL) on this host")
+    if not bridge_token:
+        blocking.append(
+            "MT5_BRIDGE_TOKEN (the token the gateway is started with) on this host"
+        )
     return {
         "enabled": bool(settings.mt5_enabled),
         "environment": settings.mt5_environment,
@@ -122,6 +142,17 @@ def mt5_status() -> dict:
         "live_blocking_reasons": list(settings.live_blocking_reasons),
         "simulated": bool(settings.mt5_simulated),
         "gateway_configured": gateway_configured(settings),
+        "blocking": blocking,
+        "gateway_probe": (
+            "GET /health on the gateway, then a session start — docs/MT5_BRIDGE.md"
+            if bridge_url and bridge_token
+            else ""
+        ),
+        "live_windows_requirements": [
+            "MT5_BRIDGE_ALLOW_LIVE=true on the Windows host",
+            "MT5_BRIDGE_ALLOWED_SERVERS must include the live server name",
+            "the terminal in the live session must report a real-money account",
+        ],
         "reconnect_enabled": bool(settings.mt5_reconnect_enabled),
         "heartbeat_interval_seconds": float(settings.mt5_heartbeat_interval),
         "connection_timeout_seconds": float(settings.mt5_connection_timeout),

@@ -45,6 +45,7 @@ from app.broker.models import (
 from app.broker.mt5_connection import verify_demo_environment
 from app.broker.mt5_gateway import MT5GatewayClient, gateway_configured
 from app.config import Settings, settings
+from app.engines.wiring import engine_wiring
 
 __all__ = ["MT5AccountAdapter", "build_mt5_account_adapter"]
 
@@ -340,8 +341,15 @@ class MT5AccountAdapter(BrokerAdapter):
         result: list[PendingOrder] = []
         for row in rows or []:
             ticket = row.get("ticket")
-            price = float(row.get("price") or 0.0)
-            volume = float(row.get("volume") or 0.0)
+            # Two shapes exist and both are legitimate: the gateway's
+            # ``order_record_dict`` publishes ``price_open``/``volume_current``,
+            # and an older client published ``price``/``volume``. Reading only the
+            # latter made every pending MT5 order look like "none" — an empty list
+            # is the one answer that cannot be told apart from "no orders".
+            raw_price = row.get("price_open", row.get("price"))
+            raw_volume = row.get("volume_current", row.get("volume"))
+            price = float(raw_price or 0.0)
+            volume = float(raw_volume or 0.0)
             if ticket is None or price <= 0 or volume <= 0:
                 continue
             result.append(
@@ -629,6 +637,8 @@ def mt5_execution_readiness(
     else:
         environment_ok, environment_detail = False, f"unknown environment {environment!r}"
     gate("environment", environment_ok, environment_detail)
+    wiring = engine_wiring(account)
+    gate("engine_wiring", wiring["wires_adapter"], wiring["detail"])
     missing = [
         name
         for name in ("login", "password", "server")
@@ -673,7 +683,8 @@ def mt5_execution_readiness(
         "gates": gates,
         "simulated": False,
         "note": (
-            "Readiness is not an order. The gateway verifies the account's "
+            "Readiness is not an order. The engine factory builds this account an "
+            "adapter for demo and live only. The gateway verifies the account's "
             "environment again on every session, and the risk gate, kill switch "
             "and ledger still decide at submission time."
         ),

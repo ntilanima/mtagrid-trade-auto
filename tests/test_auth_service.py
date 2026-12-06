@@ -47,6 +47,34 @@ def test_a_short_password_is_refused_at_creation(auth, clean_db):
     assert excinfo.value.code == "PASSWORD_REJECTED"
 
 
+def test_set_role_promotes_and_makes_the_old_token_stop_working(auth, user, clean_db):
+    """A self-registered viewer is promoted by an operator with shell access.
+
+    The token carries the role it was issued with, so a promotion (or demotion)
+    must not leave a live token claiming the old one.
+    """
+
+    issued = auth.login("ops@example.com", PASSWORD)
+    assert auth.verify_access_token(issued["access_token"])["role"] == "operator"
+
+    updated = auth.set_role(user["id"], "admin")
+    assert updated["role"] == "admin"
+
+    with pytest.raises(AuthError):
+        auth.verify_access_token(issued["access_token"])
+
+    again = auth.login("ops@example.com", PASSWORD)
+    assert again["user"]["role"] == "admin"
+
+
+def test_set_role_refuses_an_unknown_role_and_leaves_the_user_alone(auth, user, clean_db):
+    with pytest.raises(AuthError) as excinfo:
+        auth.set_role(user["id"], "owner")
+
+    assert excinfo.value.code == "ROLE_INVALID"
+    assert [u for u in auth.list_users() if u["id"] == user["id"]][0]["role"] == "operator"
+
+
 def test_login_issues_a_pair_and_verifies_the_access_token(auth, user):
     issued = auth.login("ops@example.com", PASSWORD)
 

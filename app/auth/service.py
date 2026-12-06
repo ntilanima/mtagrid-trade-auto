@@ -291,6 +291,45 @@ class AuthService:
             session.commit()
             return self._describe(user)
 
+    def set_role(self, user_id: str, role: str) -> dict[str, Any]:
+        """Change a user's role, and make it take effect on the next request.
+
+        A role decides **who may change configuration and start engines**; it is
+        not an authority over money and can never arm live trading (Article 1 —
+        the conjunction lives in the process environment, not in a user row). A
+        self-registered person joins as ``viewer`` and cannot write anything
+        until someone with shell access promotes them, which is what this method
+        is for; without it the only paths were delete-and-recreate.
+
+        Every session is revoked: an access token carries the role it was issued
+        with, so a stale token would otherwise be refused mid-request rather than
+        signed out cleanly.
+        """
+
+        if role not in ROLES:
+            raise AuthError(f"role must be one of {ROLES}", code="ROLE_INVALID")
+        with self._session() as session:
+            user = session.get(User, user_id)
+            if user is None:
+                raise AuthError("no such user", code="USER_NOT_FOUND")
+            previous = user.role
+            if previous == role:
+                return self._describe(user)
+            user.role = role
+            revoked = self._revoke_all(session, user.id)
+            session.commit()
+            logger.info(
+                "role changed; sessions revoked",
+                extra={
+                    "event": "user_role_changed",
+                    "user": user.id,
+                    "from": previous,
+                    "to": role,
+                    "revoked": revoked,
+                },
+            )
+            return self._describe(user)
+
     def list_users(self) -> list[dict[str, Any]]:
         with self._session() as session:
             rows = session.execute(select(User).order_by(User.created_at)).scalars()

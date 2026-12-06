@@ -315,6 +315,9 @@ export const endpoints = {
   updateSettings: (section, values) => api.put(`/api/settings/${section}`, values),
   resetSettings: (section) => api.post(`/api/settings/${section}/reset`),
   settingsAudit: (limit = 100) => api.get(`/api/settings/audit?limit=${limit}`),
+  // --- deployment-wide MT5 transport (admin only; restart required) ------
+  mt5Transport: () => api.get('/api/deployment/mt5-transport'),
+  setMt5Transport: (payload) => api.post('/api/deployment/mt5-transport', payload),
   testNotification: () => api.post('/api/settings/notifications/test'),
   testBroker: (broker) => api.post(`/api/settings/brokers/${broker}/test`),
 

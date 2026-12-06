@@ -9,7 +9,14 @@ Usage::
     python scripts/create_user.py --email ops@example.com --role admin --ask
     python scripts/create_user.py --list
     python scripts/create_user.py --email ops@example.com --role operator --reset --ask
+    python scripts/create_user.py --email ops@example.com --role operator
     python scripts/create_user.py --email ops@example.com --disable
+
+``--role`` on an existing user **changes that user's role** (for example, the
+self-registered ``viewer`` who now needs to run the account registry); every
+session for that user is revoked so the change takes effect on the next request.
+A role decides who may change configuration and start engines — it is not a
+money authority and can never enable live trading (Constitution Article 1).
 
 ``--ask`` reads the password from a prompt (no echo) or from stdin, so it never
 appears in shell history or in a process listing.
@@ -41,7 +48,14 @@ def _read_password() -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--email", help="the user's email address")
-    parser.add_argument("--role", default="operator", help="viewer | operator | admin")
+    parser.add_argument(
+        "--role",
+        default=None,
+        help=(
+            "viewer | operator | admin (default operator when creating; on an "
+            "existing user it changes the role)"
+        ),
+    )
     parser.add_argument("--name", default="", help="display name")
     parser.add_argument("--ask", action="store_true", help="prompt for the password")
     parser.add_argument("--reset", action="store_true", help="replace the password")
@@ -73,31 +87,50 @@ def main() -> int:
 
     service = AuthService()
     try:
+        existing = [
+            user for user in service.list_users() if user["email"] == args.email.lower()
+        ]
         if args.disable or args.enable:
-            found = [u for u in service.list_users() if u["email"] == args.email.lower()]
-            if not found:
+            if not existing:
                 print(f"No user {args.email}", file=sys.stderr)
                 return 1
-            service.set_active(found[0]["id"], args.enable)
+            service.set_active(existing[0]["id"], args.enable)
             print(f"{args.email}: {'enabled' if args.enable else 'disabled'}")
             return 0
 
+        if args.role is not None and args.role not in ROLES:
+            print(f"role must be one of {ROLES}", file=sys.stderr)
+            return 2
+
         if args.reset:
-            found = [u for u in service.list_users() if u["email"] == args.email.lower()]
-            if not found:
+            if not existing:
                 print(f"No user {args.email}", file=sys.stderr)
                 return 1
             password = _read_password() if args.ask else sys.stdin.readline().strip()
-            service.set_password(found[0]["id"], password)
+            service.set_password(existing[0]["id"], password)
             print(f"{args.email}: password replaced and all sessions revoked")
             return 0
 
-        if args.role not in ROLES:
-            print(f"role must be one of {ROLES}", file=sys.stderr)
-            return 2
+        if existing:
+            # An existing user is never recreated. A self-registered person joins
+            # as a viewer; promoting them is the one in-place change this command
+            # makes (the password path is --reset), and it revokes their sessions
+            # so the new role is the only role a token can carry.
+            if args.role is None:
+                print(
+                    f"{args.email} already exists (role {existing[0]['role']}); "
+                    "use --role to change it, --reset to set a password, or "
+                    "--disable/--enable",
+                    file=sys.stderr,
+                )
+                return 1
+            updated = service.set_role(existing[0]["id"], args.role)
+            print(f"{args.email}: role {updated['role']} (all sessions revoked)")
+            return 0
+
         password = _read_password() if args.ask else sys.stdin.readline().strip()
         created = service.create_user(
-            args.email, password, role=args.role, display_name=args.name
+            args.email, password, role=args.role or "operator", display_name=args.name
         )
         print(
             f"created {created['email']} (role {created['role']}, id {created['id']}) "

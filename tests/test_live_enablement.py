@@ -85,6 +85,7 @@ def mt5_account(**overrides) -> dict:
         "name": "MT5 live",
         "broker": "mt5",
         "environment": "live",
+        "execution_mode": "live",
         "symbols": ["EURUSD"],
         "live_trading_authorised": True,
     }

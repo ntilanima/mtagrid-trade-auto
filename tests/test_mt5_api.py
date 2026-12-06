@@ -36,6 +36,30 @@ def test_status_reports_the_connector_as_off_by_default(client):
     assert body["states"] == list(MT5ConnectionState.ALL)
 
 
+def test_status_names_what_blocks_every_mt5_session(client, monkeypatch):
+    """An unconfigured gateway is a named gap, not an empty-looking posture."""
+
+    from pydantic import SecretStr
+
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "mt5_bridge_url", "")
+    monkeypatch.setattr(settings, "mt5_bridge_token", SecretStr(""))
+
+    body = client.get("/api/mt5/status").json()
+
+    assert body["gateway_configured"] is False
+    blocking = " ".join(body["blocking"])
+    assert "MT5_BRIDGE_URL" in blocking
+    assert "MT5_BRIDGE_TOKEN" in blocking
+    # The Windows half of a live decision is named as belonging to that host, so
+    # an operator does not look for it in this deployment's .env.
+    assert any(
+        "MT5_BRIDGE_ALLOW_LIVE" in row and "Windows" in row
+        for row in body["live_windows_requirements"]
+    )
+
+
 def test_status_lists_registered_mt5_accounts_without_secrets(client, clean_db):
     service = AccountService()
     _mt5_account(service, name="EGM demo one")

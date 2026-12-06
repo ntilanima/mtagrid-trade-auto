@@ -1278,13 +1278,13 @@ function BrokerSessionPanel({ account, options, notify, onChanged }) {
               ? 'warning'
               : 'info'
           }
-          title="Read through the Windows gateway"
+          title="Read through the deployment's MT5 bridge"
         >
           <p>
-            This account is read by the MT5 gateway, which runs one terminal process per account. If the server says{' '}
-            <span className="font-mono">MT5_GATEWAY_NOT_CONFIGURED</span>, set{' '}
-            <span className="font-mono">MT5_BRIDGE_URL</span> and{' '}
-            <span className="font-mono">MT5_BRIDGE_TOKEN</span> to the gateway first.
+            This account is read through the bridge at{' '}
+            <span className="font-mono">MT5_BRIDGE_URL</span> — a Windows gateway or a provider bridge, whichever this
+            deployment declares (Settings → MT5 transport). If the server says{' '}
+            <span className="font-mono">MT5_GATEWAY_NOT_CONFIGURED</span>, no bridge is configured yet.
           </p>
           {account.environment === 'live' ? (
             <p className="mt-1">

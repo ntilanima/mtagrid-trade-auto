@@ -1,0 +1,50 @@
+# MtaaGrid Auto MT5 provider bridge.
+#
+# Install:
+#   sudo cp deploy/systemd/mtaagrid-mt5-provider.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now mtaagrid-mt5-provider
+#
+# This service implements the same HTTP contract as the Windows gateway, so the
+# application switches transport by pointing MT5_BRIDGE_URL at it and nothing
+# else. It is unprivileged and fail-closed:
+#   * the service refuses to start without MT5_PROVIDER_TOKEN;
+#   * MT5_PROVIDER_ALLOW_LIVE=true is refused while MT5_PROVIDER_SIMULATED=true,
+#     because a simulator cannot carry real money;
+#   * it binds the loopback interface; a TLS proxy is the front door.
+
+[Unit]
+Description=MtaaGrid Auto MT5 provider bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mtaagrid
+Group=mtaagrid
+WorkingDirectory=/opt/mtaagrid
+EnvironmentFile=/etc/mtaagrid/mt5-provider.env
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH=/opt/mtaagrid/bridge
+ExecStart=/opt/mtaagrid/.venv/bin/python -m mt5_provider
+
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGTERM
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+# It reads one configuration file and speaks HTTP; it writes nothing.
+ReadWritePaths=/var/log/mtaagrid
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -32,8 +32,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import shutil
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -195,46 +193,16 @@ def probe_mt5_live(config) -> tuple[bool, str]:
 def rewrite_env(path: Path, changes: dict[str, str], *, label: str) -> Path | None:
     """Set ``KEY=value`` lines in place, appending any that are missing.
 
-    Writes through a temporary file and keeps a timestamped copy first, so a
-    declaration is always reversible. Returns the backup path, or ``None`` when
-    the file already said what was requested.
+    Delegates to :mod:`app.deployment.env_file` — the same writer the admin API
+    uses — so a change from a shell and a change from the console cannot diverge.
+    Returns the backup path, or ``None`` when the file already said what was
+    requested.
     """
 
-    original = path.read_text(encoding="utf-8")
-    seen: set[str] = set()
-    out: list[str] = []
-    for line in original.splitlines():
-        stripped = line.strip()
-        key = (
-            stripped.split("=", 1)[0]
-            if "=" in stripped and not stripped.startswith("#")
-            else None
-        )
-        if key in changes:
-            out.append(f"{key}={changes[key]}")
-            seen.add(key)
-        else:
-            out.append(line)
-    missing = {key: value for key, value in changes.items() if key not in seen}
-    if missing:
-        out.append("")
-        out.append(f"# --- {label} (scripts/declare_live_transport.py) ---")
-        out.extend(f"{key}={value}" for key, value in missing.items())
+    from app.deployment.env_file import rewrite_env as _rewrite
 
-    updated = "\n".join(out).rstrip("\n") + "\n"
-    if updated == original:
-        return None
-
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    backup = BACKUPS / stamp / f".env.{label}"
-    backup.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(path, backup)
-
-    temporary = path.with_suffix(".env.new")
-    temporary.write_text(updated, encoding="utf-8")
-    temporary.chmod(0o600)
-    os.replace(temporary, path)
-    return backup
+    result = _rewrite(path, changes, label=label, backups_root=BACKUPS)
+    return result.backup
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:

@@ -167,6 +167,32 @@ route, and constrained by design:
 * the execution tab's group is named `restrictions` so its URL cannot collide
   with the forbidden-path guard for order/execution routes.
 
+## 7c. Deployment transport surface (admin)
+
+`/api/deployment/mt5-transport` is the only browser-writable control that decides
+**where** MT5 traffic goes. It is deliberately narrow:
+
+* **admin only**: the API key counts as admin (machine authority); a user token
+  must carry the `admin` role. An `operator` may change runtime settings but not
+  the transport, because it decides the endpoint every order is sent to;
+* **no execution authority**: it writes `MT5_BRIDGE_URL`, `MT5_BRIDGE_TOKEN` and
+  `MT5_SIMULATED=false` — it cannot enable live trading, change the conjunction,
+  an account's authorisation, the kill switch or the ledger;
+* **a process setting, and it says so**: the write goes to
+  `DEPLOYMENT_ENV_FILE`, a timestamped backup is taken first, and the response
+  carries `restart_required: true`. A running process keeps the endpoint it
+  loaded; `restart_pending` in `GET` reports the gap between file and process;
+* **validated before it writes**: scheme, host, no URL credentials, no
+  query/fragment, plain `http` only to a loopback/private host, token ≥ 16
+  characters, and the file must be writable by this process;
+* **no secret in any response or audit row**: a 12-character fingerprint and a
+  last-four mask only;
+* **audited in both directions**: refused attempts are recorded too
+  (`settings_audit`, `source: deployment-api`), with the blocker text;
+* **fails closed where it cannot work**: the production compose runs the app
+  `read_only` with the env file injected rather than mounted, so the endpoint
+  reports `writable: false` and the console shows the host CLI instead.
+
 ## 8. Known gaps
 
 1. Single shared API key (no per-user identity).

@@ -440,7 +440,7 @@ model from four different panels:
 | MetaTrader 5 | `GET /api/autotrader/brokers/health` for `state`, `GET /api/autotrader` for money | is the adapter connected, is the account verified demo, may it receive orders |
 | cTrader | the same two endpoints | the same questions, independently answered |
 | Paper account | `/api/status.paper` and `/api/paper/*` | internal ledger, simulated fills only |
-| Live account | `/api/status.live_trading` | `LOCKED` and `REFUSED`; this build has no live path |
+| Live account | `/api/status.live_trading` and `/api/status.live_trading.blocking_reasons` | is this deployment permitted, and does *this* account carry a recorded authorisation; the engine factory builds the adapter for demo and live alike (AM-3) |
 
 Three rules keep it honest:
 

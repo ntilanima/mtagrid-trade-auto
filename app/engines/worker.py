@@ -26,6 +26,7 @@ from app.config import Settings, settings
 from app.engines.context import build_context, summarise_positions
 from app.engines.policies import PolicyAction, evaluate_policies
 from app.engines.service import EngineService
+from app.engines.wiring import BROKER_MODES
 from app.execution.account_engine import AccountExecutionEngine
 from app.market_data.base import CANDLE_COLUMNS
 from app.risk.account_state import AccountDailyStateService, account_daily_state
@@ -135,17 +136,18 @@ class EngineWorker:
     def submits_to_broker(self) -> bool:
         """True when a signal may become a broker order.
 
-        ``demo`` and ``live`` are the two broker modes; ``paper`` and
-        ``disabled`` never submit. Every live gate above this point — the
-        deployment's AM-1 conjunction, the account's own recorded authorisation,
-        the risk gate and the kill switch — has already decided whether an
-        adapter and an execution engine exist for this worker, so this property
-        does not re-derive permission. It only refuses to pretend that a paper
-        mode is trading.
+        ``demo`` and ``live`` are the two broker modes, read from
+        :data:`app.engines.wiring.BROKER_MODES` — the same tuple the engine
+        factory builds an adapter for. ``paper`` and ``disabled`` never submit.
+        Every live gate above this point — the deployment's AM-1 conjunction, the
+        account's own recorded authorisation, the risk gate and the kill switch —
+        has already decided whether an adapter and an execution engine exist for
+        this worker, so this property does not re-derive permission. It only
+        refuses to pretend that a paper mode is trading.
         """
 
         return bool(
-            self.mode in ("demo", "live")
+            self.mode in BROKER_MODES
             and self.execution is not None
             and self.adapter is not None
         )

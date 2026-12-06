@@ -18,6 +18,7 @@ from typing import Any
 
 from app.config import Settings, settings
 from app.engines.service import EngineService
+from app.engines.wiring import BROKER_MODES, normalise_mode
 from app.engines.worker import EngineWorker
 
 __all__ = ["build_worker", "scoped_settings", "supported_symbol_map"]
@@ -185,7 +186,19 @@ def _execution_adapter(account: dict[str, Any], credentials: dict[str, str], con
 
 
 def build_worker(engine: dict, account: dict, service: EngineService) -> EngineWorker:
-    """Construct the worker the supervisor will drive."""
+    """Construct the worker the supervisor will drive.
+
+    ``demo`` **and** ``live`` get a per-account broker adapter and an execution
+    engine; ``paper`` and ``disabled`` get neither, by design. The list lives in
+    :data:`app.engines.wiring.BROKER_MODES` because the readiness reports must
+    agree with this function: a live account used to satisfy every Article 1
+    condition, read ``ready: true`` and then record signals because this branch
+    only ever matched ``demo``.
+
+    A live account is still refused here — by :func:`_execution_adapter`, from the
+    deployment conjunction and the account's own recorded authorisation — never
+    by the factory declining to look.
+    """
 
     from app.accounts import AccountService
     from app.accounts.session_service import AccountSessionService
@@ -193,7 +206,7 @@ def build_worker(engine: dict, account: dict, service: EngineService) -> EngineW
 
     config, resolved = scoped_settings(account["id"])
     sessions = AccountSessionService(config=config)
-    mode = str(account.get("execution_mode") or "disabled")
+    mode = normalise_mode(account.get("execution_mode"))
 
     def market_data(symbol: str, timeframe: str, limit: int):
         return sessions.candles(account["id"], symbol, timeframe, limit)["candles"]
@@ -203,7 +216,11 @@ def build_worker(engine: dict, account: dict, service: EngineService) -> EngineW
 
     adapter = None
     execution = None
-    if mode == "demo":
+    if mode in BROKER_MODES:
+        # AM-1/AM-3: ``demo`` and ``live`` both reach the broker. For ``live``,
+        # ``_execution_adapter`` refuses unless the deployment conjunction holds
+        # *and* this account carries a recorded authorisation; the factory does
+        # not decide that, it only refuses to skip the question.
         accounts = AccountService(config=config)
         if not account.get("credentials", {}).get("present"):
             # Re-read through the service so a stale view cannot hide the fact.

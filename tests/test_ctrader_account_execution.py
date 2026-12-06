@@ -42,7 +42,13 @@ def config(**overrides) -> Settings:
 
 
 def account(**overrides) -> dict:
-    values = {"id": "account-uuid", "name": "Demo", "broker": "ctrader", "environment": "demo"}
+    values = {
+        "id": "account-uuid",
+        "name": "Demo",
+        "broker": "ctrader",
+        "environment": "demo",
+        "execution_mode": "demo",
+    }
     values.update(overrides)
     return values
 
@@ -144,6 +150,7 @@ def test_readiness_names_every_gate_and_is_ready_when_all_pass():
     gates = {row["gate"]: row for row in result["gates"]}
     assert set(gates) == {
         "environment",
+        "engine_wiring",
         "credentials",
         "execution_layer",
         "ctrader_execution",
@@ -222,9 +229,17 @@ def test_api_readiness_is_gate_by_gate_and_secret_free(clean_db, client, monkeyp
     assert "readiness-access-value" not in response.text
     assert "readiness-secret-value" not in response.text
     # The symbol map is genuinely unknown until discovery runs, so the honest
-    # answer is "not ready yet" with that gate named.
+    # answer is "not ready yet" with that gate named. The account was created in
+    # ``paper`` mode on purpose, and paper is not trading: ``engine_wiring`` is the
+    # second, separate reason (AM-3). Both must be named for the report to mean
+    # what it says.
     assert body["ready"] is False
-    assert {row["gate"] for row in body["gates"] if not row["ok"]} == {"symbol_map"}
+    assert {row["gate"] for row in body["gates"] if not row["ok"]} == {
+        "engine_wiring",
+        "symbol_map",
+    }
+    wiring = next(row for row in body["gates"] if row["gate"] == "engine_wiring")
+    assert "paper" in wiring["detail"]
 
 
 def test_api_readiness_for_mt5_names_the_gateway(clean_db, client, monkeypatch):
