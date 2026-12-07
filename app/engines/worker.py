@@ -128,6 +128,14 @@ class EngineWorker:
         #: direct path, so this is a switch rather than a silent rewrite of every
         #: running engine.
         self.cycle_supervisor = cycle_supervisor
+        #: M5: one adjudicator for this instrument's data. The verdict is stored on the
+        #: worker so the supervised cycle's data stage can report it, rather than the
+        #: stage inventing a second opinion.
+        from app.market_data.guard import DataGuard
+
+        self.data_guard = DataGuard(self.config)
+        self.last_data_verdict: Any | None = None
+
 
         self.daily_state: dict[str, Any] | None = None
         self.data_failures = 0
@@ -357,7 +365,33 @@ class EngineWorker:
         if len(frame) < getattr(self.strategy, "required_history", 1):
             summary.notes.append(f"{symbol} {timeframe}: NOT_ENOUGH_HISTORY")
             return
+
+        # --- M5: one verdict about this bar series -----------------------------
+        # Structural integrity is always judged. Staleness is judged only when the
+        # deployment turns it on (DATA_GUARD_STALENESS), because a backfill or a replay
+        # legitimately carries old bars and would otherwise be refused every tick.
+        from datetime import datetime as _datetime
+        from datetime import timezone as _timezone
+
+        verdict = self.data_guard.evaluate(
+            symbol=symbol,
+            timeframe=timeframe,
+            frame=frame,
+            now=(
+                _datetime.now(_timezone.utc)
+                if getattr(self.config, "data_guard_staleness_enabled", False)
+                else None
+            ),
+        )
+        self.last_data_verdict = verdict
+        if not verdict.ok:
+            summary.notes.append(
+                f"{symbol} {timeframe}: {verdict.code} ({verdict.message})"
+            )
+            return
+
         summary.market_data = True
+
         prepared = self.strategy.prepare(frame)
         signal = self.strategy.evaluate(prepared, len(prepared) - 1)
         summary.ticks += 1
@@ -504,11 +538,17 @@ class EngineWorker:
         )
 
         def data_stage() -> Any:
-            #: The tick's own data status. `_evaluate` already refuses on a failed
-            #: read, so this asserts the fact rather than inventing a new check.
-            if not summary.market_data:
-                return ("NO_MARKET_DATA", "the tick has no verified market data")
+            #: The guard's verdict for this bar series (M5), produced in ``_evaluate``
+            #: before the strategy ran. A tick that reached here has a PASS verdict,
+            #: so this reports the adjudicator's own answer rather than a second
+            #: opinion assembled at the last moment.
+            verdict = self.last_data_verdict
+            if verdict is None:
+                return ("DATA_MISSING", "no data verdict was produced for this tick")
+            if not verdict.ok:
+                return (verdict.code, verdict.message)
             return None
+
 
         captured: dict[str, Any] = {}
 

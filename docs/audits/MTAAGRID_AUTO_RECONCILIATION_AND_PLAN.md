@@ -362,3 +362,59 @@ order it is about to send.
 | Full suite | recorded in the delivery message |
 | Deployment posture | `live_trading_enabled=false`, `execution_environment=demo`, `live_allowed=false`, kill switch still engaged |
 
+
+---
+
+## Fourth delivery — M5 DATA GUARD
+
+The last deterministic layer. With the cycle wired, the supervisor's `data` stage had
+nothing authoritative to ask: it asserted the tick's own boolean. Data integrity was
+checked in three places with three vocabularies — `market_data/quality.py` (candles),
+`risk/gate.py` (spread, quote age, gaps) and `engines/policies.py` (stale feed, lost
+session) — so "the data is fine" was an inference from three silences.
+
+### `app/market_data/guard.py`
+
+One adjudicator, reusing the existing primitives rather than re-deriving them. It
+returns exactly four statuses and one of seventeen stable codes:
+
+| Status | Meaning |
+|---|---|
+| `PASS` | every check passed; the data may be used |
+| `BLOCKED` | a check failed, with the code that names it |
+| `ERROR` | the evaluation itself failed — never an approval |
+| `TIMEOUT` | the caller's deadline was exceeded — never an approval |
+
+Checks, in order: symbol supported · timeframe supported · frame present (and long
+enough) · timestamps timezone-aware · timestamps ordered · no duplicates · OHLC
+integrity · gaps (reported always, **blocked only when the caller's policy says so**) ·
+staleness (only when a reference clock is supplied) · session · feed health · quote
+present/valid · spread measurable and inside the limit.
+
+Two rules make it worth having:
+
+1. **Only PASS approves.** A parameterised test asserts that each failure mode returns
+   `ok is False`.
+2. **Unmeasured is not zero.** A quote without a known pip size cannot be measured, so
+   the spread check *refuses* rather than passing.
+
+### Wiring
+
+`EngineWorker._evaluate` now judges the bar series **before** the strategy runs, and a
+failed verdict produces no signal — the guard is not advisory. The verdict is stored on
+the worker, and the supervised cycle's `data` stage reports it, so there is one opinion
+per tick rather than two.
+
+Staleness is **opt-in** (`DATA_GUARD_STALENESS`, default false): a backfill or a replay
+legitimately carries old bars, and judging them stale would refuse every cycle of it.
+Structural integrity is always judged, and the existing feed-level staleness policy in
+`engines/policies.py` still owns "the feed has gone quiet".
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `tests/test_data_guard.py` | **32 passed** |
+| Full suite | **1,811 passed, 0 failed, 0 skipped, exit 0** (1,779 before; 32 new) |
+| Deployment posture | unchanged (`paper`, `live_allowed=false`, demo environment, kill switch engaged) |
+

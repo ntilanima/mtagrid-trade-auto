@@ -328,6 +328,11 @@ class Settings(BaseSettings):
     supervised_cycles_enabled: bool = False
     #: M7: the deadline for one cycle stage. A stage that misses it refuses the cycle.
     cycle_stage_timeout_seconds: float = 5.0
+    #: M5: judge bar staleness in the data guard as well as structurally. Off by
+    #: default because it needs a reference clock, and enabling it on a feed whose
+    #: bars are legitimately old (a backfill, a replay) would refuse every cycle.
+    data_guard_staleness_enabled: bool = False
+
 
 
     # Must equal LIVE_ACKNOWLEDGEMENT_PHRASE before any live order.
