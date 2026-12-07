@@ -71,6 +71,14 @@ CLOCK_SKEW_SECONDS = 2.0
 _VOLUME_TOLERANCE = 1e-6
 _PRICE_TOLERANCE = 1e-9
 
+#: A deployment with no secret at all (a test, the simulated terminal) still needs
+#: *one* key per process: a fresh key per call would mean the issuer and the verifier
+#: could never agree, and every order would be refused with a bad signature. This cache
+#: is process-scoped by design, and ``_derive_key`` warns when it is used.
+_EPHEMERAL_KEY: Ed25519PrivateKey | None = None
+_EPHEMERAL_WARNED = False
+
+
 
 class AuthorisationError(BrokerError):
     """A malformed, unsigned or otherwise unusable authorisation."""
@@ -129,12 +137,19 @@ def _derive_key(config: Settings | None = None) -> Ed25519PrivateKey:
             break
 
     if not material:  # pragma: no cover - only a secret-less dev/test process
-        logger.warning(
-            "No deployment secret is available for execution authorisations; an "
-            "ephemeral in-process key is in use and tokens will not survive a restart",
-            extra={"event": "authz_key_ephemeral"},
-        )
-        return Ed25519PrivateKey.generate()
+        global _EPHEMERAL_KEY, _EPHEMERAL_WARNED
+        if _EPHEMERAL_KEY is None:
+            _EPHEMERAL_KEY = Ed25519PrivateKey.generate()
+        if not _EPHEMERAL_WARNED:
+            _EPHEMERAL_WARNED = True
+            logger.warning(
+                "No deployment secret is available for execution authorisations; one "
+                "ephemeral in-process key is in use, so tokens verify inside this "
+                "process only and will not survive a restart",
+                extra={"event": "authz_key_ephemeral"},
+            )
+        return _EPHEMERAL_KEY
+
 
     seed = HKDF(
         algorithm=hashes.SHA256(),

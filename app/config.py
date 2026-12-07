@@ -321,6 +321,14 @@ class Settings(BaseSettings):
     #: artefact that proves a component other than the submitter authorised this exact
     #: order, and demo orders are the rehearsal for that path.
     execution_authorisation_required: bool = False
+    #: M7: when true, every engine cycle runs through the cycle supervisor — data,
+    #: proposal, risk, portfolio, authorisation, execution — and the order carries a
+    #: token the executor verifies. Off by default so enabling it is a deliberate act;
+    #: an engine started without it uses the direct path, unchanged.
+    supervised_cycles_enabled: bool = False
+    #: M7: the deadline for one cycle stage. A stage that misses it refuses the cycle.
+    cycle_stage_timeout_seconds: float = 5.0
+
 
     # Must equal LIVE_ACKNOWLEDGEMENT_PHRASE before any live order.
     live_trading_acknowledgement: SecretStr = SecretStr("")

@@ -196,34 +196,13 @@ class AccountExecutionEngine:
         return None
 
     # --- execution -----------------------------------------------------
-    def execute(
-        self,
-        signal: TradeSignal,
-        *,
-        context: RiskContext,
-        timeframe: str,
-        authorisation: Any | None = None,
-    ) -> ExecutionOutcome:
-        """Gate, reserve, verify, submit, record.  Never raises for a broker refusal.
+    def decide(self, signal: TradeSignal, context: RiskContext) -> RiskDecision:
+        """Apply the shared gate with **this account's** sizing, and return the decision.
 
-        ``authorisation`` is the signed token a supervisor issues (M1). A **live**
-        order always requires one; a demo order requires one when
-        ``EXECUTION_AUTHORISATION_REQUIRED`` is true, so the demo path can rehearse the
-        same contract the live path enforces.
+        Extracted so a cycle supervisor can obtain the decision *before* the order is
+        built: the authorised volume has to be known before a token can bind it, and
+        re-deriving it later inside :meth:`execute` would let the two disagree.
         """
-
-        halted = self._kill_switch_reason()
-        if halted is not None:
-            notifications.notify_async(
-                "kill_switch",
-                f"An order for {signal.symbol} was refused by a halt",
-                account=self.account_id[:8],
-                symbol=signal.symbol,
-                reason=halted,
-            )
-            return ExecutionOutcome(
-                status="blocked", code="KILL_SWITCH", message=halted
-            )
 
         account = self.adapter.account_info()
         currency = account.currency or self.config.account_currency
@@ -245,13 +224,57 @@ class AccountExecutionEngine:
         # The gate is shared, but the size and the pip value are this account's:
         # its broker's volume grid decides whether the risk budget is expressible
         # at all.
-        decision = evaluate_signal(
+        return evaluate_signal(
             signal,
             context,
             self.config,
             sizer=sizer,
             pip_value=lambda _symbol: per_pip,
         )
+
+    def execute(
+        self,
+        signal: TradeSignal,
+        *,
+        context: RiskContext,
+        timeframe: str,
+        authorisation: Any | None = None,
+        decision: RiskDecision | None = None,
+        authorised_volume: float | None = None,
+    ) -> ExecutionOutcome:
+        """Gate, reserve, verify, submit, record.  Never raises for a broker refusal.
+
+        ``authorisation`` is the signed token a supervisor issues (M1). A **live**
+        order always requires one; a demo order requires one when
+        ``EXECUTION_AUTHORISATION_REQUIRED`` is true, so the demo path can rehearse the
+        same contract the live path enforces.
+
+        ``decision`` lets a supervised cycle hand over the decision it already took, so
+        the gate is not evaluated twice and the token cannot disagree with a second
+        evaluation. ``authorised_volume`` is the size the supervisor's portfolio stage
+        settled on; when it is supplied the executor does **not** re-apply the
+        portfolio guard (it was applied before the token was issued) and it submits at
+        exactly that size.
+        """
+
+        halted = self._kill_switch_reason()
+        if halted is not None:
+            notifications.notify_async(
+                "kill_switch",
+                f"An order for {signal.symbol} was refused by a halt",
+                account=self.account_id[:8],
+                symbol=signal.symbol,
+                reason=halted,
+            )
+            return ExecutionOutcome(
+                status="blocked", code="KILL_SWITCH", message=halted
+            )
+
+        account = self.adapter.account_info()
+        currency = account.currency or self.config.account_currency
+        instrument = self.adapter.instrument(signal.symbol)
+        if decision is None:
+            decision = self.decide(signal, context)
         if not decision.approved:
             return ExecutionOutcome(
                 status="blocked",
@@ -272,13 +295,16 @@ class AccountExecutionEngine:
             timeframe=timeframe,
             strategy=self.strategy,
         )
+        #: The size that will actually be sent. A supervised cycle supplies the
+        #: already-reduced figure so the token and the order cannot disagree.
+        lots = float(authorised_volume) if authorised_volume is not None else decision.lots
         try:
             request = OrderRequest(
                 client_order_id=client_order_id,
                 signal_id=f"{signal.symbol}-{timeframe}-{getattr(signal, 'bar_time', '')}",
                 symbol=signal.symbol,
                 side=side,
-                volume=decision.lots,
+                volume=lots,
                 stop_price=signal.stop_price,
                 target_price=signal.target_price,
                 order_type=OrderType.MARKET,
@@ -288,6 +314,7 @@ class AccountExecutionEngine:
         except ValueError as exc:
             return ExecutionOutcome(
                 status="blocked",
+
                 code="INVALID_ORDER",
                 message=str(exc),
                 decision=decision,
@@ -337,7 +364,11 @@ class AccountExecutionEngine:
         # gates and breach the aggregate one. The guard may only reduce, never
         # enlarge, so the order that reaches the broker is never bigger than the one
         # the account was sized for.
-        if self.portfolio is not None:
+        #
+        # A supervised cycle has already run this stage (and bound its result into the
+        # authorisation), so re-running it here could only disagree with the token.
+        if self.portfolio is not None and authorised_volume is None:
+
             verdict = self.portfolio.evaluate(
                 symbol=signal.symbol,
                 side=signal.direction,
@@ -398,7 +429,11 @@ class AccountExecutionEngine:
                     environment=self.mode,
                     instrument=signal.symbol,
                     direction=signal.direction,
-                    volume=float(decision.lots),
+                    #: The volume the executor is about to send, not the one the gate
+                    #: originally sized: a token that authorised 0.10 must not be
+                    #: presented against a 0.05 order, and vice versa.
+                    volume=float(request.volume),
+
                     client_order_id=client_order_id,
                     stop_price=signal.stop_price,
                     target_price=signal.target_price,

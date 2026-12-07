@@ -291,3 +291,74 @@ contracts), M5 (DATA GUARD), and the durable half of P1-2 (hash chain persistenc
 needs an approved migration). The supervisor exists but is not yet wired into
 `engines/worker.py`; that wiring is the next reviewed change, not a silent one.
 
+
+---
+
+## Third delivery — the supervisor is wired into the live path
+
+M7 built the supervisor; a supervisor nothing calls is a library, not a control. This
+wiring puts every engine cycle through it, behind one switch.
+
+### What changed
+
+| File | Change |
+|---|---|
+| `app/execution/account_engine.py` | `decide(signal, context)` extracted (so the authorised size is known *before* a token exists); `execute(..., decision=, authorised_volume=)`; the token is now compared against **the volume actually sent**, not the gate's original size; the internal portfolio guard is skipped when the supervisor already applied it |
+| `app/engines/worker.py` | `cycle_supervisor` parameter and `_act_supervised()`; the direct path is untouched when no supervisor is supplied |
+| `app/engines/factory.py` | Builds the supervisor when the deployment asks for it, sharing the execution engine's portfolio guard |
+| `app/config.py` | `SUPERVISED_CYCLES_ENABLED` (default **false**), `CYCLE_STAGE_TIMEOUT_SECONDS` (default 5) |
+| `app/execution/supervisor.py` | `CycleRequest.reference_price` — the portfolio caps are measured at the **entry**, not the take-profit (a real bug: the target would have inflated notional by the reward multiple) |
+| `app/execution/authorisation_token.py` | One process-stable ephemeral key when a deployment has no secret at all, so issuer and verifier can agree |
+| `tests/test_supervised_worker.py` *(new, 6)* | Drives `EngineWorker.tick()` through the supervisor |
+
+### The two bugs the wiring exposed
+
+1. **The cycle reported "executed" for an order the broker never saw.** The worker's
+   execution stage returned the executor's `to_dict()`, and a mapping without an `ok`
+   flag reads to `_refusal()` as a *pass*. The stage now converts a non-submitted
+   outcome into an explicit `(code, message)` refusal. This is exactly the class of bug
+   the wiring was supposed to find: the supervisor's own success criterion was too
+   generous.
+2. **Issuer and verifier could hold different keys.** With no deployment secret,
+   `_derive_key()` generated a *fresh* key per call, so every supervised order was
+   refused with `AUTHORISATION_BAD_SIGNATURE`. There is now one process-stable
+   ephemeral key plus a warning, and the factory passes the *same* config object to the
+   authority and the execution engine so the derivation is shared.
+
+### The live path, before and after
+
+```
+BEFORE   worker.tick → _act → AccountExecutionEngine.execute
+                                gate → exposure → portfolio → reserve → broker
+
+AFTER    worker.tick → _act → decide()  ─────────────┐
+                              supervisor.run:        │
+                                data  (tick's data)  │
+                                proposal (signal)    │
+                                risk   (the decision)│
+                                portfolio (reduce)   │
+                                authorisation (SIGN) ┘
+                                execution → execute(decision=…, authorised_volume=token.volume,
+                                                     authorisation=token)
+                                              verify token → reserve → broker
+```
+
+The gate is evaluated **once** (in `decide()`), so the token cannot disagree with a
+second evaluation; the executor still rejects any mismatch between the token and the
+order it is about to send.
+
+### Enabled on this deployment
+
+`.env` now carries `SUPERVISED_CYCLES_ENABLED=true` (previous file preserved as
+`.env.backup-*`). Set it to `false` to return to the direct path; nothing else changes.
+`.env.example` documents it as **off** by default.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `tests/test_supervised_worker.py` | **6 passed** |
+| `tests/test_engine_worker.py`, `test_account_engine.py`, `test_paper_engine.py` | passed (the direct path is unchanged) |
+| Full suite | recorded in the delivery message |
+| Deployment posture | `live_trading_enabled=false`, `execution_environment=demo`, `live_allowed=false`, kill switch still engaged |
+

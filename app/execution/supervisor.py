@@ -89,7 +89,12 @@ class CycleRequest:
     client_order_id: str
     stop_price: float | None = None
     target_price: float | None = None
+    #: The price the portfolio caps are measured at — the proposal's entry, never the
+    #: take-profit. Using the target here would inflate or deflate the notional by the
+    #: reward multiple and make the cap meaningless.
+    reference_price: float | None = None
     planned_loss: float = 0.0
+
     evidence: Mapping[str, Any] = field(default_factory=dict)
     instrument_spec: Any | None = None
 
@@ -449,15 +454,16 @@ class TradingCycleSupervisor:
                 symbol=request.instrument,
                 side=request.direction,
                 volume=volume,
-                #: A reference price for notional maths. The executor uses the broker's
-                #: own quote and re-evaluates before submitting, so a few pips of
-                #: difference here cannot turn a refusal into an approval.
-                price=float(request.target_price or request.stop_price or 0.0),
+                #: The entry the proposal prices at. The executor uses the broker's own
+                #: quote and re-evaluates before submitting, so a few pips of difference
+                #: here cannot turn a refusal into an approval.
+                price=float(request.reference_price or 0.0),
                 account_id=request.account_id,
                 environment=request.environment,
                 planned_loss=float(request.planned_loss),
                 spec=request.instrument_spec,
             )
+
 
         return evaluate
 

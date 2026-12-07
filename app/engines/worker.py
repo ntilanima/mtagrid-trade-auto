@@ -104,7 +104,9 @@ class EngineWorker:
         session_check: Callable[[], tuple[bool, str]] | None = None,
         state_service: AccountDailyStateService | None = None,
         interval_seconds: int = 60,
+        cycle_supervisor: Any | None = None,
     ) -> None:
+
         self.engine = dict(engine)
         self.account = dict(account)
         self.engine_id = str(engine.get("engine_id") or "")
@@ -120,6 +122,13 @@ class EngineWorker:
         self.session_check = session_check
         self.state_service = state_service or account_daily_state
         self.interval_seconds = max(10, int(interval_seconds or 60))
+        #: M7: when present, every submission goes through a supervised cycle —
+        #: data → proposal → risk → portfolio → authorisation → execution — and the
+        #: order carries a signed token the executor verifies. ``None`` keeps the
+        #: direct path, so this is a switch rather than a silent rewrite of every
+        #: running engine.
+        self.cycle_supervisor = cycle_supervisor
+
         self.daily_state: dict[str, Any] | None = None
         self.data_failures = 0
         self.last_facts: dict[str, Any] = {}
@@ -426,6 +435,11 @@ class EngineWorker:
                 ),
             }
 
+        if self.cycle_supervisor is not None:
+            supervised = self._act_supervised(signal, symbol, timeframe, context, summary)
+            if supervised is not None:
+                return {**base, **supervised}
+
         outcome = self.execution.execute(
             signal, context=context, timeframe=timeframe
         )
@@ -434,3 +448,113 @@ class EngineWorker:
         elif outcome.status == "rejected":
             summary.rejected += 1
         return {**base, **outcome.to_dict()}
+
+    def _act_supervised(
+        self,
+        signal: TradeSignal,
+        symbol: str,
+        timeframe: str,
+        context,
+        summary: TickSummary,
+    ) -> dict[str, Any] | None:
+        """Run this signal through the supervised cycle (M7).
+
+        The gate is evaluated **once**, here, so the token can bind the size the gate
+        produced; the executor then submits that decision instead of re-deriving it.
+        A supervisor that refuses at any stage returns a blocked outcome and nothing
+        reaches the broker.
+        """
+
+        from app.execution.account_engine import deterministic_client_order_id
+        from app.execution.supervisor import CycleRequest
+
+        decision = self.execution.decide(signal, context)
+        if not decision.approved:
+            summary.rejected += 1
+            return {
+                "status": "blocked",
+                "code": decision.display_code,
+                "message": "; ".join(decision.reasons) or "the risk gate refused the signal",
+            }
+
+        request = CycleRequest(
+            account_id=self.account_id,
+            broker=self.adapter.name,
+            environment=self.mode,
+            instrument=symbol,
+            direction=signal.direction,
+            volume=float(decision.lots),
+            client_order_id=deterministic_client_order_id(
+                account_id=self.account_id,
+                signal=signal,
+                timeframe=timeframe,
+                strategy=self.execution.strategy,
+            ),
+            stop_price=signal.stop_price,
+            target_price=signal.target_price,
+            reference_price=signal.entry_price,
+            planned_loss=float(decision.planned_loss),
+            instrument_spec=self.adapter.instrument(symbol),
+            evidence={
+                "engine_id": self.engine_id,
+                "strategy": self.execution.strategy,
+                "timeframe": timeframe,
+                "bar_time": str(getattr(signal, "bar_time", "")),
+            },
+        )
+
+        def data_stage() -> Any:
+            #: The tick's own data status. `_evaluate` already refuses on a failed
+            #: read, so this asserts the fact rather than inventing a new check.
+            if not summary.market_data:
+                return ("NO_MARKET_DATA", "the tick has no verified market data")
+            return None
+
+        captured: dict[str, Any] = {}
+
+        def execution_stage(_proposal: Any, token: Any) -> Any:
+            outcome = self.execution.execute(
+                signal,
+                context=context,
+                timeframe=timeframe,
+                decision=decision,
+                authorised_volume=float(getattr(token, "volume", decision.lots)),
+                authorisation=token,
+            )
+            captured["outcome"] = outcome
+            if outcome.order_submitted:
+                summary.submitted += 1
+                return outcome.to_dict()
+            if outcome.status == "rejected":
+                summary.rejected += 1
+            #: The executor's own refusal is the cycle's refusal. Returning the plain
+            #: dict here would let the cycle report "executed" for an order the broker
+            #: never saw, because a mapping without an ``ok`` flag reads as a pass.
+            return (
+                outcome.code or "EXECUTION_REFUSED",
+                outcome.message or f"the execution stage returned {outcome.status}",
+            )
+
+        cycle = self.cycle_supervisor.run(
+            request,
+            data=data_stage,
+            proposal=lambda _req: signal,
+            risk=lambda _proposal: decision,
+            execute=execution_stage,
+        )
+        detail = {"cycle": cycle.to_dict(), "decision": decision.to_dict()}
+        if cycle.status != "executed":
+            summary.rejected += 1
+            #: A blocked, timed-out or errored cycle reports the cycle's vocabulary:
+            #: there is no execution outcome to describe.
+            return {**cycle.to_dict(), **detail}
+
+        #: On success the execution status stays the primary answer (a simulated terminal
+        #: fills, a broker acknowledges) and the cycle rides alongside it, so existing
+        #: callers keep working and a console can still show where the order came from.
+        outcome = captured.get("outcome")
+        if outcome is None:  # pragma: no cover - the stage always sets it on success
+            return {**cycle.to_dict(), **detail}
+        return {**outcome.to_dict(), **detail}
+
+

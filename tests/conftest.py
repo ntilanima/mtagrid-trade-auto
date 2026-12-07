@@ -48,6 +48,11 @@ os.environ.update(
         # monkeypatch, which still wins because it patches the settings object.
         "EXECUTION_LAYER_ENABLED": "false",
         "EXECUTION_ENVIRONMENT": "demo",
+        #: M7: a local `.env` that turns supervised cycles on must not change what the
+        #: suite asserts. The factory tests that need a supervisor build one explicitly.
+        "SUPERVISED_CYCLES_ENABLED": "false",
+        "CYCLE_STAGE_TIMEOUT_SECONDS": "5",
+
         "LIVE_TRADING_ACKNOWLEDGEMENT": "",
         "BROKER_ROUTING": "mt5_only",
         "HYBRID_DUAL_EXECUTION": "false",
