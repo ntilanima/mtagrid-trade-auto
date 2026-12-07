@@ -198,6 +198,23 @@ export function AccountsPanel({ notify, navigate, status }) {
 
 export function TradingModePanel({ document, status, navigate }) {
   const locked = document.locked || {};
+  //: M0: these three come from the server. The live card used to be a hardcoded
+  //: "LOCKED / permanently disabled" sentence, which was false on a deployment
+  //: that carried LIVE_TRADING_ENABLED=true — the page contradicted the deployment
+  //: values it renders two inches below. A console may report a posture; it may not
+  //: assert one.
+  const liveAuthorised = Boolean(locked.live_allowed);
+  const livePossible = Boolean(locked.live_execution_allowed);
+  const modeAllowsLive = Boolean(locked.trading_mode_allows_live);
+  const blocking = Array.isArray(locked.live_blocking_reasons) ? locked.live_blocking_reasons : [];
+  const conflicts = Array.isArray(locked.paper_live_conflict_reasons) ? locked.paper_live_conflict_reasons : [];
+  const liveDetail = livePossible
+    ? 'A live order is possible on this deployment: every AM-1 condition holds and TRADING_MODE is live. An individual account must still be live-authorised, in a live environment, with a released kill switch.'
+    : liveAuthorised && !modeAllowsLive
+      ? `Real money is authorised, but TRADING_MODE is "${locked.trading_mode}": live orders are refused at submission with TRADING_MODE_LOCKED.`
+      : conflicts.length
+        ? `Refused at boot: ${conflicts.join('; ')}`
+        : `No live order can be sent. Missing: ${blocking.length ? blocking.join('; ') : 'the deployment does not permit real money'}`;
   const modes = [
     {
       id: 'paper',
@@ -218,11 +235,12 @@ export function TradingModePanel({ document, status, navigate }) {
     {
       id: 'live',
       title: 'Live trading',
-      state: 'LOCKED',
-      tone: 'danger',
-      detail: 'Permanently disabled in this build: LIVE_TRADING_ENABLED=false, EXECUTION_ENABLED=false and no acknowledgement phrase.',
+      state: livePossible ? 'POSSIBLE' : 'REFUSED',
+      tone: livePossible ? 'danger' : 'neutral',
+      detail: liveDetail,
     },
   ];
+
 
   return (
     <div className="space-y-4">
@@ -239,7 +257,10 @@ export function TradingModePanel({ document, status, navigate }) {
               <Badge variant={mode.tone}>{mode.state}</Badge>
             </div>
             <p className="text-[11px] text-zinc-400 leading-relaxed">{mode.detail}</p>
-            {mode.id === 'live' ? <p className="text-[11px] text-rose-200/70">No live order is possible in this build.</p> : null}
+            {mode.id === 'live' && !livePossible ? (
+              <p className="text-[11px] text-rose-200/70">No live order can be sent while this card reads REFUSED.</p>
+            ) : null}
+
           </Card>
         ))}
       </div>

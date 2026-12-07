@@ -35,7 +35,14 @@ STALE_CLAIMS = (
     "adapters refuse a live account",
     "live trading stays locked",
     "live trading locked",
+    #: M0: two sentences that survived the list above and were still false on a
+    #: deployment carrying LIVE_TRADING_ENABLED=true. The mechanism was right; the
+    #: inventory was incomplete, which is why this list is now the first thing a
+    #: new safety sentence has to get past.
+    "Permanently disabled in this build",
+    "No live order is possible in this build",
 )
+
 
 
 def _sources() -> list[Path]:
@@ -57,7 +64,27 @@ def test_no_page_repeats_a_claim_the_platform_has_outgrown():
     assert not offenders, "stale live-trading claims: " + "; ".join(offenders)
 
 
+def test_a_live_verdict_is_read_from_the_server_not_asserted_by_the_page():
+    """M0: the live card and the permission row must read the resolved posture.
+
+    `live_allowed` answers "is this deployment authorised for real money?";
+    `live_execution_allowed` answers "could an order be sent right now?", which
+    also needs ``TRADING_MODE=live``. A page that renders the first and claims the
+    second misreports the safety model — that was the P0-3 finding.
+    """
+
+    panel = (SRC / "pages" / "settings" / "panels.jsx").read_text(encoding="utf-8")
+    centre = (SRC / "pages" / "settings" / "SettingsCentre.jsx").read_text(encoding="utf-8")
+
+    for text, name in ((panel, "panels.jsx"), (centre, "SettingsCentre.jsx")):
+        assert "live_execution_allowed" in text, f"{name} does not read the resolved live permission"
+    # The label is a control since M0, and the panel must be able to explain it.
+    assert "trading_mode_allows_live" in panel
+    assert "paper_live_conflict_reasons" in panel
+
+
 def test_every_page_that_speaks_about_live_reads_the_servers_posture():
+
     """A live claim must have an address: `/api/status.live_trading`."""
 
     pages = {

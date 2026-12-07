@@ -70,6 +70,11 @@ class ExecutionAuthorisation:
     #: The deployment's AM-1 conjunction (`Settings.live_trading_permitted`).
     #: Consumed here rather than re-derived: one implementation, one truth.
     live_permitted: bool = False
+    #: The deployment's own label (`TRADING_MODE`). M0 makes it a *control*: a
+    #: paper or research deployment may not send a live order even when every
+    #: layer gate and every AM-1 condition holds. The default is the safe label so
+    #: an object built without one cannot accidentally authorise real money.
+    trading_mode: str = "paper"
 
     @property
     def demo_allowed(self) -> bool:
@@ -93,6 +98,31 @@ class ExecutionAuthorisation:
             and self.environment is Environment.LIVE
             and self.acknowledgement_ok
         )
+
+    @property
+    def trading_mode_allows_live(self) -> bool:
+        """Whether ``TRADING_MODE`` names live at all.
+
+        ``paper`` and ``research`` are refusals here, not descriptions. Until M0
+        this setting was read by no execution path, so a deployment could label
+        itself paper and still route a live order; `app/safety.py` now refuses to
+        boot that combination, and this property refuses it at submission time as
+        the second, independent half.
+        """
+
+        return (self.trading_mode or "").strip().lower() == "live"
+
+    @property
+    def live_execution_allowed(self) -> bool:
+        """Live orders need the layer gates *and* a live label.
+
+        ``live_allowed`` answers "is this deployment authorised for real money?".
+        This answers the narrower "may an order be sent right now?", which is what
+        :meth:`permits` must use.
+        """
+
+        return self.live_allowed and self.trading_mode_allows_live
+
 
     @property
     def broker_order_capable(self) -> bool:
@@ -154,10 +184,16 @@ class ExecutionAuthorisation:
         return "PERMITTED"
 
     def permits(self, mode: ExecutionMode) -> bool:
-        """Whether ``mode`` may send an order right now."""
+        """Whether ``mode`` may send an order right now.
+
+        Live is gated twice on purpose: the layer/conjunction state
+        (:attr:`live_allowed`) *and* the deployment's own label
+        (:attr:`trading_mode_allows_live`). A paper-labelled deployment must never
+        reach a live order book, even if every other switch is on.
+        """
 
         if mode is ExecutionMode.LIVE:
-            return self.live_allowed
+            return self.live_execution_allowed
         if mode is ExecutionMode.DEMO:
             return self.demo_allowed
         # BACKTEST and PAPER never reach a broker.
@@ -169,18 +205,30 @@ class ExecutionAuthorisation:
         if self.permits(mode):
             return
         if mode is ExecutionMode.LIVE:
+            if self.live_allowed and not self.trading_mode_allows_live:
+                # Every layer gate and every AM-1 condition holds, and the
+                # deployment still says it is not trading live. That is a refusal,
+                # not a configuration detail.
+                raise LiveTradingRefused(
+                    "Live trading is refused because TRADING_MODE is "
+                    f"{self.trading_mode!r}: this deployment is not labelled live. "
+                    "A paper or research deployment cannot route a real-money "
+                    "order, whatever else is enabled.",
+                    code="TRADING_MODE_LOCKED",
+                )
             raise LiveTradingRefused(
                 "Live trading is not permitted. It needs every AM-1 condition: "
                 "APP_ENV in staging/production, LIVE_TRADING_ENABLED, "
                 "EXECUTION_LAYER_ENABLED, EXECUTION_ENVIRONMENT=live and "
                 "LIVE_TRADING_ACKNOWLEDGEMENT equal to the documented phrase, "
-                "with an authenticated API — plus a live-authorised account and "
-                "a released kill switch.",
+                "with an authenticated API — plus TRADING_MODE=live, a "
+                "live-authorised account and a released kill switch.",
             )
         raise ExecutionDisabled(
             "The execution layer is disabled. Set EXECUTION_LAYER_ENABLED=true only "
             "for a demo account you are willing to trade.",
         )
+
 
     def routes_broker(self, broker: str) -> bool:
         """Whether the configured routing would ever send this broker an order.
@@ -211,7 +259,14 @@ class ExecutionAuthorisation:
             "routing": self.routing.value,
             "dual_execution": self.dual_execution,
             "live_allowed": self.live_allowed,
+            #: M0: the label is a control now, so the payload says which side of it
+            #: the deployment is on. ``live_allowed`` can be true while
+            #: ``live_execution_allowed`` is false — that pair is the finding.
+            "trading_mode": self.trading_mode,
+            "trading_mode_allows_live": self.trading_mode_allows_live,
+            "live_execution_allowed": self.live_execution_allowed,
             "live_permitted": self.live_permitted,
+
             "demo_allowed": self.demo_allowed,
             "permits_orders": self.permits(mode),
             "ctrader_execution_enabled": self.ctrader_execution_enabled,
@@ -261,4 +316,6 @@ class ExecutionAuthorisation:
             mt5_simulated=bool(cfg.mt5_simulated),
             ctrader_simulated=bool(cfg.ctrader_execution_simulated),
             live_permitted=bool(cfg.live_trading_permitted),
+            trading_mode=str(cfg.trading_mode or ""),
         )
+

@@ -51,6 +51,12 @@ from app.broker.models import (
 )
 from app.config import Settings, settings
 from app.execution.authorisation import ExecutionAuthorisation
+from app.execution.authorisation_token import (
+    AuthorisationExpectation,
+    InMemoryConsumptionRegistry,
+    verify_authorisation,
+)
+
 from app.execution.control import (
     CONTROL_STATE_UNAVAILABLE,
     GLOBAL_SCOPE,
@@ -64,6 +70,8 @@ from app.execution.events import (
     ExecutionEventStore,
     InMemoryExecutionEventStore,
 )
+from app.observability.chain import audit_chain
+
 from app.execution.state import (
     DatabaseExecutionStore,
     ExecutionStore,
@@ -263,7 +271,9 @@ class ExecutionEngine:
         control: ExecutionControlStore | None = None,
         events: ExecutionEventStore | None = None,
         scope: str = GLOBAL_SCOPE,
+        account_id: str = "",
     ) -> None:
+
         self.config = config or settings
         self.authorisation = authorisation or ExecutionAuthorisation.from_settings(
             self.config
@@ -304,6 +314,12 @@ class ExecutionEngine:
         # durable ledger implies durable control state; an in-memory ledger (a
         # unit test or the simulated terminal) gets matching in-memory control.
         self.scope = scope
+        #: M1: the account this engine trades, when it is one account's engine. The
+        #: console's shared engine has none, and a token it cannot attribute is refused
+        #: rather than assumed.
+        self.account_id = str(account_id or "").strip()
+        self._authorisations = InMemoryConsumptionRegistry()
+
         self.control: ExecutionControlStore = control or (
             DatabaseExecutionControl()
             if isinstance(store, DatabaseExecutionStore)
@@ -319,6 +335,9 @@ class ExecutionEngine:
             else InMemoryExecutionEventStore()
         )
         self._event_error = ""
+        #: M2: the hash-linked trail's own failure state. Kept separate from
+        #: ``_event_error`` so the entry gate can report *which* trail failed.
+        self._chain_error = ""
         #: Last reconciliation fingerprint per broker, so a repeated identical
         #: mismatch is not appended to the audit trail on every poll.
         self._reconcile_seen: dict[str, tuple[str, ...]] = {}
@@ -351,9 +370,26 @@ class ExecutionEngine:
                     },
                 )
 
+    def _authorisation_required(self) -> bool:
+        """Whether a signed authorisation is mandatory for this submission.
+
+        Live is always true: the token is the only artefact that proves a component
+        other than the submitter authorised this exact order. Demo is opt-in through
+        ``EXECUTION_AUTHORISATION_REQUIRED``, because the issuing supervisor lands in
+        M7 and a demo deployment must keep working until then.
+        """
+
+        if self.mode is ExecutionMode.LIVE:
+            return True
+        return bool(
+            getattr(self.config, "execution_authorisation_required", False)
+        )
+
     # --- lifecycle ----------------------------------------------------
     @property
     def halted(self) -> bool:
+
+
         return self._halted
 
     @property
@@ -435,6 +471,20 @@ class ExecutionEngine:
                     "reason": type(exc).__name__,
                 },
             )
+        # M2: the hash-linked mirror. A failure here is recorded in its own field so the
+        # entry gate can refuse *new* entries while a protective close still proceeds.
+        record = audit_chain.record(
+            stage,
+            outcome,
+            client_order_id=client_order_id,
+            broker=(broker or "").strip().lower(),
+            symbol=symbol or "",
+            side=(side or "").lower(),
+            code=code or "",
+            mode=self.mode.value,
+        )
+        if record is None:
+            self._chain_error = "audit chain append failed"
 
     def _event_already_recorded(
         self, client_order_id: str, stage: str, code: str
@@ -688,8 +738,16 @@ class ExecutionEngine:
         confidence: float | None = None,
         min_confidence: float = 0.0,
         quotes: Mapping[str, Quote] | None = None,
+        authorisation: Any | None = None,
+        authorisation_account: str | None = None,
     ) -> ExecutionReport:
-        """Execute one signal on the configured broker(s)."""
+
+        """Execute one signal on the configured broker(s).
+
+        ``authorisation`` is the signed, single-use token a supervisor issues (M1).
+        A live submission always requires one; a demo submission requires one when
+        ``EXECUTION_AUTHORISATION_REQUIRED`` is true.
+        """
 
         if signal is None:
             raise ValueError("submit requires a signal; use evaluate_signal for HOLD")
@@ -821,8 +879,10 @@ class ExecutionEngine:
         for adapter in self._targets():
             try:
                 result, decision, duplicate = self._submit_one(
-                    adapter, signal, quotes
+                    adapter, signal, quotes, authorisation, authorisation_account
                 )
+
+
             except RiskLimitBreached as exc:
                 rejections.append(
                     BrokerRejection(adapter.name, exc.code, str(exc))
@@ -884,7 +944,11 @@ class ExecutionEngine:
         adapter: BrokerAdapter,
         signal: TradeSignal,
         quotes: Mapping[str, Quote] | None,
+        authorisation: Any | None = None,
+        authorisation_account: str | None = None,
     ) -> tuple[OrderResult | None, RiskDecision | None, bool]:
+
+
         if not adapter.is_connected:
             raise BrokerConnectionError(f"{adapter.name} is not connected")
 
@@ -965,6 +1029,29 @@ class ExecutionEngine:
         spec = adapter.instrument(signal.symbol)
         side = _side(signal.direction)
         quote = (quotes or {}).get(adapter.name) or adapter.quote(signal.symbol)
+
+        # --- M2: an unattributable entry is not sent ---------------------------
+        #
+        # Until now a lifecycle-log outage was recorded and trading continued, by
+        # explicit design ("an audit outage must not stop trading"). That reasoning
+        # protects a *protective close*, and it is kept for exactly that: this gate
+        # sits in the entry path only. A new position that cannot be attributed is
+        # refused, because the case where the record is missing is the case where
+        # somebody will need it.
+        if getattr(self, "_event_error", "") or getattr(self, "_chain_error", ""):
+            reason = self._event_error or self._chain_error
+            message = (
+                "the audit trail is unavailable, so a new entry cannot be recorded "
+                f"({reason}); protective closes remain available"
+            )
+            #: ``authorisation`` is the fixed-vocabulary stage for "this order lacks
+            #: what it needs to proceed": an unattributable entry is refused there, not
+            #: at a stage the console does not render (an invented stage name made the
+            #: refusal itself degrade to a validation error).
+            self._reject(reservation, "AUDIT_UNAVAILABLE", message, stage="authorisation")
+            raise BrokerRejected(message, code="AUDIT_UNAVAILABLE")
+
+
 
         # Only distances travel between platforms: the entry comes from this
         # broker's own quote, never from the other platform's price.
@@ -1079,6 +1166,61 @@ class ExecutionEngine:
             strategy=signal.strategy,
             comment=(signal.strategy or "autotrader")[:31],
         )
+
+        # --- M1: the executor independently verifies what it is about to send ---
+        #
+        # Everything the order carries is now known, so the comparison is against the
+        # real order rather than a proposal. A live order always needs a token; a demo
+        # order needs one when the deployment asks for it, so the demo path rehearses
+        # the same contract.
+        if self._authorisation_required() or authorisation is not None:
+            #: Which account is this order for? The per-account engine knows; the
+            #: shared console engine only knows if it was told. An unknown identity is
+            #: a refusal, never a wildcard: verifying a token against itself would be
+            #: no verification at all.
+            executor_account = (authorisation_account or self.account_id or "").strip()
+            if not executor_account:
+                message = (
+                    "this engine does not know which account the order belongs to, so "
+                    "it cannot verify an execution authorisation"
+                )
+                self._reject(reservation, "AUTHORISATION_MALFORMED", message)
+                raise BrokerRejected(message, code="AUTHORISATION_MALFORMED")
+            verdict = verify_authorisation(
+                authorisation,
+                AuthorisationExpectation(
+                    account_id=executor_account,
+                    broker=adapter.name,
+
+                    environment=self.mode.value,
+                    instrument=spec.symbol,
+                    direction=side.value,
+                    volume=float(volume),
+                    client_order_id=client_order_id,
+                    stop_price=stop,
+                    target_price=target,
+                    kill_switch_halted=self._halted,
+                    permitted=True,
+                    audit_available=not self._event_error,
+                ),
+                config=self.config,
+                registry=self._authorisations,
+                consume=True,
+            )
+            if not verdict.ok:
+                self._reject(reservation, verdict.code, verdict.message, stage="authorisation")
+                raise BrokerRejected(verdict.message, code=verdict.code)
+            self._event(
+                client_order_id,
+                "authorisation",
+                "ok",
+                broker=adapter.name,
+                symbol=spec.symbol,
+                side=side.value,
+                code="AUTHORISATION_VERIFIED",
+                message=verdict.message,
+                detail={"authz_id": verdict.authz_id, **dict(verdict.detail or {})},
+            )
 
         try:
             result = adapter.submit_market_order(request)

@@ -55,8 +55,14 @@ def validate_safety(config: Settings | None = None) -> dict:
             "execution_enabled must be false (it is the retired research switch; "
             "the execution layer's permission is EXECUTION_LAYER_ENABLED)"
         )
+    #: M0: the label may no longer understate the fact. A paper deployment that
+    #: carries a live execution environment is refused at boot, because nothing in
+    #: the execution path reads ``trading_mode`` and the label would otherwise
+    #: decide nothing while the environment decided everything.
+    problems.extend(cfg.paper_live_conflict_reasons)
     if cfg.trading_mode not in ALLOWED_TRADING_MODES:
         problems.append(f"trading_mode must be one of {ALLOWED_TRADING_MODES}")
+
     if cfg.account_currency not in ("USD", "KES"):
         problems.append("account_currency must be USD or KES")
     if (
@@ -91,11 +97,12 @@ def safety_status(config: Settings | None = None) -> dict:
         "mode": cfg.trading_mode,
         "live_trading_enabled": cfg.live_trading_enabled,
         "execution_enabled": cfg.execution_enabled,
-        #: The AM-1 conjunction. True only when every condition holds; the gaps
-        #: are reported so an operator sees *which* condition is missing rather
-        #: than a single opaque "no".
+        #: AM-1 the conjunction; M0 adds the label/environment contradiction, which
+        #: is refused at boot and reported here so a console can show *why*.
         "live_trading_permitted": cfg.live_trading_permitted,
         "live_blocking_reasons": cfg.live_blocking_reasons,
+        "paper_live_conflict_reasons": cfg.paper_live_conflict_reasons,
+
         # This reports the live capability of the opt-in execution layer.  It
         # is False unless EXECUTION_LAYER_ENABLED is set, so the research API
         # cannot place an order and neither can the layer by accident.

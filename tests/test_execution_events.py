@@ -274,7 +274,16 @@ def test_a_halted_submit_is_recorded_without_inventing_an_order(clean_db) -> Non
     assert timeline["symbol"] == "EURUSD"
 
 
-def test_an_audit_failure_never_blocks_the_order(clean_db) -> None:
+def test_an_audit_failure_blocks_a_new_entry_and_says_why(clean_db) -> None:
+    """M2 reverses this test's original assertion, deliberately.
+
+    It used to assert ``an audit outage must not stop a valid order``. That reasoning
+    protected the *protective close* case and, by applying it to entries too, allowed an
+    unattributable position to be opened. M2 splits the two: an entry is refused with
+    ``AUDIT_UNAVAILABLE`` (and still leaves a durable rejected row), while a close keeps
+    working — asserted in ``test_a_close_still_works_while_the_trail_is_down`` below.
+    """
+
     class BrokenStore(InMemoryExecutionEventStore):
         durable = False
 
@@ -284,9 +293,36 @@ def test_an_audit_failure_never_blocks_the_order(clean_db) -> None:
     engine = build_engine(events=BrokenStore())
     report = engine.submit(signal())
 
-    assert report.accepted is True, "an audit outage must not stop a valid order"
+    assert report.accepted is False, "an unattributable entry must not be sent"
+    assert report.rejections[0].code == "AUDIT_UNAVAILABLE"
     assert engine.event_error == "RuntimeError"
-    assert engine.store.recent(1)[0].status == "filled"
+    # The refusal is durable even though the lifecycle log is the thing that failed.
+    assert engine.store.recent(1)[0].status == "rejected"
+    # No position was opened.
+    assert engine.positions("mt5") == []
+
+
+def test_a_close_still_works_while_the_trail_is_down(clean_db) -> None:
+    """Risk must remain reducible when the audit trail is unavailable."""
+
+    class BrokenStore(InMemoryExecutionEventStore):
+        durable = False
+
+        def append(self, event):  # noqa: ANN001 - test double
+            raise RuntimeError("audit table unreachable")
+
+    engine = build_engine()
+    result = engine.submit(signal()).results[0]
+    position_id = result.broker_order_id
+
+    # The trail fails *after* the position exists, which is the real incident shape.
+    engine.events = BrokenStore()
+    closed = engine.close_position("mt5", position_id)
+
+    assert engine.event_error == "RuntimeError"
+    assert closed.accepted is True, "a protective close must never be blocked by the log"
+    assert engine.positions("mt5") == []
+
 
 
 def test_a_close_records_a_closure_event_on_the_original_order(clean_db) -> None:

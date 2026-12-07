@@ -308,8 +308,18 @@ function NotificationsExtra({ notify }) {
 
 function RestrictionsExtra({ document, status, navigate }) {
   const authorisation = status?.execution || {};
+  const locked = document.locked || {};
+  //: M0: derived from the server. This row was hardcoded to "LOCKED", so the tab
+  //: answered "can this deployment trade live?" with a constant while the same
+  //: panel rendered the deployment's real live flags underneath it.
+  const livePossible = Boolean(locked.live_execution_allowed);
   const rows = [
-    { label: 'Live trading', value: 'LOCKED', tone: 'danger' },
+    {
+      label: 'Live trading',
+      value: livePossible ? 'POSSIBLE' : 'REFUSED',
+      tone: livePossible ? 'danger' : 'neutral',
+    },
+
     { label: 'Global order execution', value: document.locked?.execution_enabled ? 'ON' : 'DISABLED', tone: 'neutral' },
     {
       label: 'Demo execution (deployment)',

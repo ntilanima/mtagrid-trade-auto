@@ -48,6 +48,14 @@ def _locked_posture() -> dict[str, Any]:
         "execution_environment": settings.execution_environment,
         "live_acknowledgement_ok": authorisation.acknowledgement_ok,
         "live_allowed": authorisation.live_allowed,
+        #: M0: the label is a control now. ``live_allowed`` says whether the
+        #: deployment is authorised for real money; ``live_execution_allowed`` says
+        #: whether an order could actually be sent right now (it also needs
+        #: TRADING_MODE=live). A console must show the second, not the first.
+        "trading_mode_allows_live": authorisation.trading_mode_allows_live,
+        "live_execution_allowed": authorisation.live_execution_allowed,
+        "paper_live_conflict_reasons": settings.paper_live_conflict_reasons,
+
         "mt5_simulated": bool(settings.mt5_simulated),
         "ctrader_execution_enabled": bool(settings.ctrader_execution_enabled),
         "ctrader_execution_simulated": bool(settings.ctrader_execution_simulated),

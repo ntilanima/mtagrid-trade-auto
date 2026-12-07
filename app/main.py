@@ -99,13 +99,43 @@ def create_app() -> FastAPI:
             "Telegram settings could not be applied; deployment values are in force",
             extra={"event": "telegram_settings_failed", "reason": type(exc).__name__},
         )
+    #: SEC-4 / M0: report the posture that is actually in force. This line used to
+    #: say "(live trading disabled)" unconditionally, which was false on a
+    #: deployment that carried LIVE_TRADING_ENABLED=true — the log contradicted the
+    #: configuration and an operator reading only the log would have believed the
+    #: safer of the two statements.
+    from app.execution.authorisation import ExecutionAuthorisation
+
+    posture = ExecutionAuthorisation.from_settings(settings)
     logger.info(
-        "Starting %s %s in %s mode (live trading disabled)",
+        "Starting %s %s in %s mode; live=%s, execution_environment=%s, "
+        "live_order_possible=%s",
         settings.app_name,
         settings.app_version,
         settings.trading_mode,
-        extra={"event": "startup", "mode": settings.trading_mode},
+        "AUTHORISED" if posture.live_allowed else "not authorised",
+        posture.environment.value,
+        posture.live_execution_allowed,
+        extra={
+            "event": "startup",
+            "mode": settings.trading_mode,
+            "live_allowed": posture.live_allowed,
+            "live_execution_allowed": posture.live_execution_allowed,
+            "execution_environment": posture.environment.value,
+        },
     )
+    if posture.live_allowed and not posture.trading_mode_allows_live:
+        # Boot validation refuses this combination; if a caller ever bypasses it,
+        # the contradiction must still be loud rather than a single quiet word.
+        logger.error(
+            "Live is authorised but TRADING_MODE is %r: live orders will be refused",
+            settings.trading_mode,
+            extra={
+                "event": "trading_mode_live_contradiction",
+                "mode": settings.trading_mode,
+            },
+        )
+
     if not settings.auth_required:
         logger.warning(
             "API authentication is disabled; this is only acceptable on a local "

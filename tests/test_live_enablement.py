@@ -73,10 +73,20 @@ def production(**overrides) -> Settings:
 
 
 def permitted(**overrides) -> Settings:
+    """A deployment that satisfies the conjunction — including the label.
+
+    M0 added the second half: ``TRADING_MODE`` must name live for a live order to be
+    possible. Without it, this helper would describe a deployment that is authorised
+    for real money while calling itself paper — the audit's P0-1/P0-2 finding, which
+    now refuses to boot (``paper_live_conflict_reasons``).
+    """
+
     values = dict(PRODUCTION_BASE)
     values.update(LIVE_CONDITIONS)
+    values["trading_mode"] = "live"
     values.update(overrides)
     return Settings(**values)
+
 
 
 def mt5_account(**overrides) -> dict:

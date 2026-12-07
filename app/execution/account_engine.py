@@ -40,7 +40,13 @@ from app.broker.models import (
 )
 from app.config import Settings, settings
 from app.execution.control import GLOBAL_SCOPE, DatabaseExecutionControl
+from app.execution.authorisation_token import (
+    AuthorisationExpectation,
+    InMemoryConsumptionRegistry,
+    verify_authorisation,
+)
 from app.execution.state import DatabaseExecutionStore, LedgerEntry
+
 from app.risk.account_sizing import broker_pip_value, size_for_instrument
 from app.risk.exposure import compute_exposure, project_order
 from app.risk.gate import RiskContext, RiskDecision, evaluate_signal
@@ -145,6 +151,12 @@ class AccountExecutionEngine:
         #: live order and a paper fill.
         self.mode = str(mode or "").strip().lower() or "demo"
         self.submissions = 0
+        #: M1: in-process replay protection. The *durable* half of single use is the
+        #: ledger's unique ``(broker, client_order_id)`` reservation above, which the
+        #: authorisation is bound to; this registry keeps a second, cheap guard so a
+        #: replayed token is refused as a replay even if the ledger row was pruned.
+        self._authorisations = InMemoryConsumptionRegistry()
+
 
     # --- guards --------------------------------------------------------
     @property
@@ -186,8 +198,15 @@ class AccountExecutionEngine:
         *,
         context: RiskContext,
         timeframe: str,
+        authorisation: Any | None = None,
     ) -> ExecutionOutcome:
-        """Gate, reserve, submit, record.  Never raises for a broker refusal."""
+        """Gate, reserve, verify, submit, record.  Never raises for a broker refusal.
+
+        ``authorisation`` is the signed token a supervisor issues (M1). A **live**
+        order always requires one; a demo order requires one when
+        ``EXECUTION_AUTHORISATION_REQUIRED`` is true, so the demo path can rehearse the
+        same contract the live path enforces.
+        """
 
         halted = self._kill_switch_reason()
         if halted is not None:
@@ -318,6 +337,64 @@ class AccountExecutionEngine:
                 client_order_id=client_order_id,
                 decision=decision,
             )
+
+        # --- M1: verify the signed authorisation before any broker call --------
+        #
+        # The ledger reservation above is the *durable* half of single use: the token
+        # is bound to this ``client_order_id``, and the unique
+        # ``(broker, client_order_id)`` constraint means a replay cannot reserve
+        # twice. This is the *verifying* half: whether a separate component
+        # authorised this exact order.
+        required = self.mode == "live" or bool(
+            getattr(self.config, "execution_authorisation_required", False)
+        )
+        if required or authorisation is not None:
+            verdict = verify_authorisation(
+                authorisation,
+                AuthorisationExpectation(
+                    account_id=self.account_id,
+                    broker=self.adapter.name,
+                    environment=self.mode,
+                    instrument=signal.symbol,
+                    direction=signal.direction,
+                    volume=float(decision.lots),
+                    client_order_id=client_order_id,
+                    stop_price=signal.stop_price,
+                    target_price=signal.target_price,
+                    kill_switch_halted=False,
+                    permitted=True,
+                ),
+                config=self.config,
+                registry=self._authorisations,
+                consume=True,
+            )
+            if not verdict.ok:
+                self.store.update(
+                    entry.with_result(
+                        OrderResult(
+                            broker=self.adapter.name,
+                            client_order_id=client_order_id,
+                            status=OrderStatus.REJECTED,
+                            accepted=False,
+                            code=verdict.code,
+                            message=verdict.message,
+                        )
+                    )
+                )
+                notifications.notify_async(
+                    "order_refused",
+                    f"{signal.symbol} was refused: {verdict.code}",
+                    account=self.account_id[:8],
+                    symbol=signal.symbol,
+                    code=verdict.code,
+                )
+                return ExecutionOutcome(
+                    status="blocked",
+                    code=verdict.code,
+                    message=verdict.message,
+                    client_order_id=client_order_id,
+                    decision=decision,
+                )
 
         try:
             #: An adapter that keeps its own book (the paper ledger) is told the

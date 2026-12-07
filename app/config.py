@@ -311,6 +311,17 @@ class Settings(BaseSettings):
     # govern the opt-in execution layer, which submits real broker orders.
     execution_layer_enabled: bool = False
     execution_environment: Literal["demo", "live"] = "demo"
+    #: M1: the secret the execution authorisation is signed with. Optional — when it
+    #: is absent the signing key derives from CREDENTIAL_ENCRYPTION_KEY and then
+    #: AUTH_JWT_SECRET, so a deployment does not need a new secret to be safe, and an
+    #: out-of-process executor only ever needs the public half.
+    execution_authz_key: SecretStr = SecretStr("")
+    #: M1: when true, *every* broker order must present a signed authorisation.
+    #: A live order requires one regardless of this setting: the token is the only
+    #: artefact that proves a component other than the submitter authorised this exact
+    #: order, and demo orders are the rehearsal for that path.
+    execution_authorisation_required: bool = False
+
     # Must equal LIVE_ACKNOWLEDGEMENT_PHRASE before any live order.
     live_trading_acknowledgement: SecretStr = SecretStr("")
     broker_routing: Literal["mt5_only", "ctrader_only", "hybrid"] = "mt5_only"
@@ -1079,13 +1090,45 @@ class Settings(BaseSettings):
         return not self.live_blocking_reasons
 
     @property
+    def paper_live_conflict_reasons(self) -> list[str]:
+        """A paper/research deployment must not carry a live execution environment.
+
+        The live *label* (``TRADING_MODE``) and the live *environment*
+        (``EXECUTION_ENVIRONMENT``) are separate settings, and until now only one
+        direction was guarded: ``TRADING_MODE=live`` refuses to boot without the
+        AM-1 conjunction. The reverse was not guarded at all, so a deployment could
+        say ``TRADING_MODE=paper`` while carrying ``EXECUTION_ENVIRONMENT=live`` —
+        which is exactly the contradiction found on this host. No execution path
+        reads ``trading_mode``, so the label decided nothing and the environment
+        decided everything: "paper" was a description, never a control.
+
+        An empty list means the label and the environment agree. This property
+        never raises, so the same list drives boot validation, ``is_safe`` and the
+        API payload.
+        """
+
+        gaps: list[str] = []
+        mode = (self.trading_mode or "").strip().lower()
+        if mode in ("paper", "research") and self.execution_environment == "live":
+            gaps.append(
+                f"EXECUTION_ENVIRONMENT=live contradicts TRADING_MODE={mode}: a "
+                "paper/research deployment must not hold a live execution "
+                "environment (set EXECUTION_ENVIRONMENT=demo)"
+            )
+        return gaps
+
+    @property
     def is_safe(self) -> bool:
         return (
             (not self.live_trading_enabled or self.live_trading_permitted)
             and not self.execution_enabled
             and self.trading_mode in ALLOWED_TRADING_MODES
+            # A label that contradicts the execution environment is not safe, no
+            # matter how complete the rest of the conjunction is.
+            and not self.paper_live_conflict_reasons
             and (self.trading_mode != "live" or self.live_trading_permitted)
         )
+
 
     @property
     def analysis_mode_label(self) -> str:

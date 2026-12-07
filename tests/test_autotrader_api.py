@@ -308,7 +308,29 @@ def test_disconnect_clears_the_session(client, enabled):
     assert status["controls"]["halt"] is True
 
 
+def test_a_paper_label_refuses_a_live_connect_through_the_api(client, monkeypatch):
+    """M0 through HTTP: authorised for real money, labelled paper, refused.
+
+    This is the deployment the audit found, exercised end to end: the policy state
+    says live is permitted, and the label says the deployment is not trading live.
+    The route must answer with the label's refusal rather than opening a session.
+    """
+
+    _permit_live(monkeypatch)
+    monkeypatch.setattr(settings, "trading_mode", "paper")
+
+    status = client.get("/api/autotrader").json()
+    assert status["authorisation"]["live_allowed"] is True
+    assert status["authorisation"]["live_execution_allowed"] is False
+    assert status["authorisation"]["trading_mode_allows_live"] is False
+
+    response = client.post("/api/autotrader/connect")
+    assert response.status_code == 403
+    assert response.json()["detail"]["code"] == "TRADING_MODE_LOCKED"
+
+
 def test_a_live_phrase_is_still_required_for_live_mode(client, monkeypatch):
+
     _permit_live(monkeypatch)
 
     status = client.get("/api/autotrader").json()
@@ -677,12 +699,12 @@ def test_a_paused_deployment_withdraws_the_cycle_and_says_why(client, enabled, m
 
 
 def _permit_live(monkeypatch):
-    """AM-1: the layer's gates *and* the deployment conjunction.
+    """AM-1 + M0: the layer's gates, the deployment conjunction *and* the label.
 
     Before AM-1 a layer switch, the live environment and the phrase were enough
-    to make ``live_allowed`` true. They are now necessary but not sufficient:
-    the deployment must also permit live money, run outside development, and
-    authenticate its API.
+    to make ``live_allowed`` true. Before M0 the deployment could still call itself
+    ``paper`` and mean it — nothing read the label. Now ``TRADING_MODE`` is part of
+    the permission, so a live-capable test says so.
     """
 
     from pydantic import SecretStr
@@ -691,6 +713,7 @@ def _permit_live(monkeypatch):
 
     monkeypatch.setattr(settings, "execution_layer_enabled", True)
     monkeypatch.setattr(settings, "execution_environment", "live")
+    monkeypatch.setattr(settings, "trading_mode", "live")
     monkeypatch.setattr(
         settings,
         "live_trading_acknowledgement",
