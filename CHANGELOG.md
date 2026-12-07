@@ -5,6 +5,83 @@ where something is unproven it says so.
 
 ---
 
+## [Unreleased] — A paper account trades like a demo account, from its own ledger
+
+`execution_mode=paper` used to be a label, not an execution mode: the engine
+evaluated the bar, recorded `PAPER_SIGNAL`, and created nothing. There was no
+fill, no position, no equity and no stop — the opposite of what a demo account
+does, and the reason a "paper account" could not be used to rehearse anything.
+
+### Added — `app/paper/ledger.py`, `app/paper/adapter.py`
+* **`PaperExecutionAdapter(BrokerAdapter)`** — the adapter a `paper` account's
+  engine is built with, so the existing path (strategy → shared risk gate →
+  exposure cap → ledger reservation → submit) is untouched and only the last step
+  differs: a simulated fill instead of a socket.
+  * fills at the **ask for a buy and the bid for a sell**, from the newest stored
+    close ± half of `BACKTEST_SPREAD_PIPS`; a symbol with no candle is refused
+    (`NO_MARKET_DATA`) rather than quoted at an invented price;
+  * `positions()`, `modify_position()`, `close_position()` and `trade_history()`
+    are the ledger's rows, so a stop can be moved and a trade can be closed;
+  * a **pending order is refused** (`PENDING_ORDER_UNSUPPORTED`): nothing sweeps a
+    resting book, and pretending otherwise would strand the operator's order;
+  * `health()` reports `simulated: true`, `state: simulated` and says "no broker is
+    contacted", so no console can read it as a broker session.
+* **`PaperLedger`** — one row per **trading account** (`paper_accounts
+  .trading_account_id`, migration `0021`), created on first use and seeded from
+  configuration. Two accounts never share money, and the deployment sandbox
+  (`/api/paper/*`, `trading_account_id IS NULL`) can no longer be mistaken for an
+  account's ledger — `PaperTradingService.get_account()` is restricted to the
+  sandbox rows.
+* **Settlement** closes a position when a stored bar takes out its stop or target
+  (`STOP_LOSS`/`TAKE_PROFIT`, gap variants included), moves the balance by the
+  realised result, and writes a `paper_trades` row with the R multiple. It runs
+  before the engine reads the book, so a tick sees what the bars did.
+* **The ledger publishes its money** onto the registry row
+  (`last_balance`/`last_equity`/`last_snapshot_at`), which is what every console
+  page already shows for an account.
+
+### Changed — nothing hardcoded in this path
+* `wiring.py` now separates two questions that shared one word: **`BROKER_MODES`**
+  (`demo`, `live` — reaches a broker) and **`LEDGER_MODES`** (`paper` — reaches the
+  ledger). `EXECUTION_MODES` is what the factory and worker use; `engine_wiring`
+  returns both `wires_adapter` and `reaches_broker`.
+* `AccountExecutionEngine` takes the account's **mode** instead of stamping
+  `mode="demo"` on every ledger row, and defaults its strategy to the registry's
+  `DEFAULT_STRATEGY` instead of the literal `"ema_trend"`.
+* The factory's paper branch reads market data from `MarketDataService` (there is
+  no broker session to read candles from) and money from the ledger, and falls
+  back to the account's own `strategy_key`.
+* The ledger reads **everything** from configuration or the registry row: starting
+  balance (`ACCOUNT_BALANCE`, or a per-account `settings.paper_starting_balance`),
+  currency, leverage, symbols, timeframe, spread, commission, contract size and the
+  volume grid (`MIN_LOT_SIZE`/`LOT_STEP`/`MAX_LOT_SIZE`). No account id, currency,
+  spread or lot size is written in the code.
+* `EngineWorker` gained `executes` and `reaches_broker`; `submits_to_broker` now
+  means "acts somewhere". The recorded-only outcome became
+  `status: recorded` / `code: NO_EXECUTION` — it is the `disabled` case now, not
+  paper.
+* A paper account's readiness answer is its own (`app/paper/readiness.py`): ready
+  means "can fill its ledger", with `broker` reported as *not required* rather than
+  missing. The broker readiness reports gate on `reaches_broker`, so a paper
+  account still reads not-ready **there** — correctly, because that report asks a
+  broker question.
+* Console: a paper account shows `Credentials: not required (ledger)`, has no
+  Open/Close session buttons (it has no broker session), and no longer raises
+  "no stored credentials"; the "routed but no session" item only appears when an
+  account is actually meant to trade that broker.
+
+### Verified
+* `tests/test_paper_ledger.py` (10), `tests/test_paper_adapter.py` (10),
+  `tests/test_paper_engine.py` (3) — identity from the row, specs from settings,
+  fill at the ask, target and stop settlement with the balance moving, partial
+  close refused, no-candle refused, the sandbox and an account never sharing a row,
+  money published to the registry row, and the **whole path end to end**: a worker
+  built by the factory fills a position, the same bar is never filled twice, and a
+  stop through the market closes the trade.
+* `pytest tests` — **1653 passed**, exit 0.
+
+---
+
 ## [Unreleased] — The Broker connections page is ordered by whose thing it is
 
 Reported as "mixed up", with a specific symptom: *a cTrader account was on the page

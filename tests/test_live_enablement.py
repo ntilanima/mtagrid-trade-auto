@@ -357,7 +357,7 @@ def test_ctrader_trader_payload_must_match_the_declared_environment():
 # ---------------------------------------------------------------------------
 
 
-def test_the_worker_submits_in_demo_and_live_but_never_in_paper():
+def test_the_worker_acts_on_every_mode_with_an_execution_path():
     from app.engines.worker import EngineWorker
 
     def worker(mode: str, *, execution: bool = True, adapter: bool = True):
@@ -367,10 +367,17 @@ def test_the_worker_submits_in_demo_and_live_but_never_in_paper():
         instance.adapter = object() if adapter else None
         return instance
 
+    # A paper account behaves like a demo account, so it *acts* — on its own
+    # ledger. `reaches_broker` is the question a readiness report must ask.
     assert worker("demo").submits_to_broker is True
+    assert worker("demo").reaches_broker is True
     assert worker("live").submits_to_broker is True
-    assert worker("paper").submits_to_broker is False
-    assert worker("disabled").submits_to_broker is False
+    assert worker("live").reaches_broker is True
+    assert worker("paper").submits_to_broker is True
+    assert worker("paper").reaches_broker is False
+    # `disabled` is never given an adapter or an engine, so it cannot act.
+    assert worker("disabled", execution=False, adapter=False).submits_to_broker is False
+    assert worker("disabled", execution=False, adapter=False).reaches_broker is False
     assert worker("live", execution=False).submits_to_broker is False
 
 

@@ -218,7 +218,14 @@ def _worker(
     )
 
 
-def test_paper_mode_records_the_signal_without_an_order(clean_db):
+def test_a_mode_with_no_execution_path_only_records_the_signal(clean_db):
+    """No adapter and no engine is the one case that records and stops.
+
+    ``paper`` used to be that case. It is not any more: a paper account gets
+    the ledger adapter and fills, so the honest example of "recorded only" is
+    a worker built without an execution path at all.
+    """
+
     bundle = _engine(mode="paper")
     worker = _worker(bundle)
 
@@ -227,13 +234,40 @@ def test_paper_mode_records_the_signal_without_an_order(clean_db):
 
     assert startup["entries_blocked"] is False
     assert result["signals"] == 1
-    assert result["outcomes"][0]["status"] == "paper"
-    assert result["outcomes"][0]["code"] == "PAPER_SIGNAL"
+    assert result["outcomes"][0]["status"] == "recorded"
+    assert result["outcomes"][0]["code"] == "NO_EXECUTION"
     assert result["submitted"] == 0
+
+
+def test_a_paper_engine_acts_through_its_execution_engine(clean_db):
+    """With an adapter and an execution engine, a paper signal is acted on.
+
+    The adapter here is a fake, because the ledger adapter is covered by
+    tests/test_paper_adapter.py; what this pins is the worker: it must not
+    short-circuit a paper account before the execution path runs.
+    """
+
+    bundle = _engine(mode="paper")
+    adapter = FakeAdapter()
+    execution = AccountExecutionEngine(
+        adapter,
+        bundle["account"]["id"],
+        store=InMemoryExecutionStore(),
+        control=InMemoryExecutionControl(),
+    )
+    worker = _worker(bundle, adapter=adapter, execution=execution)
+    adapter.connect()
+
+    result = worker.tick()
+
+    assert result["signals"] == 1
+    assert result["outcomes"][0]["status"] != "recorded"
+    assert result["outcomes"][0]["code"] != "NO_EXECUTION"
     record = EngineService().get(bundle["engine"]["engine_id"])
     assert record["ticks"] == 1
     assert record["last_market_data_at"]
-    assert record["orders_submitted"] == 0
+    # The fill counted: this is the behaviour the paper account was missing.
+    assert record["orders_submitted"] >= 1
 
 
 def test_demo_mode_submits_through_the_gate(clean_db):

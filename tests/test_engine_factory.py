@@ -101,11 +101,14 @@ class FakeAdapter:
 
 
 class FakeExecution:
-    def __init__(self, adapter, account_id, *, config, strategy):
+    def __init__(self, adapter, account_id, *, config, strategy, mode="demo"):
         self.adapter = adapter
         self.account_id = account_id
         self.config = config
         self.strategy = strategy
+        #: The account's own mode, so a fill is labelled paper or demo rather
+        #: than the literal "demo" every row used to carry.
+        self.mode = mode
 
 
 class FakeAccounts:
@@ -196,11 +199,30 @@ def test_a_demo_engine_is_still_wired(monkeypatch):
     assert worker.submits_to_broker is True
 
 
-@pytest.mark.parametrize("mode", ["paper", "disabled"])
-def test_paper_and_disabled_engines_are_never_wired(monkeypatch, mode):
+def test_a_paper_engine_is_wired_to_its_ledger_not_a_broker(monkeypatch):
+    """A paper account behaves like a demo account — without a broker.
+
+    It gets an adapter and an execution engine, so a signal fills; the adapter
+    is the ledger, so `reaches_broker` stays false and no broker builder ran.
+    """
+
+    from app.paper.adapter import PaperExecutionAdapter
+
     built = _stub_collaborators(monkeypatch, permitted())
 
-    worker = factory.build_worker(engine(), account(execution_mode=mode), object())
+    worker = factory.build_worker(engine(), account(execution_mode="paper"), object())
+
+    assert built == []  # no broker adapter was constructed
+    assert isinstance(worker.adapter, PaperExecutionAdapter)
+    assert worker.execution is not None
+    assert worker.submits_to_broker is True
+    assert worker.reaches_broker is False
+
+
+def test_a_disabled_engine_is_wired_to_nothing(monkeypatch):
+    built = _stub_collaborators(monkeypatch, permitted())
+
+    worker = factory.build_worker(engine(), account(execution_mode="disabled"), object())
 
     assert built == []
     assert worker.adapter is None
@@ -253,9 +275,29 @@ def test_wiring_is_the_single_list_three_callers_read():
     assert BROKER_MODES == ("demo", "live")
     assert engine_wiring(account(execution_mode="live"))["wires_adapter"] is True
     assert engine_wiring(account(execution_mode="DEMO"))["wires_adapter"] is True
-    assert engine_wiring(account(execution_mode="paper"))["wires_adapter"] is False
+    #: paper is wired (to the ledger) and is *not* a broker mode: two different
+    #: questions, two fields, so a readiness report cannot confuse them.
+    assert engine_wiring(account(execution_mode="paper"))["wires_adapter"] is True
+    assert engine_wiring(account(execution_mode="paper"))["reaches_broker"] is False
     assert engine_wiring(account(execution_mode="disabled"))["wires_adapter"] is False
     assert engine_wiring({})["execution_mode"] == "disabled"
+
+
+def test_paper_readiness_answers_the_ledger_question_not_the_broker_one():
+    """A paper account is executable; the broker reports are the wrong question."""
+
+    from app.paper.readiness import paper_readiness
+
+    report = paper_readiness(account(execution_mode="paper"))
+    gates = {row["gate"]: row["ok"] for row in report["gates"]}
+
+    assert report["ready"] is True
+    assert report["simulated"] is True
+    assert report["reaches_broker"] is False
+    assert gates["engine_wiring"] is True
+    # Not "missing": a paper fill needs no broker session at all.
+    assert gates["broker"] is True
+    assert "no broker order" in report["note"]
 
 
 def test_mt5_readiness_reports_the_wiring_gate_it_cannot_skip():

@@ -15,7 +15,9 @@ engine:
 
 Nothing here can be switched on by a signal: the adapter was already built
 inside the execution-layer gates, the durable kill switch is checked on every
-call, and paper-mode engines never reach this class.
+call, and a paper-mode engine reaches this class through the *ledger* adapter —
+it fills a simulated book with the same gate and the same exposure cap, and no
+broker is contacted.
 """
 
 from __future__ import annotations
@@ -60,7 +62,7 @@ class ExecutionOutcome:
     decision: RiskDecision | None = None
     order_result: OrderResult | None = None
     #: The account's exposure after (or instead of) this order, when it was
-    #: measured.  ``None`` means the check did not run (paper mode).
+    #: measured. ``None`` means the check did not run.
     exposure: dict[str, Any] | None = None
 
     @property
@@ -123,14 +125,25 @@ class AccountExecutionEngine:
         store: DatabaseExecutionStore | None = None,
         control: DatabaseExecutionControl | None = None,
         config: Settings | None = None,
-        strategy: str = "ema_trend",
+        strategy: str | None = None,
+        mode: str = "demo",
     ) -> None:
         self.adapter = adapter
         self.account_id = account_id
         self.store = store or DatabaseExecutionStore()
         self.control = control or DatabaseExecutionControl()
         self.config = config or settings
+        #: The account's strategy, from its registry row. The default is the
+        #: registry's own — a literal here would silently rename a strategy.
+        if strategy is None:
+            from app.strategies import DEFAULT_STRATEGY
+
+            strategy = DEFAULT_STRATEGY
         self.strategy = strategy
+        #: The account's execution mode, recorded on every ledger row. It used to
+        #: be the literal ``"demo"`` for every account, which mislabelled both a
+        #: live order and a paper fill.
+        self.mode = str(mode or "").strip().lower() or "demo"
         self.submissions = 0
 
     # --- guards --------------------------------------------------------
@@ -295,7 +308,7 @@ class AccountExecutionEngine:
             )
 
         entry = LedgerEntry.from_request(
-            request, broker=self.adapter.name, mode="demo", account_id=self.account_id
+            request, broker=self.adapter.name, mode=self.mode, account_id=self.account_id
         )
         if not self.store.reserve(entry):
             return ExecutionOutcome(
@@ -307,6 +320,17 @@ class AccountExecutionEngine:
             )
 
         try:
+            #: An adapter that keeps its own book (the paper ledger) is told the
+            #: timeframe, strategy and risk this fill belongs to; a broker adapter
+            #: ignores it because the wire carries that in the payload.
+            attach = getattr(self.adapter, "attach_order_context", None)
+            if callable(attach):
+                attach(
+                    timeframe=timeframe,
+                    strategy=self.strategy,
+                    risk_amount=float(decision.risk_amount),
+                    bar_time=getattr(signal, "bar_time", None),
+                )
             result = self.adapter.submit_order(request)
         except BrokerError as exc:
             # The broker refused before any fill could exist.  The ledger keeps

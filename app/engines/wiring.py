@@ -1,4 +1,4 @@
-"""Which execution modes an engine is wired to a broker adapter for.
+"""Which execution modes an engine is wired to an adapter for.
 
 There is exactly **one** list, and three callers read it:
 
@@ -15,19 +15,39 @@ Article 1 condition, report ``ready: true``, start an engine — and record its
 signals, because no adapter had been built for it. The three places must agree,
 so they agree here.
 
-Adding a mode to :data:`BROKER_MODES` is the only way to make an engine trade.
-It is deliberately two entries: ``paper`` is the ledger, ``disabled`` is a
-stopped account, and neither may ever submit.
+Two tuples now, because two different questions are asked of the same word:
+
+* :data:`BROKER_MODES` — the modes whose adapter **reaches a broker**. This is
+  what authorisation, the live conjunction and the readiness wording ask about;
+* :data:`LEDGER_MODES` — the modes whose adapter is the internal paper ledger.
+  An engine trades it exactly like a demo engine trades an account (fills,
+  stops, equity), with a simulated fill instead of a broker call.
+
+:data:`EXECUTION_MODES` is what the factory and the worker use: every mode in it
+must have an adapter and an execution engine, or the mode is not executable.
+``disabled`` is in neither, which is the point.
 """
 
 from __future__ import annotations
 
 from typing import Any, Mapping
 
-__all__ = ["BROKER_MODES", "engine_wiring", "normalise_mode"]
+__all__ = [
+    "BROKER_MODES",
+    "EXECUTION_MODES",
+    "LEDGER_MODES",
+    "engine_wiring",
+    "normalise_mode",
+]
 
 #: The execution modes whose engines are wired to a per-account broker adapter.
 BROKER_MODES: tuple[str, ...] = ("demo", "live")
+
+#: The execution modes whose engines are wired to this account's paper ledger.
+LEDGER_MODES: tuple[str, ...] = ("paper",)
+
+#: Every mode an engine can be given an adapter *and* an execution engine for.
+EXECUTION_MODES: tuple[str, ...] = BROKER_MODES + LEDGER_MODES
 
 
 def normalise_mode(value: Any) -> str:
@@ -42,31 +62,39 @@ def normalise_mode(value: Any) -> str:
 
 
 def engine_wiring(account: Mapping[str, Any]) -> dict[str, Any]:
-    """Whether an engine for this account would be wired to the broker.
+    """Whether an engine for this account would be wired to an adapter.
 
     A diagnosis, not permission. The deployment conjunction, the account's own
     recorded authorisation, the risk gate, the kill switch and the ledger are
     still evaluated exactly where they were; this only answers the question the
     readiness report could not answer before: *would an engine even be given an
-    adapter?*
+    adapter?* — and, separately, whether that adapter is a broker or the ledger.
     """
 
     mode = normalise_mode(account.get("execution_mode"))
-    wires = mode in BROKER_MODES
-    if wires:
+    wires = mode in EXECUTION_MODES
+    reaches_broker = mode in BROKER_MODES
+    if reaches_broker:
         detail = (
             f"execution_mode is {mode}: the engine is wired to a per-account "
             "broker adapter"
         )
-    elif mode == "paper":
+    elif mode in LEDGER_MODES:
         detail = (
-            "execution_mode is paper: signals are recorded in the ledger and no "
-            "broker order is created (set demo or live to trade)"
+            "execution_mode is paper: the engine trades this account's own paper "
+            "ledger — it fills, manages stops and reports equity like a demo "
+            "account, and no broker is contacted"
         )
     elif mode == "disabled":
         detail = (
             "execution_mode is disabled: this account's engine cannot place an order"
         )
     else:
-        detail = f"execution_mode {mode!r} is not a broker mode"
-    return {"execution_mode": mode, "wires_adapter": bool(wires), "detail": detail}
+        detail = f"execution_mode {mode!r} is not an execution mode"
+    return {
+        "execution_mode": mode,
+        "wires_adapter": bool(wires),
+        "reaches_broker": bool(reaches_broker),
+        "detail": detail,
+    }
+

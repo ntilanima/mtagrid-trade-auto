@@ -129,7 +129,11 @@ function AccountCard({
   onCloseSession,
   navigate,
 }) {
-  const isMt5 = String(row.broker || '').toLowerCase() === 'mt5';
+  const mode = String(row.execution_mode || '').toLowerCase();
+  const isPaper = mode === 'paper';
+  //: A paper account has no broker session to open: its fills come from the
+  //: ledger adapter, so the Open/Close session buttons would be a dead end.
+  const hasSession = String(row.broker || '').toLowerCase() === 'mt5' && !isPaper;
   const engineState = engine?.state || 'NO ENGINE';
   const engineTone = ['RUNNING', 'LIVE'].includes(engineState)
     ? 'success'
@@ -175,7 +179,13 @@ function AccountCard({
           <Badge variant={row.status === 'verified' ? 'success' : 'warning'}>{row.status}</Badge>
           {row.is_enabled ? null : <div className="text-muted mt-0.5">disabled</div>}
         </Field>
-        <Field label="Credentials">{row.credentials?.present ? 'stored' : 'missing'}</Field>
+        <Field label="Credentials">
+          {isPaper
+            ? 'not required (ledger)'
+            : row.credentials?.present
+              ? 'stored'
+              : 'missing'}
+        </Field>
         <Field label="Balance">
           {row.last_balance === null || row.last_balance === undefined
             ? 'not published'
@@ -189,7 +199,7 @@ function AccountCard({
         <Field label="Last activity">{lastSeen ? timestamp(lastSeen) : 'never'}</Field>
       </div>
 
-      {isMt5 ? (
+      {hasSession ? (
         <div className="text-[11px] font-mono text-zinc-400">
           session: {link?.state || 'DISCONNECTED'}
           {link?.server ? ` · ${link.server}` : ''}
@@ -214,7 +224,7 @@ function AccountCard({
         >
           Credentials &amp; mode
         </Button>
-        {isMt5 ? (
+        {hasSession ? (
           <>
             <Button
               variant="secondary"
@@ -326,7 +336,7 @@ export default function Brokers({ notify, status, navigate }) {
         action: { label: 'Open in Engines', onClick: openEngines },
       });
     }
-    if (!row.credentials?.present) {
+    if (!row.credentials?.present && String(row.execution_mode).toLowerCase() !== 'paper') {
       attention.push({
         id: `creds-${row.id}`,
         tone: 'danger',
@@ -346,7 +356,14 @@ export default function Brokers({ notify, status, navigate }) {
   }
   for (const broker of ['mt5', 'ctrader']) {
     const permission = permissionFor(broker);
-    if (permission.routed && !healthBrokers[broker]?.connected) {
+    //: Only a real gap when an account in this deployment is meant to trade
+    //: that broker. A paper-only deployment routes nothing and needs no session.
+    const brokerAccounts = rows.filter(
+      (row) =>
+        String(row.broker).toLowerCase() === broker &&
+        ['demo', 'live'].includes(String(row.execution_mode).toLowerCase()),
+    );
+    if (permission.routed && !healthBrokers[broker]?.connected && brokerAccounts.length) {
       attention.push({
         id: `session-${broker}`,
         tone: 'warning',

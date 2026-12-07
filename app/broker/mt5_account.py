@@ -638,7 +638,9 @@ def mt5_execution_readiness(
         environment_ok, environment_detail = False, f"unknown environment {environment!r}"
     gate("environment", environment_ok, environment_detail)
     wiring = engine_wiring(account)
-    gate("engine_wiring", wiring["wires_adapter"], wiring["detail"])
+    #: A broker readiness report asks whether an engine would reach a *broker*:
+    #: a paper account is wired (to its ledger) and must still read not-ready here.
+    gate("engine_wiring", wiring["reaches_broker"], wiring["detail"])
     missing = [
         name
         for name in ("login", "password", "server")

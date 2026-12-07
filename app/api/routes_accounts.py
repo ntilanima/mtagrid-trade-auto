@@ -492,6 +492,8 @@ def account_execution_readiness(account_id: str) -> dict:
 
     from app.broker.ctrader_account_execution import execution_readiness
     from app.broker.mt5_account import mt5_execution_readiness
+    from app.engines.wiring import normalise_mode
+    from app.paper.readiness import paper_readiness
 
     service = AccountService()
     try:
@@ -504,6 +506,12 @@ def account_execution_readiness(account_id: str) -> dict:
                 credentials = {}
     except AccountError as exc:
         raise _http(exc) from exc
+
+    #: A paper account answers a different question: whether its engine can fill
+    #: its own ledger. Handing it to the broker reports made a ready account read
+    #: "engine_wiring: false".
+    if normalise_mode(account.get("execution_mode")) == "paper":
+        return paper_readiness(account)
 
     if account["broker"] == "mt5":
         return mt5_execution_readiness(account, credentials)

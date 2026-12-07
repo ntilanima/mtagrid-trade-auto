@@ -146,6 +146,10 @@ class PaperAccount(Base):
     __tablename__ = "paper_accounts"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    #: The trading account this ledger belongs to. ``NULL`` is the deployment
+    #: sandbox (`/api/paper/*` with no account), which is why the unique index
+    #: tolerates many NULLs and only one row per real account.
+    trading_account_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     currency: Mapped[str] = mapped_column(String(8), default="USD")
     starting_balance: Mapped[float] = mapped_column(Float)
     balance: Mapped[float] = mapped_column(Float)

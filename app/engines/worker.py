@@ -133,24 +133,40 @@ class EngineWorker:
         self.started = False
 
     @property
-    def submits_to_broker(self) -> bool:
-        """True when a signal may become a broker order.
+    def executes(self) -> bool:
+        """True when this worker has an adapter *and* an execution engine.
 
-        ``demo`` and ``live`` are the two broker modes, read from
-        :data:`app.engines.wiring.BROKER_MODES` — the same tuple the engine
-        factory builds an adapter for. ``paper`` and ``disabled`` never submit.
-        Every live gate above this point — the deployment's AM-1 conjunction, the
-        account's own recorded authorisation, the risk gate and the kill switch —
-        has already decided whether an adapter and an execution engine exist for
-        this worker, so this property does not re-derive permission. It only
-        refuses to pretend that a paper mode is trading.
+        ``demo`` and ``live`` get a broker adapter; ``paper`` gets the account's
+        own ledger adapter; both act on a signal. Only ``disabled`` — or a mode
+        the factory refused — has neither, and that is the single case that
+        records a signal instead of acting on it.
         """
 
-        return bool(
-            self.mode in BROKER_MODES
-            and self.execution is not None
-            and self.adapter is not None
-        )
+        return self.execution is not None and self.adapter is not None
+
+    @property
+    def reaches_broker(self) -> bool:
+        """True only for the modes whose adapter talks to a broker.
+
+        A paper account fills in its own ledger; it must never be counted as a
+        broker session by a readiness report, an authorisation check or a
+        console card that is asking about a broker.
+        """
+
+        return self.mode in BROKER_MODES
+
+    @property
+    def submits_to_broker(self) -> bool:
+        """Whether a signal becomes an order anywhere — broker *or* ledger.
+
+        Kept under its historical name because the readiness reports and the
+        factory read it; :attr:`reaches_broker` is the question to ask when the
+        answer must be about a broker. ``paper`` returns ``True`` here now, which
+        is the whole point of the ledger adapter: a paper account that records a
+        signal and stops is not behaving like a demo account.
+        """
+
+        return self.executes
 
     # --- lifecycle -----------------------------------------------------
     def startup(self) -> dict[str, Any]:
@@ -365,15 +381,17 @@ class EngineWorker:
                 "message": self.block_reason,
             }
 
-        if not self.submits_to_broker:
-            # Paper mode: the signal is recorded, no broker order is created.
+        if not self.executes:
+            # No adapter and no execution engine: the mode is `disabled`, or the
+            # factory refused one. The signal is recorded, and the message names
+            # the mode rather than implying a paper fill.
             return {
                 **base,
-                "status": "paper",
-                "code": "PAPER_SIGNAL",
+                "status": "recorded",
+                "code": "NO_EXECUTION",
                 "message": (
-                    f"execution_mode is {self.mode}: the signal was recorded and no "
-                    "order was submitted"
+                    f"execution_mode is {self.mode}: the signal was recorded and "
+                    "nothing was executed"
                 ),
             }
 

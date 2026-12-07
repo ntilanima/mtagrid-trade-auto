@@ -53,20 +53,24 @@ class PaperTradingService:
 
     # --- account -------------------------------------------------------
     def get_account(self) -> PaperAccount:
-        """Return the single simulated paper account.
+        """Return the deployment sandbox ledger — and only the sandbox.
 
-        The account is selected deterministically (lowest id) so the balance a
-        report shows cannot change between requests when duplicate rows exist
-        from an older bootstrapping race.
+        A per-account paper ledger is now a row with ``trading_account_id`` set;
+        this selection is restricted to ``NULL`` so the sandbox can never start
+        spending a registered account's simulated money.
         """
 
         accounts = list(
-            self.session.execute(select(PaperAccount).order_by(PaperAccount.id)).scalars().all()
+            self.session.execute(
+                select(PaperAccount)
+                .where(PaperAccount.trading_account_id.is_(None))
+                .order_by(PaperAccount.id)
+            ).scalars().all()
         )
         if accounts:
             if len(accounts) > 1:
                 logger.warning(
-                    "Multiple paper accounts found; using id=%s of %s. "
+                    "Multiple sandbox paper accounts found; using id=%s of %s. "
                     "Backtest ledgers are separate and unaffected.",
                     accounts[0].id,
                     [account.id for account in accounts],

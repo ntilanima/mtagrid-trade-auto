@@ -208,7 +208,7 @@ def test_api_readiness_is_gate_by_gate_and_secret_free(clean_db, client, monkeyp
             "name": "Readiness",
             "broker": "ctrader",
             "environment": "demo",
-            "execution_mode": "paper",
+            "execution_mode": "demo",
         },
     ).json()
     client.put(
@@ -229,17 +229,48 @@ def test_api_readiness_is_gate_by_gate_and_secret_free(clean_db, client, monkeyp
     assert "readiness-access-value" not in response.text
     assert "readiness-secret-value" not in response.text
     # The symbol map is genuinely unknown until discovery runs, so the honest
-    # answer is "not ready yet" with that gate named. The account was created in
-    # ``paper`` mode on purpose, and paper is not trading: ``engine_wiring`` is the
-    # second, separate reason (AM-3). Both must be named for the report to mean
-    # what it says.
+    # answer is "not ready yet" with that gate named. The account is a *demo*
+    # cTrader account, which is the case this broker report is about: a paper-mode
+    # account now answers its own ledger question instead (see
+    # ``test_a_paper_account_gets_the_ledger_answer_not_the_broker_one`` below).
     assert body["ready"] is False
-    assert {row["gate"] for row in body["gates"] if not row["ok"]} == {
-        "engine_wiring",
-        "symbol_map",
-    }
+    assert {row["gate"] for row in body["gates"] if not row["ok"]} == {"symbol_map"}
     wiring = next(row for row in body["gates"] if row["gate"] == "engine_wiring")
-    assert "paper" in wiring["detail"]
+    assert wiring["ok"] is True
+    assert "demo" in wiring["detail"]
+
+
+def test_a_paper_account_gets_the_ledger_answer_not_the_broker_one(
+    clean_db, client, monkeypatch
+):
+    """The endpoint answers the question the account actually asks.
+
+    A paper account is executable — on its own ledger. Handing it to the broker
+    reports made a ready account read ``engine_wiring: false``, which is the same
+    confusion as showing a deployment transport as a registered account.
+    """
+
+    created = client.post(
+        "/api/accounts",
+        json={
+            "name": "Readiness paper",
+            "broker": "ctrader",
+            "environment": "demo",
+            "execution_mode": "paper",
+            "symbols": ["EURUSD"],
+            "timeframes": ["H1"],
+        },
+    ).json()
+
+    body = client.get(f"/api/accounts/{created['id']}/readiness").json()
+
+    assert body["broker"] == "paper"
+    assert body["simulated"] is True
+    assert body["reaches_broker"] is False
+    assert body["ready"] is True
+    gates = {row["gate"]: row for row in body["gates"]}
+    assert gates["broker"]["ok"] is True
+    assert "not required" in gates["broker"]["detail"]
 
 
 def test_api_readiness_for_mt5_names_the_gateway(clean_db, client, monkeypatch):
