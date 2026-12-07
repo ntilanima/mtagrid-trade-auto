@@ -5,6 +5,74 @@ where something is unproven it says so.
 
 ---
 
+## [Unreleased] — The Broker connections page is ordered by whose thing it is
+
+Reported as "mixed up", with a specific symptom: *a cTrader account was on the page
+after every account had been deleted, while an MT5 demo account was being created.*
+The cTrader account was real and correct — it comes from `CTRADER_*` in the server
+environment, and the page presented it beside the account registry as if it were one.
+The page mixed three different subjects in one column, and duplicated two of them.
+
+### Changed — `frontend/src/pages/Brokers.jsx` rewritten
+* **Ordered by ownership, not by data source:**
+  1. **Accounts — yours** (registry rows and their engines);
+  2. **Routing and permission** (what the engine would do with an order);
+  3. **Execution adapters** (what each broker reports about itself);
+  4. **Deployment transports** — collapsed, and labelled *from the server
+     environment*, because they are not accounts.
+* **The confusion is answered before it is created.** A two-column band at the top
+  states which rows are the operator's and which are the deployment's, and that
+  deleting an account does not remove a transport. It also states the count
+  ("There are none right now" / "1 registered").
+* **A "Needs attention" list, derived from the same facts the page renders**, so an
+  item can never point at a problem the page fails to show: engine `ERROR`/`BLOCKED`
+  with its `error_state`, missing credentials, `verification_pending`, a routed broker
+  with no session, and an unverified feed — each with the button that fixes it
+  (Settings → Account registry, Engines, or the transports panel). When nothing is
+  wrong the page says that instead.
+* **Accounts became cards, one per account**, with the registry status and the engine
+  state as *two* facts rather than one chip (a `verified` row is not a live session),
+  money that reads "not published" rather than `0.00`, the session line for MT5, and
+  four actions: *Open in Engines*, *Credentials & mode*, *Open/Close session*.
+* **The routing card now answers "can this broker send right now?"** per broker —
+  `routed`, `session`, `permission` — because "permitted" without a session is what
+  made the old page promise an order the engine would never send. Live posture keeps
+  its blocking reasons.
+
+### Removed
+* **`frontend/src/components/Mt5Panel.jsx`** — its account list duplicated the
+  registry, its session buttons now live on the account card, and its gateway/bridge
+  settings moved to the transports panel. Nothing else imported it.
+* The old per-broker "STANDBY" cards (a second copy of connected/balance/equity,
+  contradicting the adapter cards an inch above) and the standalone read-only cTrader
+  card, which was the thing being mistaken for an account.
+
+### Added — `frontend/src/components/BrokerTransports.jsx`
+One disclosure holding the three `.env`-owned connections: the MT5 gateway (with the
+exact missing variables as `needs MT5_BRIDGE_URL …`), the cTrader read-only account
+session (`Sync account`, `Verify market data`, money fields that say `Unavailable`
+instead of zero), and the market-data provider. The summary carries three status
+badges so the collapsed state is still informative. Presentational only: the page
+polls once and passes state down, so the MT5 permission used by the session buttons
+and by the panel cannot disagree.
+
+### Verified
+* `frontend`: `vite build` clean; `tests/test_console_smoke.py` renders the built
+  bundle in headless Chrome across `overview,risk,engines,accounts,brokers,automation`
+  with no uncaught exception (the harness that exists because a blank page once
+  shipped while the build said success).
+* Rendered against a throwaway database (migrated temp SQLite, `APP_ENV=development`,
+  real `.env` transports) in two states — **zero accounts** and **one MT5 demo account
+  with `STOPPED` engine** — and screenshotted through CDP at 1500 px. Two defects were
+  found that way and fixed before commit: a duplicated JSX fragment that printed
+  `) : null}` on the page and stretched an "Add an account" button into a violet slab,
+  and a single account leaving a dead column (cards are now full width, six metrics).
+  The first screenshot is what showed the original complaint was being answered: with
+  zero accounts the page now says so, and the cTrader session sits under *deployment
+  transports*, not among the accounts.
+
+---
+
 ## [Unreleased] — No fabricated cTrader account id; environment snapshots are pruned
 
 Two audit findings, both about the same habit: a value with no evidence behind it

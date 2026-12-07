@@ -1,13 +1,30 @@
 /**
- * Broker connections — read-only by design.
+ * Broker connections — three questions, three sections.
  *
- * Credentials live in the server environment and are never collected here. The
- * page reports what the adapters say, including the capabilities they do not
- * have, rather than offering a form that cannot work.
+ * The page used to answer all three at once, in one column, and the result was
+ * unreadable: an adapter card, a "STANDBY" card and a session panel could each
+ * describe the same broker, and a cTrader account appeared beside the account
+ * registry even when the registry was empty. That last one was the worst
+ * confusion, because it looked like a deleted account had come back. It had not:
+ * that account comes from `CTRADER_*` in the server environment, not from the
+ * registry.
+ *
+ * So the page is ordered by *whose* thing it is:
+ *
+ *   1. Registered accounts     — rows the operator created; deleting one removes
+ *                                it here, and its engine with it;
+ *   2. Routing and permission  — what the engine would do with an order;
+ *   3. Execution adapters      — the transport each broker reports;
+ *   4. Deployment transports   — the connections `.env` owns, collapsed because
+ *                                they are not accounts and are rarely what an
+ *                                operator came here to change.
+ *
+ * Read-only by design: there is no credential form (secrets belong in the server
+ * environment) and no order route (an account's engine owns that).
  */
 import { useState } from 'react';
-import { Info, Lock, Plus, RefreshCw, ShieldCheck } from 'lucide-react';
-import { Badge, Button, Callout, Card, ErrorNote, Loading, SectionHeader } from '../components/ui.jsx';
+import { AlertTriangle, CheckCircle2, Info, Lock, Plus, RefreshCw } from 'lucide-react';
+import { Badge, Button, Card, ErrorNote, Loading, SectionHeader } from '../components/ui.jsx';
 import { endpoints } from '../lib/api.js';
 import { useApi } from '../lib/hooks.js';
 import {
@@ -17,10 +34,15 @@ import {
   routingLabel,
 } from '../lib/brokers.js';
 import { money, timestamp } from '../lib/format.js';
-import Mt5Panel from '../components/Mt5Panel';
+import BrokerTransports from '../components/BrokerTransports.jsx';
 
-function valueOrUnavailable(value, formatter) {
-  return value === null || value === undefined ? 'Unavailable' : formatter(value);
+function Field({ label, children, mono = true }) {
+  return (
+    <div>
+      <div className="text-[10px] uppercase tracking-wider text-muted">{label}</div>
+      <div className={`mt-0.5 text-zinc-300 ${mono ? 'font-mono' : ''}`}>{children}</div>
+    </div>
+  );
 }
 
 function HealthRow({ label, value }) {
@@ -32,22 +54,22 @@ function HealthRow({ label, value }) {
   );
 }
 
-function BrokerStateCard({ name, health, error, note }) {
+/** One adapter's own account of itself — state and capability, no money. */
+export function AdapterCard({ name, health, error, note }) {
   const state = health?.state || (error ? 'unavailable' : 'unknown');
-  const tone = brokerStateTone(state);
   const simulated = Boolean(health?.simulated);
   return (
     <Card className="p-3.5 space-y-2">
       <div className="flex items-start justify-between gap-2">
         <div>
-          <h2 className="text-sm font-semibold">{name}</h2>
+          <h3 className="text-sm font-semibold">{name}</h3>
           <p className="text-[11px] text-muted">
             {simulated
               ? 'simulated terminal — no broker is contacted'
               : 'reported by the adapter and the terminal/bridge'}
           </p>
         </div>
-        <Badge variant={tone}>{brokerStateLabel(state)}</Badge>
+        <Badge variant={brokerStateTone(state)}>{brokerStateLabel(state)}</Badge>
       </div>
       <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 text-[11px] font-mono">
         <HealthRow label="Connected" value={health?.connected ? 'yes' : 'no'} />
@@ -55,9 +77,8 @@ function BrokerStateCard({ name, health, error, note }) {
         <HealthRow
           label="Demo verified"
           value={
-            //: Absent is not "no": the cTrader adapter reports no such field, and the card
-            //: used to answer "no" on its behalf. A simulator's verification is also not a
-            //: broker's verification, so it says which it is.
+            // Absent is not "no": the cTrader adapter reports no such field, and a
+            // simulator's verification is not a broker's verification.
             health?.account_verified === undefined || health?.account_verified === null
               ? 'not reported'
               : simulated
@@ -81,58 +102,281 @@ function BrokerStateCard({ name, health, error, note }) {
       {health?.detail ? <p className="text-[11px] text-zinc-400">{health.detail}</p> : null}
       {note ? <p className="text-[11px] text-amber-200/90">{note}</p> : null}
       {error ? (
-        <p className="text-[11px] text-rose-300">Health unavailable: {error.message || 'request failed'}</p>
+        <p className="text-[11px] text-rose-300">
+          Health unavailable: {error.message || 'request failed'}
+        </p>
       ) : null}
     </Card>
   );
 }
 
+
+/**
+ * One registered account and its engine.
+ *
+ * The registry row and the engine are two different facts — "its credentials
+ * were accepted" and "a process is trading it" — so they are shown as two rows
+ * rather than merged into one status chip, which is what made a verified row
+ * look like a live session.
+ */
+function AccountCard({
+  row,
+  engine,
+  link,
+  mt5Permitted,
+  busy,
+  onOpenSession,
+  onCloseSession,
+  navigate,
+}) {
+  const isMt5 = String(row.broker || '').toLowerCase() === 'mt5';
+  const engineState = engine?.state || 'NO ENGINE';
+  const engineTone = ['RUNNING', 'LIVE'].includes(engineState)
+    ? 'success'
+    : ['ERROR', 'BLOCKED'].includes(engineState)
+      ? 'danger'
+      : 'neutral';
+  const lastSeen =
+    engine?.last_execution_at ||
+    engine?.last_market_data_at ||
+    engine?.heartbeat_at ||
+    row.last_snapshot_at ||
+    row.last_verified_at;
+  const currency = row.currency || 'USD';
+
+  return (
+    <Card className="p-3.5 space-y-3">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div>
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-sm font-semibold">{row.name}</h3>
+            <span className="text-[11px] font-mono text-muted">{row.account || '—'}</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 mt-1">
+            <Badge variant="neutral">{String(row.broker).toUpperCase()}</Badge>
+            <Badge variant={row.environment === 'demo' ? 'success' : 'warning'}>
+              {String(row.environment).toUpperCase()}
+            </Badge>
+            <Badge variant={row.execution_mode === 'disabled' ? 'neutral' : 'purple'}>
+              MODE {String(row.execution_mode).toUpperCase()}
+            </Badge>
+            {row.live_trading_authorised ? <Badge variant="warning">LIVE AUTHORISED</Badge> : null}
+          </div>
+        </div>
+        <Badge variant={engineTone}>ENGINE {engineState}</Badge>
+      </div>
+
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-[11px]">
+        <Field label="Strategy">
+          {row.strategy_key}
+          <div className="text-muted">{(row.symbols || []).join(', ') || 'no symbols'}</div>
+        </Field>
+        <Field label="Registration">
+          <Badge variant={row.status === 'verified' ? 'success' : 'warning'}>{row.status}</Badge>
+          {row.is_enabled ? null : <div className="text-muted mt-0.5">disabled</div>}
+        </Field>
+        <Field label="Credentials">{row.credentials?.present ? 'stored' : 'missing'}</Field>
+        <Field label="Balance">
+          {row.last_balance === null || row.last_balance === undefined
+            ? 'not published'
+            : money(row.last_balance, currency)}
+        </Field>
+        <Field label="Equity">
+          {row.last_equity === null || row.last_equity === undefined
+            ? 'not published'
+            : money(row.last_equity, currency)}
+        </Field>
+        <Field label="Last activity">{lastSeen ? timestamp(lastSeen) : 'never'}</Field>
+      </div>
+
+      {isMt5 ? (
+        <div className="text-[11px] font-mono text-zinc-400">
+          session: {link?.state || 'DISCONNECTED'}
+          {link?.server ? ` · ${link.server}` : ''}
+          {link?.login ? ` · login ${link.login}` : ''}
+          {link?.verified ? ' · verified' : ''}
+        </div>
+      ) : null}
+
+      {engine?.error_state ? (
+        <div className="p-2.5 rounded border border-rose-500/30 bg-rose-500/10 text-[11px] text-rose-200 font-mono">
+          {engine.error_state}
+        </div>
+      ) : null}
+
+      <div className="flex flex-wrap gap-1.5">
+        <Button variant="secondary" onClick={() => navigate?.('engines', { accountId: row.id })}>
+          Open in Engines
+        </Button>
+        <Button
+          variant="ghost"
+          onClick={() => navigate?.('settings', { tab: 'account-registry', accountId: row.id })}
+        >
+          Credentials &amp; mode
+        </Button>
+        {isMt5 ? (
+          <>
+            <Button
+              variant="secondary"
+              disabled={!mt5Permitted || busy === `open-${row.id}`}
+              title={
+                mt5Permitted
+                  ? 'Open (or re-open) this account’s MT5 session'
+                  : 'This deployment cannot open an MT5 session: see Deployment transports'
+              }
+              onClick={() => onOpenSession?.(row.id)}
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              {busy === `open-${row.id}` ? 'Opening…' : 'Open session'}
+            </Button>
+            <Button
+              variant="ghost"
+              disabled={busy === `close-${row.id}`}
+              onClick={() => onCloseSession?.(row.id)}
+            >
+              Close session
+            </Button>
+          </>
+        ) : null}
+      </div>
+    </Card>
+  );
+}
+
+
+const BROKER_NAME = { mt5: 'MetaTrader 5', ctrader: 'cTrader' };
+
 export default function Brokers({ notify, status, navigate }) {
   const autotrader = useApi(() => endpoints.autotrader(), [], { pollMs: 20000 });
-  const health = useApi(() => endpoints.marketDataHealth(), [], { pollMs: 30000 });
-  const ctrader = useApi(() => endpoints.ctraderAccount(), [], { pollMs: 30000 });
-  const executionHealth = useApi(() => endpoints.brokerHealth(), [], { pollMs: 20000 });
-  //: The page reported adapter and feed state but never the *accounts*. A deployment with
-  //: a registered, credentialled account and a STOPPED engine looked identical to one with
-  //: nothing configured — while the cTrader card said "Account: Unavailable".
+  const brokersHealth = useApi(() => endpoints.brokerHealth(), [], { pollMs: 20000 });
+  const providerHealth = useApi(() => endpoints.marketDataHealth(), [], { pollMs: 30000 });
+  const ctraderAccount = useApi(() => endpoints.ctraderAccount(), [], { pollMs: 30000 });
   const registry = useApi(() => endpoints.accounts(), [], { pollMs: 30000 });
   const engines = useApi(() => endpoints.engines(), [], { pollMs: 30000 });
+  //: One read of MT5 status serves both the session buttons on the account cards
+  //: and the transport panel below, so the two cannot disagree about what is
+  //: permitted.
+  const mt5Status = useApi(() => endpoints.mt5Status(), [], { pollMs: 20000 });
+  const mt5Accounts = useApi(() => endpoints.mt5Accounts(), [], { pollMs: 20000 });
+
   const [busy, setBusy] = useState(null);
   const [actionError, setActionError] = useState(null);
   const [verification, setVerification] = useState(null);
 
   const data = autotrader.data;
-  const brokers = data?.brokers || [];
-  const provider = health.data || {};
-  const account = ctrader.data || {};
-  const connected = Boolean(account.verified && account.connected);
-  //: Routing is reported by the health probe and by the panel; either answer is
-  //: the same setting. Never inferred from "which brokers are configured".
-  const routing = executionHealth.data?.routing || data?.authorisation?.routing || null;
+  const account = ctraderAccount.data || {};
+  const provider = providerHealth.data || {};
+  const healthBrokers = brokersHealth.data?.brokers || {};
+  const routing = brokersHealth.data?.routing || data?.authorisation?.routing || null;
   const dualExecution = Boolean(data?.authorisation?.dual_execution);
-  const accountRows = registry.data?.accounts || [];
-  //: Live posture comes from the server (`/api/status.live_trading`), never from
-  //: this file. The card used to assert that live trading was impossible, which
-  //: AM-1 and AM-2 made false: it is now a conjunction, and the missing condition
-  //: has a name.
-  const livePermitted = Boolean(status?.live_trading?.permitted);
-  const liveAuthorised = Boolean(status?.live_trading?.authorised);
-  const liveReasons = status?.live_trading?.blocking_reasons || [];
+  const layerEnabled = Boolean(brokersHealth.data?.layer_enabled);
+
+  const rows = registry.data?.accounts || [];
   const engineByAccount = new Map(
     (engines.data?.engines || []).map((engine) => [engine.account_id, engine]),
   );
+  const linkByAccount = new Map(
+    (mt5Accounts.data?.accounts || []).map((row) => [row.id, row.link]),
+  );
+  const ctraderSessionOpen = Boolean(account.verified && account.connected);
+  const mt5Permitted = Boolean(mt5Status.data?.permitted);
+
+  //: Live posture comes from the server (`/api/status.live_trading`), never from
+  //: this file: it is a conjunction, and the missing condition has a name.
+  const livePermitted = Boolean(status?.live_trading?.permitted);
+  const liveAuthorised = Boolean(status?.live_trading?.authorised);
+  const liveReasons = status?.live_trading?.blocking_reasons || [];
+
+  const permissionFor = (broker) =>
+    describeBrokerPermission(data?.broker_permissions?.[broker], {
+      connected: Boolean(healthBrokers[broker]?.connected),
+    });
+
+  const scrollTo = (id) => {
+    const target = document.getElementById(id);
+    if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+
+
+  /**
+   * Everything on this page that is currently *wrong*, in the operator's terms.
+   *
+   * Derived from the same facts the sections render, so an item can never point
+   * at a problem the page then fails to show.
+   */
+  const attention = [];
+  for (const row of rows) {
+    const engine = engineByAccount.get(row.id);
+    const openSettings = () => navigate?.('settings', { tab: 'account-registry', accountId: row.id });
+    const openEngines = () => navigate?.('engines', { accountId: row.id });
+    if (!engine) {
+      attention.push({
+        id: `no-engine-${row.id}`,
+        tone: 'warning',
+        title: `${row.name} has no engine`,
+        detail: 'An account without an engine records signals but never trades.',
+        action: { label: 'Open Settings', onClick: openSettings },
+      });
+    } else if (['ERROR', 'BLOCKED'].includes(engine.state)) {
+      attention.push({
+        id: `engine-${row.id}`,
+        tone: 'danger',
+        title: `${row.name}: engine ${engine.state}`,
+        detail: engine.error_state || 'The engine stopped rather than retrying blind.',
+        action: { label: 'Open in Engines', onClick: openEngines },
+      });
+    }
+    if (!row.credentials?.present) {
+      attention.push({
+        id: `creds-${row.id}`,
+        tone: 'danger',
+        title: `${row.name} has no stored credentials`,
+        detail: 'Nothing can verify or trade this account until its credentials are stored.',
+        action: { label: 'Store credentials', onClick: openSettings },
+      });
+    } else if (row.status === 'verification_pending') {
+      attention.push({
+        id: `verify-${row.id}`,
+        tone: 'warning',
+        title: `${row.name}: registration not verified yet`,
+        detail: 'The credentials were accepted at registration; no session has proved them since.',
+        action: { label: 'Open in Engines', onClick: openEngines },
+      });
+    }
+  }
+  for (const broker of ['mt5', 'ctrader']) {
+    const permission = permissionFor(broker);
+    if (permission.routed && !healthBrokers[broker]?.connected) {
+      attention.push({
+        id: `session-${broker}`,
+        tone: 'warning',
+        title: `${BROKER_NAME[broker]} is routed but has no execution session`,
+        detail: 'Nothing can be sent to it until a session is open for one of its accounts.',
+        action: { label: 'See accounts', onClick: () => scrollTo('registered-accounts') },
+      });
+    }
+  }
+  if (!provider.simulated && provider.name && !provider.verified) {
+    attention.push({
+      id: 'feed',
+      tone: 'danger',
+      title: 'Market data is not verified',
+      detail: provider.detail || 'No genuine candle has been proven for this deployment yet.',
+      action: { label: 'Deployment transports', onClick: () => scrollTo('deployment-transports') },
+    });
+  }
 
   const syncAccount = async () => {
     setBusy('sync');
     setActionError(null);
     try {
       const snapshot = await endpoints.ctraderSync();
-      ctrader.setData(snapshot);
+      ctraderAccount.setData(snapshot);
       notify?.(
         snapshot.verified
           ? `cTrader demo account verified · ${snapshot.account || 'masked id'}`
-          : 'cTrader account sync did not verify: see the error below',
-        snapshot.verified ? 'info' : 'warning'
+          : 'cTrader account sync did not verify: see the error under Deployment transports',
+        snapshot.verified ? 'info' : 'warning',
       );
     } catch (err) {
       setActionError(err);
@@ -148,13 +392,13 @@ export default function Brokers({ notify, status, navigate }) {
     try {
       const result = await endpoints.ctraderVerify();
       setVerification(result);
-      if (result.account) ctrader.setData(result.account);
-      await health.refresh();
+      if (result.account) ctraderAccount.setData(result.account);
+      await providerHealth.refresh();
       notify?.(
         result.market_data?.ok
           ? 'Genuine cTrader candles verified'
           : 'Market-data verification failed: no candles were substituted',
-        result.market_data?.ok ? 'info' : 'warning'
+        result.market_data?.ok ? 'info' : 'warning',
       );
     } catch (err) {
       setActionError(err);
@@ -164,33 +408,192 @@ export default function Brokers({ notify, status, navigate }) {
     }
   };
 
+  const mt5SessionAct = async (key, fn, message) => {
+    setBusy(key);
+    setActionError(null);
+    try {
+      await fn();
+      notify?.(message, 'info');
+      await Promise.all([mt5Accounts.refresh(), registry.refresh(), engines.refresh()]);
+    } catch (err) {
+      setActionError(err);
+      notify?.(err.message || 'MT5 session action failed', 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
   return (
     <div className="space-y-5">
       <SectionHeader
         title="Broker connections"
-        subtitle="Adapter status and capability. There is no credential form: secrets belong in the server environment, not in a browser."
+        subtitle="The accounts you registered, what the engine would do with an order, and the transports this deployment runs. No credential is ever requested here."
         badge={<Badge variant="success">NO SECRETS IN THE UI</Badge>}
+        right={
+          <>
+            <Badge variant={routing === 'hybrid' ? 'purple' : 'neutral'}>
+              {routingLabel(routing).toUpperCase()}
+            </Badge>
+            <Badge variant={livePermitted ? 'warning' : 'success'}>
+              <Lock className="w-3 h-3" /> LIVE {livePermitted ? 'PERMITTED' : 'LOCKED'}
+            </Badge>
+          </>
+        }
       />
 
-      <Callout tone="info" title="Intended hybrid architecture">
-        Central intelligence (market data → indicators → strategy → risk) is broker-independent. The adapter layer maps the
-        same normalised intent onto MT5 or cTrader, and each adapter reports its own capability. Only demo/simulated
-        execution is reachable in this build.
-      </Callout>
+      {/*
+        The confusion this page caused, answered once and at the top: a cTrader
+        account was visible with an empty registry, and it looked like a deleted
+        account had come back. Two different owners, two different rows.
+      */}
+      <div className="grid gap-3 sm:grid-cols-2">
+        <Card className="p-3 space-y-1">
+          <div className="flex items-center gap-2 text-xs font-semibold text-zinc-200">
+            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" /> Accounts — yours
+          </div>
+          <p className="text-[11px] text-zinc-400">
+            Rows you added in Settings → Account registry.{' '}
+            {rows.length === 0 ? 'There are none right now.' : `${rows.length} registered.`} Deleting
+            one removes it here, and its engine with it.
+          </p>
+        </Card>
+        <Card className="p-3 space-y-1">
+          <div className="flex items-center gap-2 text-xs font-semibold text-zinc-200">
+            <Info className="w-3.5 h-3.5 text-sky-400" /> Transports — the deployment's
+          </div>
+          <p className="text-[11px] text-zinc-400">
+            The MT5 gateway, the cTrader read-only session and the market-data feed come from the
+            server environment (<span className="font-mono">.env</span>). They exist with zero
+            accounts registered, and deleting an account does not remove them.
+          </p>
+        </Card>
+      </div>
 
-      <Mt5Panel notify={notify} />
-
-      <Card className="p-3 space-y-2">
-        <div className="flex flex-wrap items-center gap-2 text-[11px]">
-          <span className="uppercase tracking-wider text-zinc-400">Actual routing</span>
-          <Badge variant={routing === 'hybrid' ? 'purple' : 'neutral'}>{routingLabel(routing).toUpperCase()}</Badge>
-          <Badge variant={dualExecution ? 'warning' : 'neutral'}>
-            DUAL EXECUTION: {dualExecution ? 'ON' : 'OFF'}
-          </Badge>
-          <Badge variant={executionHealth.data?.layer_enabled ? 'warning' : 'neutral'}>
-            LAYER: {executionHealth.data?.layer_enabled ? 'ENABLED' : 'DISABLED'}
-          </Badge>
+      {attention.length ? (
+        <Card className="p-3.5 space-y-2 border-amber-500/25">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-400" />
+            <h2 className="text-sm font-semibold">Needs attention</h2>
+            <Badge variant="warning">{attention.length}</Badge>
+          </div>
+          <ul className="divide-y divide-[#1E2230]">
+            {attention.map((item) => (
+              <li key={item.id} className="py-2 flex flex-wrap items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-xs text-zinc-200">{item.title}</div>
+                  <div className="text-[11px] text-muted font-mono break-words">{item.detail}</div>
+                </div>
+                <Button variant="secondary" className="shrink-0" onClick={item.action.onClick}>
+                  {item.action.label}
+                </Button>
+              </li>
+            ))}
+          </ul>
+        </Card>
+      ) : rows.length ? (
+        <div className="flex items-center gap-2 text-[11px] text-emerald-300">
+          <CheckCircle2 className="w-3.5 h-3.5" /> Nothing needs attention: every account has an
+          engine, and every routed broker has a session.
         </div>
+      ) : null}
+
+      <section id="registered-accounts" className="space-y-2.5">
+        <div className="flex flex-wrap items-end justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold">Registered accounts</h2>
+            <p className="text-[11px] text-muted">
+              Each row is an account, its engine and its own session. A row being{' '}
+              <span className="font-mono">verified</span> means its credentials were accepted at
+              registration — it is not a live session, which is what the adapter cards below report.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge variant="neutral">
+              {rows.length} account{rows.length === 1 ? '' : 's'}
+            </Badge>
+            <Badge variant="neutral">
+              {engineByAccount.size} engine{engineByAccount.size === 1 ? '' : 's'}
+            </Badge>
+            <Button
+              variant="secondary"
+              onClick={() => navigate?.('settings', { tab: 'account-registry' })}
+            >
+              <Plus className="w-3.5 h-3.5" /> Add account
+            </Button>
+          </div>
+        </div>
+
+        {registry.error ? (
+          <p className="text-[11px] text-rose-300">
+            Account registry unavailable: {registry.error.message || 'request failed'}
+          </p>
+        ) : null}
+
+        {rows.length ? (
+          <div className="space-y-3">
+            {rows.map((row) => (
+              <AccountCard
+                key={row.id}
+                row={row}
+                engine={engineByAccount.get(row.id)}
+                link={linkByAccount.get(row.id)}
+                mt5Permitted={mt5Permitted}
+                busy={busy}
+                onOpenSession={(id) =>
+                  mt5SessionAct(
+                    `open-${id}`,
+                    () => endpoints.mt5OpenSession(id),
+                    'MT5 session verified',
+                  )
+                }
+                onCloseSession={(id) =>
+                  mt5SessionAct(
+                    `close-${id}`,
+                    () => endpoints.mt5CloseSession(id),
+                    'MT5 session closed',
+                  )
+                }
+                navigate={navigate}
+              />
+            ))}
+          </div>
+        ) : (
+          <Card className="p-6 text-center space-y-2">
+            <h3 className="text-sm font-semibold">No accounts registered</h3>
+            <p className="text-[11px] text-muted max-w-xl mx-auto">
+              Adding one also registers its engine (left <span className="font-mono">STOPPED</span>),
+              so the remaining steps are its credentials and its execution mode. The transports
+              further down are not accounts: they come from the server environment.
+            </p>
+            <Button onClick={() => navigate?.('settings', { tab: 'account-registry' })}>
+              <Plus className="w-3.5 h-3.5" /> Add an account
+            </Button>
+          </Card>
+        )}
+      </section>
+
+      <Card className="p-3.5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold">Routing and permission</h2>
+            <p className="text-[11px] text-muted">
+              What the engine would do with an order — a different question from whether a session
+              happens to be open.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Badge variant={routing === 'hybrid' ? 'purple' : 'neutral'}>
+              ROUTING {routingLabel(routing).toUpperCase()}
+            </Badge>
+            <Badge variant={dualExecution ? 'warning' : 'neutral'}>
+              DUAL EXECUTION {dualExecution ? 'ON' : 'OFF'}
+            </Badge>
+            <Badge variant={layerEnabled ? 'warning' : 'neutral'}>
+              LAYER {layerEnabled ? 'ENABLED' : 'DISABLED'}
+            </Badge>
+          </div>
+        </div>
+
         <p className="text-[11px] text-muted">
           {routing === 'hybrid'
             ? dualExecution
@@ -198,318 +601,49 @@ export default function Brokers({ notify, status, navigate }) {
               : 'Hybrid routing with dual execution off: the primary platform receives the order and the second broker stays idle for that signal.'
             : `Only ${routingLabel(routing)} receives orders. The other adapter is still reported below, because "reachable" and "routed" are different questions.`}
         </p>
-      </Card>
 
-      <div className="grid gap-3 sm:grid-cols-2">
-        <BrokerStateCard
-          name="MetaTrader 5 execution"
-          health={executionHealth.data?.brokers?.mt5}
-          error={executionHealth.error}
-        />
-        <BrokerStateCard
-          name="cTrader execution"
-          health={executionHealth.data?.brokers?.ctrader}
-          error={executionHealth.error}
-          note={
-            connected && !executionHealth.data?.brokers?.ctrader?.connected
-              ? 'The read-only account session below is open; execution is a separate transport and is not.'
-              : null
-          }
-        />
-      </div>
-
-      <Card className="p-3.5 space-y-2">
-        <div className="flex flex-wrap items-start justify-between gap-2">
-          <div>
-            <h2 className="text-sm font-semibold">Registered accounts</h2>
-            <p className="text-[11px] text-muted">
-              The account rows this deployment knows, with the engine registered against each. A row being
-              <span className="font-mono"> verified </span> means its credentials were accepted at registration —
-              it is not a live session, which is what the adapter cards above report.
-            </p>
-          </div>
-          <div className="flex items-center gap-2">
-            <Badge variant="neutral">{accountRows.length} account{accountRows.length === 1 ? '' : 's'}</Badge>
-            <Badge variant="neutral">{engineByAccount.size} engine{engineByAccount.size === 1 ? '' : 's'}</Badge>
-          </div>
-        </div>
-
-        {registry.error ? (
-          <p className="text-[11px] text-rose-300">Account registry unavailable: {registry.error.message || 'request failed'}</p>
-        ) : null}
-
-        {accountRows.length ? (
-          <div className="overflow-x-auto">
-            <table className="w-full text-[11px] text-left min-w-[720px]">
-              <thead className="text-zinc-400 border-b border-[#1E2230]">
-                <tr>
-                  <th className="p-2">Account</th>
-                  <th className="p-2">Broker / environment</th>
-                  <th className="p-2">Mode</th>
-                  <th className="p-2">Strategy</th>
-                  <th className="p-2">Registry</th>
-                  <th className="p-2">Credentials</th>
-                  <th className="p-2">Engine</th>
-                  <th className="p-2">Last activity</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#1E2230] font-mono">
-                {accountRows.map((row) => {
-                  const engine = engineByAccount.get(row.id);
-                  const state = engine?.state || 'NO ENGINE';
-                  const tone = ['RUNNING', 'LIVE'].includes(state)
-                    ? 'success'
-                    : ['ERROR', 'BLOCKED'].includes(state)
-                      ? 'danger'
-                      : 'neutral';
-                  const lastSeen = engine?.last_execution_at || engine?.last_market_data_at || engine?.heartbeat_at;
-                  return (
-                    <tr key={row.id}>
-                      <td className="p-2">
-                        <span className="font-sans font-semibold text-zinc-100">{row.name}</span>
-                        <div className="text-muted">{row.account || '—'}</div>
-                      </td>
-                      <td className="p-2">
-                        {row.broker} · {row.environment}
-                      </td>
-                      <td className="p-2">
-                        {row.execution_mode}
-                        {row.live_trading_authorised ? '' : <div className="text-muted">live not authorised</div>}
-                      </td>
-                      <td className="p-2">
-                        {row.strategy_key}
-                        <div className="text-muted">{(row.symbols || []).join(', ') || '—'}</div>
-                      </td>
-                      <td className="p-2">
-                        <Badge variant={row.status === 'verified' ? 'success' : 'warning'}>{row.status}</Badge>
-                        {row.is_enabled ? null : <div className="text-muted">disabled</div>}
-                      </td>
-                      <td className="p-2">{row.credentials?.present ? 'present' : 'missing'}</td>
-                      <td className="p-2">
-                        <Badge variant={tone}>{state}</Badge>
-                        {engine?.error_state ? <div className="text-rose-300">{engine.error_state}</div> : null}
-                      </td>
-                      <td className="p-2 text-muted">{lastSeen ? timestamp(lastSeen) : 'never'}</td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        ) : (
-          <div className="space-y-2">
-            <p className="text-[11px] text-amber-200">
-              No account is registered. Adding one now also registers its engine (left `STOPPED`), so the
-              remaining steps are its credentials and its execution mode.
-            </p>
-            <Button variant="secondary" onClick={() => navigate?.('settings', { tab: 'account-registry' })}>
-              <Plus className="w-3.5 h-3.5" /> Add an account
-            </Button>
-          </div>
-        )}
-      </Card>
-
-      <ErrorNote
-        error={actionError || autotrader.error || health.error || ctrader.error}
-        onRetry={() => {
-          autotrader.refresh();
-          health.refresh();
-          ctrader.refresh();
-        }}
-      />
-      {(autotrader.loading && !data) || (health.loading && !health.data) ? <Loading /> : null}
-
-      <Card className={`p-4 space-y-3 ${connected ? 'border-emerald-500/25' : 'border-amber-500/25'}`}>
-        <div className="flex flex-wrap items-start justify-between gap-2">
-          <div>
-            <h2 className="text-sm font-semibold">cTrader demo account · read-only</h2>
-            <p className="text-xs text-zinc-400">
-              Broker-reported values from the account-only transport. Equity and margin show
-              <span className="font-mono"> Unavailable </span>
-              when cTrader does not publish them; the balance is never substituted.
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <Badge variant={connected ? 'success' : account.error ? 'danger' : 'warning'}>
-              {connected ? 'CONNECTED' : account.error ? 'ERROR' : 'NOT VERIFIED'}
-            </Badge>
-            <Button
-              variant="secondary"
-              onClick={syncAccount}
-              disabled={busy !== null}
-              title="Open a read-only cTrader account session and read the account snapshot"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${busy === 'sync' ? 'animate-spin' : ''}`} /> Sync account
-            </Button>
-            <Button
-              onClick={verifyFeed}
-              disabled={busy !== null}
-              title="Fetch genuine cTrader candles and report freshness; nothing is substituted"
-            >
-              <ShieldCheck className="w-3.5 h-3.5" /> {busy === 'verify' ? 'Verifying…' : 'Verify market data'}
-            </Button>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-2 text-xs font-mono">
-          {[
-            ['Broker', account.broker || '—'],
-            ['Account', account.account || 'Unavailable'],
-            ['Environment', String(account.environment || 'demo').toUpperCase()],
-            ['Connection', connected ? 'Connected' : 'Disconnected'],
-            ['Balance', valueOrUnavailable(account.balance, (v) => money(v, account.currency || 'USD'))],
-            ['Currency', account.currency || 'Unavailable'],
-            ['Equity', valueOrUnavailable(account.equity, (v) => money(v, account.currency || 'USD'))],
-            ['Used margin', valueOrUnavailable(account.used_margin, (v) => money(v, account.currency || 'USD'))],
-            ['Free margin', valueOrUnavailable(account.free_margin, (v) => money(v, account.currency || 'USD'))],
-            ['Leverage', account.leverage ? `1:${account.leverage}` : 'Unavailable'],
-            ['Last sync', account.last_sync ? timestamp(account.last_sync) : 'Never'],
-            ['Money digits', account.money_digits ?? 'Unavailable'],
-          ].map(([label, value]) => (
-            <div key={label} className="p-2.5 rounded bg-[#0B0D12] border border-[#1E2230]">
-              <div className="text-[10px] uppercase text-muted font-sans">{label}</div>
-              <div className="mt-1 break-words">{value}</div>
-            </div>
-          ))}
-        </div>
-
-        <div className="flex flex-wrap gap-1.5">
-          {[
-            ['API approved', account.configuration?.api_approved],
-            ['Transport enabled', account.configuration?.transport_enabled],
-          ].map(([label, ok]) => (
-            <Badge key={label} variant={ok ? 'success' : 'danger'}>
-              {label}: {ok ? 'YES' : 'NO'}
-            </Badge>
-          ))}
-          {/* AM-2: the declaration is a value, not a "demo-only" yes/no. */}
-          <Badge variant={account.configuration?.is_demo ? 'success' : 'warning'}>
-            ENV: {account.configuration?.is_demo ? 'DEMO' : 'LIVE'}
-          </Badge>
-        </div>
-
-        {!account.available && !account.error ? (
-          <p className="text-[11px] text-amber-200/90">
-            No cTrader session is open, so every value above is <span className="font-mono">Unavailable</span>{' '}
-            rather than zero — the balance is never substituted. <span className="font-mono">Sync account</span>{' '}
-            opens a read-only account session; <span className="font-mono">Verify market data</span> fetches genuine
-            candles through it and reports their age.
-          </p>
-        ) : null}
-        {account.error ? (
-          <div className="p-2.5 rounded border border-rose-500/30 bg-rose-500/10 text-[11px] text-rose-200 font-mono">
-            {account.error.code}: {account.error.message}
-          </div>
-        ) : null}
-
-        {Array.isArray(account.warnings) && account.warnings.length ? (
-          <ul className="text-[11px] text-amber-200/90 list-disc list-inside space-y-0.5">
-            {account.warnings.map((warning) => (
-              <li key={warning}>{warning}</li>
-            ))}
-          </ul>
-        ) : null}
-
-        {verification?.market_data ? (
-          <div
-            className={`p-2.5 rounded border text-[11px] font-mono ${
-              verification.market_data.ok
-                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
-                : 'border-rose-500/30 bg-rose-500/10 text-rose-200'
-            }`}
-          >
-            {verification.market_data.ok ? (
-              <>
-                {verification.market_data.source} · {verification.market_data.symbol}{' '}
-                {verification.market_data.timeframe} · {verification.market_data.rows} closed candles · last{' '}
-                {timestamp(verification.market_data.last_candle_at)} ·{' '}
-                {verification.market_data.fresh ? 'fresh' : 'stale'}
-              </>
-            ) : (
-              <>
-                {verification.market_data.error?.code}: {verification.market_data.error?.message}
-              </>
-            )}
-          </div>
-        ) : null}
-      </Card>
-
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        {brokers.map((broker) => {
-          const permission = describeBrokerPermission(data?.broker_permissions?.[broker.name], {
-            connected: Boolean(broker.connected),
-          });
-          return (
-            <Card key={broker.name} className="p-4 space-y-3">
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <h2 className="text-sm font-semibold uppercase">{broker.name}</h2>
-                  <p className="text-xs text-zinc-400">
-                    {broker.connected ? `Connected · ${broker.environment}` : 'Not connected'}
-                  </p>
+        <div className="grid gap-2 sm:grid-cols-2">
+          {['mt5', 'ctrader'].map((broker) => {
+            const permission = permissionFor(broker);
+            const routed = Boolean(data?.broker_permissions?.[broker]?.routed);
+            const connected = Boolean(healthBrokers[broker]?.connected);
+            const canSendNow = permission.effective && connected;
+            return (
+              <div
+                key={broker}
+                className="rounded-lg border border-[#1E2230] bg-[#0B0D12] p-2.5 space-y-1"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold">{BROKER_NAME[broker]}</span>
+                  <Badge variant={canSendNow ? 'warning' : 'neutral'}>
+                    {canSendNow ? 'CAN SEND NOW' : 'CANNOT SEND'}
+                  </Badge>
                 </div>
-                <Badge variant={broker.connected ? 'success' : 'neutral'}>
-                  {broker.connected ? 'CONNECTED' : 'STANDBY'}
-                </Badge>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2 text-xs">
-                <div className="p-2.5 rounded bg-[#0B0D12] border border-[#1E2230]">
-                  <div className="text-[10px] uppercase text-muted">Orders permitted</div>
-                  <div className="mt-1">
-                    <Badge variant={permission.effective ? 'warning' : 'neutral'}>{permission.label}</Badge>
-                  </div>
-                </div>
-                <div className="p-2.5 rounded bg-[#0B0D12] border border-[#1E2230]">
-                  <div className="text-[10px] uppercase text-muted">Account</div>
-                  <div className="font-mono mt-1">
-                    {broker.account ? `${broker.account.account} · ${broker.account.currency}` : '—'}
-                  </div>
-                </div>
-                <div className="p-2.5 rounded bg-[#0B0D12] border border-[#1E2230]">
-                  <div className="text-[10px] uppercase text-muted">Balance</div>
-                  <div className="font-mono mt-1">{broker.account ? money(broker.account.balance, broker.account.currency) : '—'}</div>
-                </div>
-                <div className="p-2.5 rounded bg-[#0B0D12] border border-[#1E2230]">
-                  <div className="text-[10px] uppercase text-muted">Equity</div>
-                  <div className="font-mono mt-1">{broker.account ? money(broker.account.equity, broker.account.currency) : '—'}</div>
+                <div className="text-[11px] font-mono text-zinc-400">
+                  <div>routed: {routed ? 'yes' : 'no'}</div>
+                  <div>session: {connected ? 'open' : 'none'}</div>
+                  <div>permission: {permission.label}</div>
                 </div>
               </div>
+            );
+          })}
+        </div>
 
-              <div className="text-[11px] text-muted flex items-start gap-2">
-                <Info className="w-3.5 h-3.5 mt-0.5 shrink-0" />
-                Credentials, server names and tokens are configured in the server environment
-                (<span className="font-mono">.env</span>) and are never requested by this console.
-              </div>
-            </Card>
-          );
-        })}
-
-        <Card className={`p-4 space-y-3 ${livePermitted ? 'border-amber-500/25' : 'border-[#1E2230]'}`}>
-          <div className="flex items-start justify-between gap-2">
-            <div>
-              <h2 className="text-sm font-semibold">Live institutional account</h2>
-              <p className="text-xs text-zinc-400">
-                {livePermitted
-                  ? 'Permitted by this deployment · reached only through a registered, authorised live account.'
-                  : 'Not permitted by this deployment: an incomplete live conjunction refuses it.'}
-              </p>
-            </div>
+        <div className="rounded-lg border border-[#1E2230] p-2.5 space-y-1">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-semibold">Live institutional account</span>
             <Badge variant={livePermitted ? 'warning' : 'neutral'}>
               <Lock className="w-3 h-3" /> {livePermitted ? 'PERMITTED' : 'LOCKED'}
             </Badge>
           </div>
-          <div className="grid grid-cols-2 gap-2 text-xs font-mono">
-            <div className="p-2.5 rounded bg-[#0B0D12] border border-[#1E2230]"><div className="text-[10px] uppercase text-muted font-sans">Balance</div>—</div>
-            <div className="p-2.5 rounded bg-[#0B0D12] border border-[#1E2230]"><div className="text-[10px] uppercase text-muted font-sans">Equity</div>—</div>
-            <div className="p-2.5 rounded bg-[#0B0D12] border border-[#1E2230]"><div className="text-[10px] uppercase text-muted font-sans">Orders</div>{livePermitted ? 'CONDITIONED' : 'REFUSED'}</div>
-            <div className="p-2.5 rounded bg-[#0B0D12] border border-[#1E2230]"><div className="text-[10px] uppercase text-muted font-sans">Order path armed</div>{liveAuthorised ? 'YES' : 'NO'}</div>
-          </div>
-          <p className={`text-[11px] ${livePermitted ? 'text-amber-200/80' : 'text-zinc-400'}`}>
+          <p className="text-[11px] text-zinc-400">
             {livePermitted
-              ? 'A live balance is reported only by that account’s own session, after the account carries a recorded authorisation. An MT5 live session additionally needs MT5_BRIDGE_ALLOW_LIVE on the Windows host. Nothing on this page can widen either.'
-              : 'The deployment refuses live trading until every condition holds. The gaps are listed here rather than described in prose.'}
+              ? 'Reached only through a registered, authorised live account: a live balance is reported by that account’s own session, after the authorisation is recorded.'
+              : 'This deployment refuses live trading until every condition holds. The gaps are listed here rather than described in prose, and nothing on this page can widen them.'}
           </p>
+          <div className="text-[11px] font-mono text-zinc-400">
+            order path armed: {liveAuthorised ? 'yes' : 'no'}
+          </div>
           {!livePermitted && liveReasons.length ? (
             <ul className="text-[11px] font-mono text-amber-200/80 space-y-0.5 pl-4 list-disc">
               {liveReasons.map((reason) => (
@@ -517,38 +651,54 @@ export default function Brokers({ notify, status, navigate }) {
               ))}
             </ul>
           ) : null}
-        </Card>
+        </div>
+      </Card>
+
+      <div className="grid gap-3 sm:grid-cols-2">
+        <AdapterCard
+          name="MetaTrader 5 execution"
+          health={healthBrokers.mt5}
+          error={brokersHealth.error}
+        />
+        <AdapterCard
+          name="cTrader execution"
+          health={healthBrokers.ctrader}
+          error={brokersHealth.error}
+          note={
+            ctraderSessionOpen && !healthBrokers.ctrader?.connected
+              ? 'The read-only account session under Deployment transports is open; execution is a separate transport and is not.'
+              : null
+          }
+        />
       </div>
 
-      <Card className="p-4 space-y-2">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-sm font-semibold">Market-data provider</h2>
-          <Badge variant={provider.simulated ? 'warning' : provider.verified ? 'success' : 'danger'}>
-            {provider.simulated
-              ? 'SIMULATED FEED'
-              : provider.verified
-              ? provider.healthy
-                ? 'VERIFIED LIVE FEED'
-                : 'VERIFIED BUT STALE'
-              : 'NOT VERIFIED'}
-          </Badge>
-        </div>
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-mono">
-          <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">name: {provider.name || '—'}</div>
-          <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">healthy: {String(provider.healthy ?? '—')}</div>
-          <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">verified: {String(provider.verified ?? '—')}</div>
-          <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">token valid: {String(provider.token_valid ?? '—')}</div>
-          <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">source: {provider.source || provider.last_symbol || '—'}</div>
-          <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">last candle: {provider.last_bar_at ? timestamp(provider.last_bar_at) : '—'}</div>
-          <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">last sync: {provider.last_success_at ? timestamp(provider.last_success_at) : 'Never'}</div>
-          <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">transport: {provider.transport || provider.configured_provider || '—'}</div>
-        </div>
-        {provider.detail ? <p className="text-[11px] text-zinc-400">{provider.detail}</p> : null}
-        {provider.fallback_active ? (
-          <p className="text-[11px] text-amber-200/90">{provider.fallback_reason}</p>
-        ) : null}
-        <p className="text-[11px] text-muted font-mono">status generated {timestamp(provider.generated_at || data?.generated_at)}</p>
-      </Card>
+      <ErrorNote
+        error={actionError || autotrader.error || brokersHealth.error || providerHealth.error}
+        onRetry={() => {
+          autotrader.refresh();
+          brokersHealth.refresh();
+          providerHealth.refresh();
+          ctraderAccount.refresh();
+          registry.refresh();
+          mt5Status.refresh();
+        }}
+      />
+      {(autotrader.loading && !data) || (registry.loading && !registry.data) ? <Loading /> : null}
+
+      <div id="deployment-transports">
+        <BrokerTransports
+          mt5Status={mt5Status.data}
+          mt5Error={mt5Status.error}
+          account={account}
+          connected={ctraderSessionOpen}
+          busy={busy}
+          onSync={syncAccount}
+          onVerify={verifyFeed}
+          verification={verification}
+          provider={provider}
+          generatedAt={data?.generated_at}
+        />
+      </div>
     </div>
   );
 }
