@@ -11,10 +11,12 @@
 #
 # This unit only *checks*. `scripts/prune_env_backups.py` without `--apply`
 # destroys nothing ever, and ProtectSystem=strict means even a bug could not:
-#   * exit 0 — no plaintext snapshot is waiting to be pruned;
-#   * exit 1 — snapshots exist, so the unit is reported failed and the journal
-#     lists the paths and credential KEY NAMES (never a value). The operator then
-#     runs `scripts/prune_env_backups.py --apply` deliberately.
+#   * exit 0 — nothing is waiting to be pruned (snapshots inside the retention
+#     window are expected and reported as such);
+#   * exit 1 — snapshots exist that `--apply` would shred, so the unit is
+#     reported failed and the journal lists the paths and credential KEY NAMES
+#     (never a value). The operator then runs
+#     `scripts/prune_env_backups.py --apply` deliberately.
 # That separation is the point: a schedule may report, it may not shred.
 
 [Unit]

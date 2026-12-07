@@ -113,7 +113,9 @@ disk and a plain `rm` leaves them recoverable.
 ```
 
 * `--check` is the default and removes nothing; the exit code is `1` when
-  plaintext snapshots exist, so a cron job can tell "there is work" from "clean".
+  snapshots exist **outside** the retention window (i.e. `--apply` has work to
+  do), so a cron job can tell "work to do" from "clean" while still knowing that
+  snapshots exist. `--json` reports `found` / `selected` / `kept`.
 * Retention keeps the newest `--keep` copies (default 2) as a rollback point and
   shreds the rest with `shred --remove --zero`; without `shred` it falls back to
   an unlink and says so.
@@ -149,6 +151,19 @@ systemctl status mtaagrid-env-prune.service       # the last finding
   docker compose -f docker-compose.prod.yml exec -T api \
       python scripts/prune_env_backups.py --check
   ```
+
+* **The finding is also on the health check.** `scripts/healthcheck.sh` runs the
+  same check first, before it touches the network, and prints it beside the kill
+  switch and the live-trading posture:
+
+  ```
+  secrets:   OK (2 snapshot(s) under backups/ | 0 pending prune | 2 kept for rollback)
+  secrets:   REVIEW (run scripts/prune_env_backups.py --apply)
+  ```
+
+  A pending finding contributes to the script's exit `1` (degraded) — so a
+  monitoring loop that already calls the health check covers this too, with or
+  without systemd. It reports; it never shreds.
 
 ---
 

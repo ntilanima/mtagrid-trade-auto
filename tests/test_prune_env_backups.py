@@ -10,6 +10,7 @@ directory (or a database dump inside it).
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import sys
 from pathlib import Path
@@ -174,8 +175,6 @@ def test_a_missing_backups_directory_is_not_an_error(tmp_path, capsys):
 
 
 def test_the_json_report_carries_key_names_only(tmp_path, capsys):
-    import json
-
     root = _tree(tmp_path)
 
     assert _script().main(["--backups", str(root), "--json"]) == 1
@@ -187,6 +186,24 @@ def test_the_json_report_carries_key_names_only(tmp_path, capsys):
     keys = body["kept"][0]["credential_keys"]
     assert "CTRADER_ACCESS_TOKEN" in keys
     assert "TZ" not in keys
+
+
+def test_the_json_fields_the_healthcheck_reads_are_stable(tmp_path, capsys):
+    """`scripts/healthcheck.sh` parses `found`, `selected` and `kept`.
+
+    "Nothing to prune" and "nothing exists" are different facts, so the
+    operator-facing summary is built from these three fields; they must keep
+    meaning what the health check prints.
+    """
+
+    root = _tree(tmp_path)
+
+    assert _script().main(["--backups", str(root), "--json"]) == 1
+
+    body = json.loads(capsys.readouterr().out)
+    assert body["found"] == 4  # every snapshot, kept or not
+    assert len(body["selected"]) == 2  # what --apply would shred
+    assert len(body["kept"]) == 2  # the rollback window
 
 
 def test_a_path_that_escapes_the_root_is_refused(tmp_path, capsys):

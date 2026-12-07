@@ -54,6 +54,16 @@ Two audit findings, both about the same habit: a value with no evidence behind i
     never touched — and a directory emptied by shredding is removed.
   * No value is ever printed: the report carries paths, sizes, modes and
     credential **key names** only.
+* **`scripts/healthcheck.sh` carries the finding.** The operator's existing entry
+  point runs the same check **first**, before it touches the network, so an API
+  outage cannot mask a credential copy on disk, and it prints beside the kill
+  switch and the live posture: `secrets: OK (2 snapshot(s) … 0 pending prune)` or
+  `secrets: REVIEW (run … --apply)`. A pending finding contributes to the script's
+  exit `1` (degraded), which means a monitoring loop that already calls the health
+  check covers this without systemd. The summary is parsed from `--json`
+  (`found` / `selected` / `kept`) rather than guessed from the exit code, because
+  "nothing to prune" and "nothing exists" are different facts — a probe with one
+  snapshot exposed the first wording ("OK (no plaintext snapshot)") as wrong.
 * **`docs/OPERATIONS_RUNBOOK.md § 5`** documents the snapshots, the retention
   window and the three invocations.
 * **`deploy/systemd/mtaagrid-env-prune.{service,timer}`** — the schedule. Mondays
@@ -64,12 +74,27 @@ Two audit findings, both about the same habit: a value with no evidence behind i
   unable to delete a snapshot. The journal is therefore safe to keep and read.
 
 ### Changed
-* **The real account number is out of the test suite.** ``tests/
-  test_declare_live_transport.py`` used the live account id as a fixture; it now
-  uses ``99000123``. Every helper that opens a simulated cTrader session declares
-  an account (``tests/test_execution.py``, ``test_authorisation.py``,
-  ``test_ctrader_deals.py``, ``test_execution_costs.py``), because the session
-  refuses to guess one.
+* **The live account number is out of the whole history, not just the code.**
+  `tests/test_declare_live_transport.py` had used it as a fixture; the working tree
+  was fixed earlier, and the history is now rewritten (`git filter-repo
+  --replace-text`, value → `99000123`) across **all** refs, including the 112 local
+  `refs/cline/checkpoints/*`. A pre-rewrite bundle (`backups/pre-rewrite-*.bundle`,
+  git-ignored) keeps the old objects recoverable on this host; the rewritten `main`
+  was pushed with `--force-with-lease` pinned to the exact sha the server held.
+  Verified by a **fresh mirror clone of GitHub**: no occurrence in any blob or
+  commit message; locally, reflogs expired and `git gc --prune=now` leaves 0
+  unreachable objects. No `.env` was ever tracked (only `.env.example`), so the
+  tokens were never in the object database.
+  * GitHub may retain unreachable objects for a period after a force-push, and any
+  *fork or existing clone* still holds the old commit. Purging the former needs a
+  GitHub Support request; the latter is outside this repository.
+* **The retention window is reported, not implied.** `--check` exits `1` only when
+  snapshots exist *outside* `--keep` — so "nothing to prune" and "nothing exists"
+  are told apart by `--json` (`found` / `selected` / `kept`) instead of by an exit
+  code that cannot express both.
+* The real account number is out of the test suite (fixture `99000123`), and every
+  helper that opens a simulated cTrader session declares an account, because the
+  session refuses to guess one.
 
 ### Verified
 * `scripts/prune_env_backups.py --check` on this repository: 22 snapshots, 12
@@ -79,9 +104,18 @@ Two audit findings, both about the same habit: a value with no evidence behind i
   0 left, 14 emptied directories removed. `backups/` now holds the database
   backup and no environment copy; a re-check exits 0 with "nothing to prune".
 * A repository-wide search for the live account number now finds it in the live
-  ``.env`` only (it is not repeated here). The **committed history** still
-  contains it in the old test fixture — rewriting history is a separate,
-  deliberate decision, not a side effect of this change.
+  ``.env`` only (it is not repeated here) — in the working tree, in every local
+  ref, and in a fresh mirror clone of GitHub.
+* `scripts/healthcheck.sh` against a dead port, with snapshots staged: `secrets:
+  OK (2 snapshot(s) … 0 pending prune)` when everything is inside the retention
+  window, and `secrets: REVIEW` + the pending paths with exit `1` when two are
+  outside it; the probes were then shredded by the tool itself (0 left, and the
+  health check returns to `secrets: OK (0 snapshot(s) …)`).
+* `systemd-analyze calendar` confirms the timer elapses Mondays 03:30 EAT;
+  `systemd-analyze verify` parses both units (its only complaint is the production
+  `/opt` path absent on this host). `sudo` here needs interactive authentication
+  and `/opt/mtaagrid` does not exist, so `systemctl enable` is the one step that
+  must run on the VPS.
 * Ten new tests in `tests/test_prune_env_backups.py` (check destroys nothing and
   prints no value, apply keeps the newest, ``--all``, wide keep window, missing
   directory, JSON carries key names only, root containment, last-copy retention,

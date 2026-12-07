@@ -34,8 +34,10 @@ Rules:
   path, the size, the mode and the *names* of the credential keys present.
 
 Exit codes: ``0`` there is nothing to prune (or the requested pruning is done),
-``1`` the check found plaintext snapshots — i.e. ``--apply`` has work to do, so
-a cron job or CI step can tell the difference.
+``1`` snapshots exist that ``--apply`` would shred — i.e. outside the ``--keep``
+window — so a cron job or CI step can tell "work to do" from "clean". ``--json``
+carries ``found`` / ``selected`` / ``kept``, because "nothing to prune" and
+"nothing exists" are different facts and ``scripts/healthcheck.sh`` prints both.
 """
 
 from __future__ import annotations

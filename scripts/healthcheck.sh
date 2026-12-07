@@ -2,7 +2,14 @@
 # Operator health check: liveness, readiness, kill switch and safety posture.
 #
 # Usage: scripts/healthcheck.sh [base_url]
-# Exit codes: 0 healthy, 1 degraded/unreachable, 2 live trading authorised (never expected).
+# Exit codes: 0 healthy, 1 degraded/unreachable or a secrets-hygiene finding,
+#             2 live trading authorised (never expected).
+#
+# The secrets-hygiene line runs first and locally: every rewrite of the
+# environment file leaves a full copy (tokens included) under backups/, so the
+# operator is told about it on the same page as the kill switch rather than
+# discovering it at audit time. It reports; it never shreds — pruning is a
+# deliberate `scripts/prune_env_backups.py --apply`.
 set -uo pipefail
 
 BASE="${1:-http://127.0.0.1:8000}"
@@ -13,6 +20,50 @@ if [[ -n "$API_KEY" ]]; then AUTH=(-H "X-API-Key: $API_KEY"); fi
 fetch() { curl -fsS --max-time 10 "${AUTH[@]}" "$BASE$1"; }
 
 status=0
+
+# --- local: plaintext environment snapshots -------------------------------
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PYTHON_BIN="${MTAAGRID_PYTHON:-}"
+if [[ -z "$PYTHON_BIN" ]]; then
+  if [[ -x "$HERE/../.venv/bin/python" ]]; then PYTHON_BIN="$HERE/../.venv/bin/python"; else PYTHON_BIN=python3; fi
+fi
+if [[ -f "$HERE/prune_env_backups.py" ]]; then
+  # JSON, not prose: "nothing to prune" and "nothing exists" are different
+  # facts, and the operator should see the count either way.
+  secrets_json="$("$PYTHON_BIN" "$HERE/prune_env_backups.py" --check --json 2>&1)"
+  secrets_rc=$?
+  secrets_summary="$("$PYTHON_BIN" - "$secrets_json" <<'PY' 2>/dev/null
+import json, sys
+try:
+    report = json.loads(sys.argv[1])
+except Exception:
+    raise SystemExit(1)
+pending = report.get("selected", [])
+kept = report.get("kept", [])
+print(
+    f"{report.get('found', 0)} snapshot(s) under backups/ | "
+    f"{len(pending)} pending prune | {len(kept)} kept for rollback"
+)
+for path in pending:
+    print("  " + path)
+PY
+)"
+  case $secrets_rc in
+    0)
+      echo "secrets:   OK (${secrets_summary%%$'\n'*})"
+      ;;
+    1)
+      echo "secrets:   REVIEW (run scripts/prune_env_backups.py --apply)"
+      printf '%s\n' "$secrets_summary" | sed -n '1,12p' | sed 's/^/  /'
+      status=1
+      ;;
+    *)
+      echo "secrets:   UNKNOWN (the check could not run: exit $secrets_rc)"
+      printf '%s\n' "$secrets_summary" | sed -n '1,6p' | sed 's/^/  /'
+      status=1
+      ;;
+  esac
+fi
 if fetch /livez >/dev/null; then echo "liveness:  OK"; else echo "liveness:  FAIL ($BASE/livez)"; exit 1; fi
 
 if body="$(fetch /ready)"; then
