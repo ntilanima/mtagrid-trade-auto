@@ -88,7 +88,7 @@ and proven by test · **REGRESSED** · **NOT_REPRODUCIBLE** · **SUPERSEDED** ·
 | P0-3 | Both pages derive the live verdict from `/api/settings` posture; the two retired sentences were added to `STALE_CLAIMS`; a new static test requires `live_execution_allowed` to be read | `tests/test_console_live_copy.py` (new test) | **RESOLVED** |
 | P0-4 | `app/execution/authorisation_token.py`: Ed25519-signed, 30 s, single-use, bound to account/broker/environment/instrument/direction/volume/SL/TP/spread/client-order-id, with 19 stable refusal codes; wired into both executors | `tests/test_execution_authorisation.py` (37 tests) | **RESOLVED** (issuer is M7) |
 | P1-1 | A failed lifecycle log **or** hash chain refuses new entries (`AUDIT_UNAVAILABLE`); a protective close still works | `tests/test_audit_chain.py::test_a_protective_close_still_works_while_the_trail_is_down` | **RESOLVED** |
-| P1-2 | `app/observability/chain.py`: hash-linked records, chain verification naming the first bad `seq`, gap/link/digest distinction, published head | `tests/test_audit_chain.py` (14 tests) | **PARTIALLY_RESOLVED** — primitive + wiring done; durable table/migration is M2 follow-up |
+| P1-2 | `app/observability/chain.py`: hash-linked records, chain verification naming the first bad `seq`, gap/link/digest distinction, published head | `tests/test_audit_chain.py` (14 tests) | **PARTIALLY_RESOLVED** — primitive + wiring done; **the chain is in-memory only**. A durable `audit_chain` table needs a migration, which §3.4 requires separate approval for, and none was created or applied |
 | P1-3 | — | — | **OPEN** (M3) |
 | P1-4 | — | — | **OPEN** (M6) |
 | P1-5 | — | — | **OPEN** (M6) |
@@ -108,7 +108,7 @@ Safety precedes intelligence. Nothing below relaxes the live conjunction.
 |---|---|---|---|
 | **M0** Safety baseline | Enforce paper-only; enforce the label in the execution path; refuse the contradictory config at boot; honest console and startup logs | — | **DELIVERED** |
 | **M1** Execution governance | Signed, single-use, expiring authorisation; executor verifies 12 checks | M0 | **DELIVERED** (issuance by the supervisor in M7) |
-| **M2** LOGGER hardening | Hash-linked trail; audit failure blocks entries, allows closes | M0, M1 | **DELIVERED (in-memory)**; durable table + migration prepared, not applied |
+| **M2** LOGGER hardening | Hash-linked trail; audit failure blocks entries, allows closes | M0, M1 | **DELIVERED (in-memory only)** — hash-linked, verifiable, and wired into the entry gate. **No table, no migration, no schema change**: durability across restarts is the outstanding half of P1-2 and needs an approved migration |
 | **M3** PORTFOLIO GUARD | Deterministic aggregate exposure across accounts/engines; may reject/reduce, never increase | M1 | **PLANNED** |
 | **M4** Agent contracts | Strict proposal/challenge/veto schemas + `agent_runs` records; AI optional | M1 | **PLANNED** |
 | **M5** DATA GUARD | One central verdict: PASS/BLOCKED/ERROR/TIMEOUT | M4 | **PLANNED** |
