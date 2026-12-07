@@ -1,0 +1,56 @@
+# Tool configuration for the checks CI runs (P1-6).
+#
+# There was no pyproject.toml before this: 1,748 tests existed and ran only when a
+# human remembered, with no lint, no type check and no coverage figure. This file
+# configures the three tools so the workflow is a decision already made rather than
+# a set of defaults nobody chose.
+
+[tool.ruff]
+# The codebase is written in long-form prose comments; 100 keeps lines readable
+# without reflowing files that already exist.
+line-length = 100
+target-version = "py313"
+exclude = ["migrations", "frontend", "dashboard", ".venv", "bridge"]
+
+[tool.ruff.lint]
+# E/F are correctness, I is import order, UP is modern syntax, B is bugbear.
+# E501 is omitted on purpose: the line length above is a readability target, not a
+# formatting rule this change is allowed to impose on 50k existing lines.
+select = ["E", "F", "I", "UP", "B"]
+ignore = [
+    "B008",  # FastAPI's Depends()/Query() in defaults is the documented idiom
+    "E402",  # module level import not at top — several modules import lazily by design
+    "B904",  # raise ... from — existing refusal paths are being migrated separately
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["B011"]  # assert False is fine in a test that documents a dead path
+
+[tool.mypy]
+python_version = "3.13"
+# Advisory at first: the repository predates type checking, so the gate starts on
+# the modules written to satisfy it (see the CI comment for the flip condition).
+files = [
+    "app/execution/authorisation_token.py",
+    "app/observability/chain.py",
+    "app/risk/portfolio.py",
+    "app/execution/supervisor.py",
+]
+warn_unused_ignores = true
+warn_redundant_casts = true
+no_implicit_optional = true
+check_untyped_defs = true
+# Third-party packages without stubs must not turn the check into noise.
+ignore_missing_imports = true
+
+[tool.coverage.run]
+source = ["app"]
+branch = false
+omit = ["app/__init__.py", "*/__pycache__/*"]
+
+[tool.coverage.report]
+# No fail_under until a measured baseline exists; see requirements-dev.txt.
+show_missing = true
+skip_covered = true
+exclude_also = ["if TYPE_CHECKING:", "raise NotImplementedError", "pragma: no cover"]
+

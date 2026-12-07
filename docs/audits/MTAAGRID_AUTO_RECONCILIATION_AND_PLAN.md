@@ -212,3 +212,82 @@ today and for demo once the supervisor exists.
 | `test_console_live_copy.py` | Two retired sentences added to `STALE_CLAIMS`; a new test requires the posture fields | The guard's inventory was incomplete (P0-3) |
 
 
+
+---
+
+## Second delivery — M3, M7 and P1-6 (after the posture was confirmed)
+
+The operator confirmed the deployment is a **live host with paper/demo trading**, and
+that the safe flags stay as M0 left them (`live_allowed=false`, `demo_allowed=true`).
+That settled the remaining order of work: the capability milestones that make the
+platform *governable* before any intelligence is added.
+
+### P1-6 — CI, lint, types, coverage · **DELIVERED (partially verifiable here)**
+
+| Artefact | What it does |
+|---|---|
+| `.github/workflows/ci.yml` | Runs on every push/PR. **Blocking:** `pytest`, `npm run build`, `ruff`. **Advisory:** `mypy` (the repository predates type checking, so the check starts on the four modules written for it). Coverage is reported and uploaded with **no invented floor** |
+| `pyproject.toml` | The decision the repo never made: ruff rule set (`E,F,I,UP,B`, documented per-file ignores), mypy scoped to `app/execution/authorisation_token.py`, `app/observability/chain.py`, `app/risk/portfolio.py`, `app/execution/supervisor.py`, and coverage settings |
+| `requirements-dev.txt` | Dev-only tooling, layered on `requirements.txt`, so the production lock is untouched |
+
+**Honest limitation:** this environment has no network, so `ruff`, `mypy` and
+`pytest-cov` could not be installed or run here. Their configuration is therefore
+**unverified**; the two blocking gates I *could* verify (pytest, vite build) are the two
+that protect the code today. The workflow says so in its header rather than implying a
+green run that never happened.
+
+### M3 — PORTFOLIO GUARD · **DELIVERED**
+
+`app/risk/portfolio.py`, wired into `AccountExecutionEngine.execute` (opt-in via
+`self.portfolio`, so no existing engine changes behaviour).
+
+| Property | How it is guaranteed |
+|---|---|
+| Sees the aggregate | `compute_portfolio(books)` aggregates per-account exposure from **every** book, and splits it by account, symbol, currency leg and environment |
+| Reuses existing maths | per-account notional comes from `compute_exposure()` and `conversion_rate()`, so the two layers cannot disagree about a rate |
+| May reduce, never increase | `project_portfolio_order` returns `min(requested, room)`; a test asserts the returned volume never exceeds the requested one |
+| Unmeasured is not zero | an unpriced symbol, a foreign-currency book, or a position with no stop is **named**, and a book whose currency cannot be converted refuses the order (`PORTFOLIO_UNMEASURED`) |
+| A risk breach is not "reduced" | an aggregate open-risk breach refuses outright; shrinking lots to fit a risk cap is the sizing layer's job |
+| Reads at the moment of the order | `books` is a callable, so the guard cannot authorise today's trade with yesterday's portfolio |
+
+**Bug found by its own tests, and fixed:** an uncappable portfolio (unknown equity) was
+still returning `ok=True` with a reduced volume, because the reduce branch did not know
+the cap was unmeasurable. `uncappable` now refuses.
+
+### M7 — SUPERVISOR · **DELIVERED (cycle orchestration + sole issuer)**
+
+`app/execution/supervisor.py`. Scope stated explicitly because two things here are called
+"supervisor": `app/engines/supervisor.py` owns engine **processes**; this owns one
+account's **cycle**.
+
+| Property | How it is guaranteed |
+|---|---|
+| Fixed stage order | `data → proposal → risk → portfolio → authorisation → execution`, with each stage a typed `StageVerdict` |
+| A refusal stops the cycle | no later stage runs, and **no token is minted** |
+| Timeouts | each stage runs under `stage_timeout_seconds`; a timeout is `status=timeout`, never an approval |
+| One cycle per account | single-flight claim/release; a second concurrent cycle returns `CYCLE_IN_PROGRESS` |
+| Only issuer | it holds the `ExecutionAuthorisationAuthority`; the token is issued **after** the portfolio guard, so a reduction lands **in the token**, not only in the request |
+| Cannot be bypassed | the execution stage hands the token to the executor, which re-verifies and refuses on any mismatch |
+
+The stages are **injected callables**, so the supervisor imports no broker, adapter or
+strategy: it orchestrates, it does not decide what to trade. That is why it is testable
+without a market, and why it can be wired into `engines/worker.py` in a later,
+separately-reviewed step rather than silently changing every engine today.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `tests/test_portfolio_guard.py` | **11 passed** |
+| `tests/test_trading_supervisor.py` | **14 passed** |
+| Full suite | **1,773 passed, 0 failed, 0 skipped, exit 0** |
+| `npm run build` | clean |
+
+### Still open, unchanged by this delivery
+
+P1-4 (independent challenge / veto — M6), P1-5 (economic-events source — M6's input),
+SEC-1 (silent scoped-settings fallback), SEC-2 (process-local rate limiting), M4 (agent
+contracts), M5 (DATA GUARD), and the durable half of P1-2 (hash chain persistence, which
+needs an approved migration). The supervisor exists but is not yet wired into
+`engines/worker.py`; that wiring is the next reviewed change, not a silent one.
+

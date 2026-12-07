@@ -1,0 +1,14 @@
+# Development-only tooling. Never installed in production: the runtime set is
+# requirements.txt / requirements.lock, and this file must not leak into it.
+#
+# Install for local work:  pip install -r requirements-dev.txt
+-r requirements.txt
+
+# Coverage measurement (P1-6). No floor is asserted until a baseline is measured
+# on the full suite; inventing a number would be a gate that means nothing.
+pytest-cov>=5,<7
+
+# Lint and types (P1-6). Both run in CI; see .github/workflows/ci.yml for how they
+# are gated today and why.
+ruff>=0.6,<1
+mypy>=1.11,<2

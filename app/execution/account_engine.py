@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any
 
@@ -156,6 +156,10 @@ class AccountExecutionEngine:
         #: authorisation is bound to; this registry keeps a second, cheap guard so a
         #: replayed token is refused as a replay even if the ledger row was pruned.
         self._authorisations = InMemoryConsumptionRegistry()
+        #: M3: the portfolio-wide guard, when the caller supplies one. ``None`` keeps
+        #: the previous per-account-only behaviour, so this is additive rather than a
+        #: silent change to every existing engine.
+        self.portfolio: Any | None = None
 
 
     # --- guards --------------------------------------------------------
@@ -326,9 +330,46 @@ class AccountExecutionEngine:
                 exposure=exposure_view,
             )
 
+        # --- M3: the portfolio decides before the ledger does --------------------
+        #
+        # The per-account gate just approved this trade. This asks whether the
+        # *platform* can carry it: two accounts on correlated pairs pass their own
+        # gates and breach the aggregate one. The guard may only reduce, never
+        # enlarge, so the order that reaches the broker is never bigger than the one
+        # the account was sized for.
+        if self.portfolio is not None:
+            verdict = self.portfolio.evaluate(
+                symbol=signal.symbol,
+                side=signal.direction,
+                volume=float(decision.lots),
+                price=reference,
+                account_id=self.account_id,
+                environment=self.mode,
+                planned_loss=float(decision.planned_loss),
+                spec=instrument,
+            )
+            if not verdict.ok:
+                notifications.notify_async(
+                    "portfolio_blocked",
+                    f"{signal.symbol} was refused by a portfolio cap",
+                    account=self.account_id[:8],
+                    symbol=signal.symbol,
+                    codes=",".join(verdict.codes),
+                )
+                return ExecutionOutcome(
+                    status="blocked",
+                    code=(verdict.codes[0] if verdict.codes else "PORTFOLIO_BLOCKED"),
+                    message="; ".join(verdict.reasons)
+                    or "the portfolio guard refused the order",
+                    decision=decision,
+                )
+            if verdict.volume is not None and verdict.volume < float(request.volume):
+                request = replace(request, volume=float(verdict.volume))
+
         entry = LedgerEntry.from_request(
             request, broker=self.adapter.name, mode=self.mode, account_id=self.account_id
         )
+
         if not self.store.reserve(entry):
             return ExecutionOutcome(
                 status="duplicate",
