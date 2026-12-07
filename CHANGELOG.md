@@ -78,7 +78,8 @@ does, and the reason a "paper account" could not be used to rehearse anything.
   money published to the registry row, and the **whole path end to end**: a worker
   built by the factory fills a position, the same bar is never filled twice, and a
   stop through the market closes the trade.
-* `pytest tests` — **1653 passed**, exit 0.
+* `pytest tests` — **1634 passed**, exit 0. The paper suite is 23 tests: 10 for the
+  ledger, 10 for the adapter, 3 for the engine end to end.
 
 ---
 
