@@ -1,0 +1,25 @@
+# MtaaGrid Auto — weekly plaintext environment-snapshot check.
+#
+# Install:
+#   sudo cp deploy/systemd/mtaagrid-env-prune.service deploy/systemd/mtaagrid-env-prune.timer /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now mtaagrid-env-prune.timer
+#
+# Verify:  systemctl list-timers mtaagrid-env-prune.timer
+#          systemctl status mtaagrid-env-prune.service   # the last finding
+#          journalctl -u mtaagrid-env-prune.service -n 50
+#
+# Persistent=true means a host that was down on Monday still runs the check when
+# it comes back, so a missed week is not silently a missed year.
+
+[Unit]
+Description=MtaaGrid Auto weekly environment-snapshot check
+Documentation=file:/opt/mtaagrid/docs/OPERATIONS_RUNBOOK.md
+
+[Timer]
+OnCalendar=Mon 03:30
+RandomizedDelaySec=30m
+Persistent=true
+Unit=mtaagrid-env-prune.service
+
+[Install]
+WantedBy=timers.target

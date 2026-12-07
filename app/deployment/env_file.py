@@ -8,7 +8,8 @@ the same failure modes.
 
 Rules, all of them about being reversible:
 
-* a timestamped copy is taken **before** the new file is written;
+* a timestamped copy is taken **before** the new file is written, and that copy
+  is ``0600`` like the file it came from;
 * the new file is written to a temporary name and moved into place, so a crash
   cannot leave a half-written secret;
 * unchanged content means no write and no backup;
@@ -112,14 +113,20 @@ def rewrite_env(
     changes: dict[str, str],
     *,
     label: str,
-    backups_root: Path = DEFAULT_BACKUPS,
+    backups_root: Path | None = None,
 ) -> EnvWrite:
     """Set ``KEY=value`` lines in place, appending any that are missing.
 
     Returns :class:`EnvWrite`. ``changed=False`` means the file already said what
     was requested and nothing was touched.
+
+    ``backups_root`` defaults to :data:`DEFAULT_BACKUPS` **at call time**, not at
+    import time: a default argument is bound once, which made the module
+    attribute a test monkeypatches silently ineffective — the suite wrote its
+    snapshots into the repository's real ``backups/`` directory.
     """
 
+    root = DEFAULT_BACKUPS if backups_root is None else Path(backups_root)
     target = Path(path)
     try:
         original = target.read_text(encoding="utf-8")
@@ -148,9 +155,16 @@ def rewrite_env(
         return EnvWrite(path=target, changed=False, backup=None)
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    backup = Path(backups_root) / stamp / f".env.{label}"
+    backup = root / stamp / f".env.{label}"
     backup.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(target, backup)
+    # The copy is exactly as secret as the original: a permissive umask must not
+    # decide who can read the tokens. ``scripts/prune_env_backups.py`` owns the
+    # retention side of the same problem.
+    try:
+        os.chmod(backup, 0o600)
+    except OSError:  # pragma: no cover - hosts without POSIX modes
+        pass
 
     temporary = target.with_suffix(target.suffix + ".new")
     try:

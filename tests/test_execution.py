@@ -65,6 +65,8 @@ def make_config(**overrides) -> Settings:
         execution_environment="demo",
         broker_routing="mt5_only",
         mt5_simulated=True,
+        # A simulated cTrader session names its own account; nothing is invented.
+        ctrader_account_id="99000123",
     )
     values.update(overrides)
     return Settings(**values)
@@ -527,6 +529,108 @@ def test_ctrader_simulation_reports_a_demo_account():
     info = adapter.connect()
     assert info.environment is Environment.DEMO
     assert info.is_demo is True
+
+
+def test_a_simulated_session_refuses_to_invent_an_account():
+    """Article 4.1: no account id is manufactured for a fill.
+
+    The backend used to answer with a shared ``123456`` when nothing was
+    configured, which attributed a fill to an account that does not exist.
+    """
+
+    config = make_config(
+        ctrader_execution_enabled=True,
+        ctrader_api_approved=True,
+        ctrader_account_id="",
+    )
+    backend = SimulatedCTraderExecutionBackend(config)
+    backend.connected = True
+
+    with pytest.raises(BrokerNotConfigured) as refused:
+        backend.account()
+    assert refused.value.code == "CTRADER_ACCOUNT_ID_MISSING"
+
+    # The order is refused before anything is recorded, so no position is left
+    # behind for an account that was never named.
+    with pytest.raises(BrokerNotConfigured):
+        backend.send_new_order(
+            {
+                "payload": {
+                    "symbolId": 1,
+                    "orderType": "MARKET",
+                    "tradeSide": "BUY",
+                    "volume": 10_000_000,
+                    "clientOrderId": "sg-unnamed",
+                    "relativeStopLoss": 2000,
+                }
+            }
+        )
+    assert backend.positions() == []
+
+
+def test_every_simulated_event_is_attributed_to_the_configured_account():
+    """A fill, an amendment, a close and a cancel all name the same account."""
+
+    config = make_config(
+        ctrader_execution_enabled=True,
+        ctrader_api_approved=True,
+        ctrader_account_id="99000123",
+    )
+    backend = SimulatedCTraderExecutionBackend(config)
+    backend.connected = True
+
+    assert backend.account()["ctidTraderAccountId"] == 99000123
+
+    filled = backend.send_new_order(
+        {
+            "payload": {
+                "symbolId": 1,
+                "orderType": "MARKET",
+                "tradeSide": "BUY",
+                "volume": 10_000_000,
+                "clientOrderId": "sg-attributed",
+                "relativeStopLoss": 2000,
+            }
+        }
+    )
+    position_id = filled["position"]["positionId"]
+    assert filled["ctidTraderAccountId"] == 99000123
+
+    placed = backend.send_new_order(
+        {
+            "payload": {
+                "symbolId": 1,
+                "orderType": "LIMIT",
+                "tradeSide": "BUY",
+                "volume": 10_000_000,
+                "clientOrderId": "sg-pending",
+                "stopLoss": 1.0900,
+                "limitPrice": 1.0950,
+            }
+        }
+    )
+    assert placed["ctidTraderAccountId"] == 99000123
+
+    # The simulator records fills as positions; cancel applies to the order the
+    # adapter named, so seed one the way a pending order would appear.
+    pending_id = placed["order"]["orderId"]
+    backend._orders[pending_id] = {"orderId": pending_id}
+    cancelled = backend.cancel_order({"payload": {"orderId": pending_id}})
+    assert cancelled["ctidTraderAccountId"] == 99000123
+
+    amended = backend.amend_stop_take_profit(
+        {"payload": {"positionId": position_id, "stopLoss": 1.0950}}
+    )
+    assert amended["ctidTraderAccountId"] == 99000123
+
+    closed = backend.close_position(
+        {"payload": {"positionId": position_id, "volume": 10_000_000}}
+    )
+    assert closed["ctidTraderAccountId"] == 99000123
+
+    # The adapter reports the same identity it opened the session with.
+    adapter = CTraderExecutionAdapter(config, backend=backend)
+    assert adapter.connect().masked_account.endswith("0123")
 
 
 # --- persistence ----------------------------------------------------

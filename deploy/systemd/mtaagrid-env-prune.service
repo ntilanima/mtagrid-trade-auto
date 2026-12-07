@@ -1,0 +1,47 @@
+# MtaaGrid Auto — plaintext environment-snapshot check.
+#
+# Install the pair:
+#   sudo cp deploy/systemd/mtaagrid-env-prune.service deploy/systemd/mtaagrid-env-prune.timer /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now mtaagrid-env-prune.timer
+#
+# Why this exists: every rewrite of the environment file (the live-transport
+# declaration, the console's MT5 transport switch) leaves a full copy of it under
+# backups/, tokens included. `backups/` is git-ignored, so nothing leaks into the
+# repository, but the copies still sit on disk.
+#
+# This unit only *checks*. `scripts/prune_env_backups.py` without `--apply`
+# destroys nothing ever, and ProtectSystem=strict means even a bug could not:
+#   * exit 0 — no plaintext snapshot is waiting to be pruned;
+#   * exit 1 — snapshots exist, so the unit is reported failed and the journal
+#     lists the paths and credential KEY NAMES (never a value). The operator then
+#     runs `scripts/prune_env_backups.py --apply` deliberately.
+# That separation is the point: a schedule may report, it may not shred.
+
+[Unit]
+Description=MtaaGrid Auto plaintext environment-snapshot check
+Documentation=file:/opt/mtaagrid/docs/OPERATIONS_RUNBOOK.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=mtaagrid
+Group=mtaagrid
+WorkingDirectory=/opt/mtaagrid
+Environment=PYTHONUNBUFFERED=1
+
+# Check only — there is no `--apply` here, by design. `--require-in` names the
+# deployment's real environment file so the last-copy-of-a-secret guard works if
+# an operator ever adds `--apply` to a local copy of this unit.
+ExecStart=/opt/mtaagrid/.venv/bin/python scripts/prune_env_backups.py --check --require-in /etc/mtaagrid/mtaagrid.env
+
+# Read-only by construction: the finding is a report, the action is the operator's.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadOnlyPaths=/opt/mtaagrid/backups

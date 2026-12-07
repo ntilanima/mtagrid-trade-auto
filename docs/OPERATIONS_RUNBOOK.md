@@ -97,6 +97,59 @@ re-armed automatically.
   is never automated blindly.
 * Retention is the operator's policy; a 30-day rotation is reasonable.
 
+### Environment snapshots (they hold credentials)
+
+Every rewrite of the deployment environment file (`scripts/declare_live_transport.py`,
+`POST /api/deployment/mt5-transport`) leaves a timestamped copy under
+`backups/<stamp>/.env.<label>` — the **whole** file, tokens included, and earlier
+phases left hand-made `.env.<topic>.bak` copies beside them. `backups/` is
+git-ignored, so nothing reaches the repository, but the copies are plaintext on
+disk and a plain `rm` leaves them recoverable.
+
+```bash
+./scripts/prune_env_backups.py                      # report only (default)
+./scripts/prune_env_backups.py --keep 1 --apply     # shred all but the newest
+./scripts/prune_env_backups.py --all --apply        # shred every snapshot
+```
+
+* `--check` is the default and removes nothing; the exit code is `1` when
+  plaintext snapshots exist, so a cron job can tell "there is work" from "clean".
+* Retention keeps the newest `--keep` copies (default 2) as a rollback point and
+  shreds the rest with `shred --remove --zero`; without `shred` it falls back to
+  an unlink and says so.
+* Only regular `.env*` files inside the backups directory are eligible: database
+  dumps, drill directories and the live `.env` are never touched, and a path
+  resolving outside the root is refused.
+* The output names files, sizes, modes and credential **key names** — never a
+  value. Snapshots are written `0600` (`app/deployment/env_file.py`).
+* The live `.env` itself is the source of truth; these copies are only a
+  rollback aid, which is why retaining two is enough.
+
+Scheduled as a check (it reports; it never shreds):
+
+```bash
+sudo cp deploy/systemd/mtaagrid-env-prune.service deploy/systemd/mtaagrid-env-prune.timer /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now mtaagrid-env-prune.timer
+
+systemctl list-timers mtaagrid-env-prune.timer    # when it next runs
+systemctl status mtaagrid-env-prune.service       # the last finding
+```
+
+* Mondays 03:30 with `Persistent=true`, so a host that was down still runs the
+  check when it returns.
+* The unit runs `--check` only and is `ProtectSystem=strict` with
+  `ReadOnlyPaths=/opt/mtaagrid/backups`: the schedule *cannot* destroy anything,
+  even if it is edited wrongly. Exit `1` marks the unit failed — that is the
+  signal — and the journal lists paths and credential **key names**, never a
+  value. Shredding stays a deliberate `prune_env_backups.py --apply` from a shell.
+* Compose deployment (no systemd on the box): run the same check against the
+  container, or on the host against the mounted directory:
+
+  ```bash
+  docker compose -f docker-compose.prod.yml exec -T api \
+      python scripts/prune_env_backups.py --check
+  ```
+
 ---
 
 ## 6. Logs and correlation

@@ -58,6 +58,8 @@ def make_config(**overrides) -> Settings:
         ctrader_api_approved=True,
         ctrader_is_demo=True,
         ctrader_execution_simulated=True,
+        # A simulated fill still belongs to an account: name it, never invent it.
+        ctrader_account_id="99000123",
     )
     values.update(overrides)
     return Settings(**values)

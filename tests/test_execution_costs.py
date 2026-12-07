@@ -43,6 +43,7 @@ def make_config(**overrides) -> Settings:
         execution_environment="demo",
         broker_routing="mt5_only",
         mt5_simulated=True,
+        ctrader_account_id="99000123",
     )
     values.update(overrides)
     return Settings(**values)

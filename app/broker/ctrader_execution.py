@@ -105,6 +105,10 @@ class SimulatedCTraderExecutionBackend:
     It answers with the documented ``ProtoOAExecutionEvent`` shape so the
     decoding path is the same one a real session uses, and it never opens a
     socket.
+
+    Every payload it emits carries the account id from configuration
+    (:meth:`account_id`), so a simulated fill is attributed to the account that
+    asked for it and never to a shared placeholder.
     """
 
     def __init__(
@@ -133,6 +137,27 @@ class SimulatedCTraderExecutionBackend:
             (symbol + (self.config.ctrader_symbol_suffix or "")): index + 1
             for index, symbol in enumerate(SUPPORTED_SYMBOLS)
         }
+
+    def account_id(self) -> int:
+        """This session's own account id — from configuration, never a literal.
+
+        A simulated fill is still a fill *for an account*.  A session that does
+        not know which cTrader account it belongs to refuses rather than stamping
+        a shared placeholder: this class used to write ``123456`` onto every
+        execution event, so a stored raw payload attributed the fill to an
+        account that does not exist (Article 4.1 — no adapter returns a
+        plausible-looking value).
+        """
+
+        raw = str(self.config.ctrader_account_id or "").strip()
+        if not raw.isdigit():
+            raise BrokerNotConfigured(
+                "the simulated cTrader session has no numeric account id; set "
+                "CTRADER_ACCOUNT_ID (or give the account a stored account "
+                "number) so every fill is attributed to a named account",
+                code="CTRADER_ACCOUNT_ID_MISSING",
+            )
+        return int(raw)
 
     def _maybe_fail(self, operation: str) -> None:
         if self.fail_next == operation:
@@ -166,10 +191,8 @@ class SimulatedCTraderExecutionBackend:
         self._require_connected()
         # The configured id, so a per-account simulated session reports *that*
         # account rather than a shared placeholder.
-        raw_id = str(self.config.ctrader_account_id or "").strip()
-        account_id = int(raw_id) if raw_id.isdigit() else 123456
         return {
-            "ctidTraderAccountId": account_id,
+            "ctidTraderAccountId": self.account_id(),
             "balance": self.balance,
             "equity": self.balance,
             "currency": self.currency,
@@ -235,6 +258,9 @@ class SimulatedCTraderExecutionBackend:
             )
         body = payload.get("payload", payload)
         client_order_id = str(body.get("clientOrderId", ""))
+        # Resolved before anything is recorded: a session that cannot name its
+        # account refuses the order instead of leaving a half-applied position.
+        account_id = self.account_id()
         with self._lock:
             order_id = self._next()
             symbol_id = int(body["symbolId"])
@@ -268,7 +294,7 @@ class SimulatedCTraderExecutionBackend:
             }
             self._positions[order_id] = position
             event = {
-                "ctidTraderAccountId": 123456,
+                "ctidTraderAccountId": account_id,
                 "executionType": "ORDER_FILLED",
                 "position": {
                     "positionId": order_id,
@@ -305,6 +331,7 @@ class SimulatedCTraderExecutionBackend:
         self._require_connected()
         body = payload.get("payload", payload)
         position_id = int(body["positionId"])
+        account_id = self.account_id()
         with self._lock:
             record = self._positions.get(position_id)
             if record is None:
@@ -316,7 +343,7 @@ class SimulatedCTraderExecutionBackend:
             if body.get("takeProfit") is not None:
                 record["takeProfit"] = float(body["takeProfit"])
             event = {
-                "ctidTraderAccountId": 123456,
+                "ctidTraderAccountId": account_id,
                 "executionType": "ORDER_REPLACED",
                 "position": {"positionId": position_id},
                 "order": {"orderId": position_id},
@@ -328,6 +355,7 @@ class SimulatedCTraderExecutionBackend:
         self._require_connected()
         body = payload.get("payload", payload)
         position_id = int(body["positionId"])
+        account_id = self.account_id()
         with self._lock:
             record = self._positions.get(position_id)
             if record is None:
@@ -384,7 +412,7 @@ class SimulatedCTraderExecutionBackend:
             if record["volume"] <= 0:
                 self._positions.pop(position_id, None)
             event = {
-                "ctidTraderAccountId": 123456,
+                "ctidTraderAccountId": account_id,
                 "executionType": "ORDER_FILLED",
                 "position": {"positionId": position_id},
                 "order": {"orderId": position_id, "executedVolume": volume},
@@ -396,13 +424,14 @@ class SimulatedCTraderExecutionBackend:
         self._require_connected()
         body = payload.get("payload", payload)
         order_id = int(body["orderId"])
+        account_id = self.account_id()
         with self._lock:
             if self._orders.pop(order_id, None) is None:
                 raise BrokerRejected(
                     f"cTrader has no order {order_id}", code="NO_ORDER"
                 )
         return {
-            "ctidTraderAccountId": 123456,
+            "ctidTraderAccountId": account_id,
             "executionType": "ORDER_CANCELLED",
             "order": {"orderId": order_id},
         }

@@ -5,6 +5,95 @@ where something is unproven it says so.
 
 ---
 
+## [Unreleased] — No fabricated cTrader account id; environment snapshots are pruned
+
+Two audit findings, both about the same habit: a value with no evidence behind it
+(Article 4.1 — an adapter reports what it knows, never a plausible-looking value).
+
+### Fixed
+* **The simulated cTrader session no longer invents an account.** `app/broker/
+  ctrader_execution.py` stamped ``123456`` onto every execution event
+  (`ORDER_FILLED`, `ORDER_REPLACED`, `ORDER_CANCELLED`) and fell back to it in
+  ``account()`` when nothing was configured, so a stored raw payload attributed a
+  fill to an account that does not exist while ``account()`` reported the real id.
+  The four literals and the fallback are gone: ``SimulatedCTraderExecutionBackend
+  .account_id()`` reads ``CTRADER_ACCOUNT_ID`` and raises
+  ``BrokerNotConfigured("CTRADER_ACCOUNT_ID_MISSING")`` when it is not numeric.
+  The id is resolved **before** any state changes, so a refusal cannot leave a
+  half-applied position. Production builds already supplied the id
+  (``overlay_for_account``), so nothing on the money path changes behaviour; a
+  dev box with an empty id now says so instead of showing a phantom demo account.
+  The transaction-printing path never read the field (``decode_execution_event``
+  does not decode it), so no ledger, reconciliation or P&L arithmetic moves.
+* **Test-owned snapshots no longer land in the repository's ``backups/``.**
+  ``app/deployment/env_file.rewrite_env`` defaulted ``backups_root`` to
+  ``DEFAULT_BACKUPS`` **at import time**, so the module attribute
+  ``tests/test_mt5_transport_api.py`` monkeypatches had never taken effect; the
+  suite had been writing 120-byte ``.env.mt5-transport`` snapshots into the real
+  backups directory (20 of them, 2026-12-06 → 12-07). The default is now resolved
+  at call time; the two suites were re-run and created no new directory.
+* **Backups are written ``0600``.** ``rewrite_env`` copies the environment file
+  before rewriting it; the copy is exactly as secret as the original and must not
+  be subject to a permissive umask (the pruned snapshots were ``0644``/``0664``).
+
+### Added
+* **`scripts/prune_env_backups.py`** — the retention side of the same problem.
+  Every env rewrite leaves a full copy (broker tokens, client secret, the
+  credential encryption key, the API key) under ``backups/``; the hand-made
+  ``.env.<topic>.bak`` files of earlier phases were worse. ``--check`` is the
+  default and destroys nothing (exit 1 when plaintext snapshots exist, so a cron
+  job can tell "work to do" from "clean"); ``--apply`` keeps the newest ``--keep``
+  (default 2) and shreds the rest with ``shred --remove --zero`` (falling back to
+  an unlink, and saying so); ``--all`` shreds every snapshot.
+  * **The last copy of a secret is never destroyed**: a snapshot naming a
+    credential key that ``--require-in`` (default ``./.env``) does not have is
+    retained and reported, and a missing reference file means nothing
+    credential-bearing is shredded.
+  * Only regular ``.env*`` files inside the backups root are candidates — a
+    database dump, the live ``.env`` and any path resolving outside the root are
+    never touched — and a directory emptied by shredding is removed.
+  * No value is ever printed: the report carries paths, sizes, modes and
+    credential **key names** only.
+* **`docs/OPERATIONS_RUNBOOK.md § 5`** documents the snapshots, the retention
+  window and the three invocations.
+* **`deploy/systemd/mtaagrid-env-prune.{service,timer}`** — the schedule. Mondays
+  03:30, `Persistent=true`, running `--check` **only** and hardened
+  (`ProtectSystem=strict`, `ReadOnlyPaths=/opt/mtaagrid/backups`): a schedule may
+  report, it may not shred. Exit `1` marks the unit failed and the journal names
+  paths and credential key names; the harden makes a wrong edit to the unit still
+  unable to delete a snapshot. The journal is therefore safe to keep and read.
+
+### Changed
+* **The real account number is out of the test suite.** ``tests/
+  test_declare_live_transport.py`` used the live account id as a fixture; it now
+  uses ``99000123``. Every helper that opens a simulated cTrader session declares
+  an account (``tests/test_execution.py``, ``test_authorisation.py``,
+  ``test_ctrader_deals.py``, ``test_execution_costs.py``), because the session
+  refuses to guess one.
+
+### Verified
+* `scripts/prune_env_backups.py --check` on this repository: 22 snapshots, 12
+  credential key names each, nothing removed, exit 1.
+* `--apply --keep 2`: 20 shredded (including the five hand-made ``.bak`` files and
+  the drill's ``.env``), 2 kept; `--all --apply`: the remaining 4 shredded,
+  0 left, 14 emptied directories removed. `backups/` now holds the database
+  backup and no environment copy; a re-check exits 0 with "nothing to prune".
+* A repository-wide search for the live account number now finds it in the live
+  ``.env`` only (it is not repeated here). The **committed history** still
+  contains it in the old test fixture — rewriting history is a separate,
+  deliberate decision, not a side effect of this change.
+* Ten new tests in `tests/test_prune_env_backups.py` (check destroys nothing and
+  prints no value, apply keeps the newest, ``--all``, wide keep window, missing
+  directory, JSON carries key names only, root containment, last-copy retention,
+  absent reference file, emptied directory removed) and two in
+  `tests/test_execution.py` (a session with no id refuses and leaves no position;
+  every simulated event carries the configured id, with the adapter reporting
+  ``****0123``).
+* `pytest tests` — **1607 passed**, exit 0. This change adds 12 tests (2 in
+  `tests/test_execution.py`, 10 in `tests/test_prune_env_backups.py`).
+
+---
+
 ## [Unreleased] — The MT5 transport can be changed from the console (admin only)
 
 Decision **B** from the transport discussion, implemented: a host-level switch,
