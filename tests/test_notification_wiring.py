@@ -129,9 +129,17 @@ def test_start_and_stop_are_announced(clean_db, collected):
     supervisor.start_engine(engine["engine_id"])
     supervisor.stop_engine(engine["engine_id"], reason="operator")
 
-    assert collected.codes() == ["engine_started", "engine_stopped"]
-    assert collected.events[0][2]["account"] == "Notify account"
-    assert "Positions are untouched" in collected.events[1][1]
+    #: Scoped to the engine's own events. Registration now announces itself too
+    #: (`account_registered`), and a test that pinned the whole stream would fail
+    #: every time a new event is added rather than when this behaviour breaks.
+    assert [code for code in collected.codes() if code.startswith("engine_")] == [
+        "engine_started",
+        "engine_stopped",
+    ]
+    started = next(event for event in collected.events if event[0] == "engine_started")
+    stopped = next(event for event in collected.events if event[0] == "engine_stopped")
+    assert started[2]["account"] == "Notify account"
+    assert "Positions are untouched" in stopped[1]
 
 
 def test_a_pause_is_announced(clean_db, collected):
@@ -176,8 +184,9 @@ def test_a_failed_start_is_announced_as_an_error(clean_db, collected):
     with pytest.raises(Exception):
         supervisor.start_engine(engine["engine_id"])
 
-    assert collected.codes() == ["engine_error"]
-    assert "gateway down" in collected.events[0][1]
+    assert [code for code in collected.codes() if code.startswith("engine_")] == ["engine_error"]
+    error = next(event for event in collected.events if event[0] == "engine_error")
+    assert "gateway down" in error[1]
 
 
 

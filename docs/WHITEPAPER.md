@@ -10,7 +10,9 @@
 ## 1. What MtaaGrid Auto is
 
 MtaaGrid Auto is a multi-broker, multi-account automated trading platform. It
-started as a single-account research and paper-trading tool for seven FX pairs.
+started as a single-account research and paper-trading tool for seven FX pairs,
+and now carries eight instruments — those seven pairs plus XAUUSD, at 100 troy
+ounces a lot — across seven timeframes from M1 to D1.
 It is being extended — not replaced — into a platform where an operator can:
 
 * register many trading accounts across several brokers,

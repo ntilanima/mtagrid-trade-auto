@@ -90,7 +90,9 @@ def _quote_of(symbol: str, instrument: InstrumentSpec | None) -> _Quote:
         quote_currency = app_instrument.quote if app_instrument else ""
         return _Quote(quote_currency, instrument.pip_size, instrument.contract_size)
     app_instrument = get_instrument(symbol)
-    return _Quote(app_instrument.quote, app_instrument.pip_size, 100_000.0)
+    #: The application table's own contract size, not a 100,000 literal: gold is
+    #: 100 ounces a lot, and the fallback path is the one the paper ledger uses.
+    return _Quote(app_instrument.quote, app_instrument.pip_size, app_instrument.contract_size)
 
 
 def broker_pip_value(

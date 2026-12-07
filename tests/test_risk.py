@@ -74,6 +74,33 @@ def test_pip_value_in_account_currency():
     assert pip_value_per_lot("EURUSD", kes) == pytest.approx(10.0 * kes.usd_kes)
 
 
+def test_gold_is_priced_on_its_own_contract_size():
+    """XAUUSD is 100 ounces a lot at a 0.10 pip, so one pip is $10.
+
+    The fallback used to multiply a global 100,000 by the pip size, which valued
+    one gold pip at $10,000 and sized every gold trade a thousand times too
+    large — the reason the contract size now belongs to the instrument.
+    """
+
+    config = make_config()
+    assert pip_value_per_lot("XAUUSD", config) == pytest.approx(10.0)
+
+    signal = make_signal(
+        symbol="XAUUSD",
+        entry_price=3_950.0,
+        stop_price=3_945.0,
+        target_price=3_960.0,
+        atr=2.5,
+    )
+    sizing = size_position(signal, equity=10_000, config=config)
+    assert sizing.valid
+    # 0.5% of 10,000 = $50 of risk; a $5.00 stop is 50 pips at $10/pip/lot.
+    assert sizing.stop_pips == pytest.approx(50.0)
+    assert sizing.lots == pytest.approx(0.10)
+    # The notional is 100 ounces, not 100,000: 0.10 lots x 100 oz x 3,950.
+    assert sizing.notional == pytest.approx(39_500.0)
+
+
 def test_position_size_respects_risk_budget():
     config = make_config()
     sizing = size_position(make_signal(), equity=10_000, config=config)

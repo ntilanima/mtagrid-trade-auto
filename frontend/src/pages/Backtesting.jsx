@@ -7,9 +7,12 @@ import { endpoints } from '../lib/api.js';
 import { useApi } from '../lib/hooks.js';
 import { money, pct, timestamp } from '../lib/format.js';
 
-const TIMEFRAMES = ['M15', 'M30', 'H1', 'H4', 'D1'];
+//: Fallback only — the server's ``meta.timeframes`` is the list, so a timeframe
+//: added to the backend appears here without a second edit.
+const FALLBACK_TIMEFRAMES = ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1'];
 
 export default function Backtesting({ meta, notify }) {
+  const timeframes = meta?.timeframes?.length ? meta.timeframes : FALLBACK_TIMEFRAMES;
   const runs = useApi(() => endpoints.backtests(), []);
   //: The API has always accepted ``strategy`` and refused unknown keys with a code — the
   //: page simply never offered the choice, so all 20 stored runs were one strategy.
@@ -146,7 +149,7 @@ export default function Backtesting({ meta, notify }) {
           <div className="grid grid-cols-2 gap-2">
             <Field label="Timeframe">
               <select value={form.timeframe} onChange={(e) => update('timeframe', e.target.value)} className={inputClass}>
-                {TIMEFRAMES.map((item) => (
+                {timeframes.map((item) => (
                   <option key={item} value={item}>{item}</option>
                 ))}
               </select>

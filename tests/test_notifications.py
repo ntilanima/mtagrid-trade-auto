@@ -49,7 +49,81 @@ def test_a_secret_is_redacted_before_it_is_sent():
     assert "abc.def.ghi" not in sent[1]
 
 
-def test_messages_are_rate_limited():
+def test_the_admin_chat_receives_every_message_as_a_second_recipient():
+    """The admin's phone is a recipient, not a second event catalogue."""
+
+    delivered: list[str] = []
+    notifier = Notifier(
+        config(
+            telegram_bot_token="123456:abc-DEF",
+            telegram_chat_id="42",
+            telegram_admin_chat_id="99",
+        ),
+        sender=lambda _text, chat: delivered.append(chat) or True,
+    )
+
+    assert notifier.chats == ["42", "99"]
+    assert notifier.send("settings_changed", "risk settings changed") is True
+    #: Two targets, one event: the operator channel and the admin's own chat.
+    assert delivered == ["42", "99"]
+
+
+def test_the_same_chat_configured_twice_is_not_messaged_twice():
+    notifier = Notifier(
+        config(
+            telegram_bot_token="123456:abc-DEF",
+            telegram_chat_id="42",
+            telegram_admin_chat_id="42",
+        )
+    )
+    assert notifier.chats == ["42"]
+
+
+def test_a_broken_admin_chat_is_reported_rather_than_hidden():
+    """A delivered operator message must not disguise a failed admin one."""
+
+    statuses: list[str] = []
+    notifier = Notifier(
+        config(
+            telegram_bot_token="123456:abc-DEF",
+            telegram_chat_id="42",
+            telegram_admin_chat_id="99",
+        ),
+        sender=lambda _text, chat: chat == "42",
+    )
+    notifier._mark = lambda _id, status, **_kw: statuses.append(status)  # noqa: SLF001
+    notifier.send("settings_changed", "changed")
+
+    assert statuses == ["partial"]
+
+
+def test_an_admin_chat_alone_is_enough_to_enable_delivery():
+    notifier = Notifier(
+        config(telegram_bot_token="123456:abc-DEF", telegram_admin_chat_id="99")
+    )
+    assert notifier.enabled is True
+    assert notifier.chats == ["99"]
+
+
+def test_every_event_is_allowed_unless_the_operator_filters():
+    """`deliver_all` is the default, so a new event is not silently dropped."""
+
+    from app.runtime_config.schema import NotificationSettings
+
+    defaults = NotificationSettings()
+    assert defaults.deliver_all is True
+    #: The filter list is a fallback for an operator who wants one, and it names
+    #: the change/authorisation events an admin must not lose.
+    for event in (
+        "settings_changed",
+        "account_credentials_written",
+        "live_authorisation_granted",
+        "deployment_secret_changed",
+        "auth_login_failed",
+    ):
+        assert event in defaults.events
+        assert event in EVENTS
+
     sent: list[str] = []
     notifier = Notifier(
         enabled_config(),

@@ -22,7 +22,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from app.config import settings
-from app.deployment import mt5_transport
+from app.deployment import env_secrets, mt5_transport
 from app.deployment.mt5_transport import SIMULATED_KEY, TOKEN_KEY, URL_KEY
 from app.deployment.preflight import report
 from app.runtime_config.store import SettingsStore
@@ -212,7 +212,126 @@ def change_mt5_transport(payload: TransportRequest, request: Request) -> dict[st
             "backup": plan.get("backup", ""),
         },
     )
+    #: The admin's phone gets the same fact the log gets, without the token.
+    try:
+        from app.observability.notifications import notify_async
+
+        notify_async(
+            "mt5_transport_changed",
+            f"MT5 bridge transport changed by {actor}; restart required",
+            url=plan["next"]["url"],
+            token_fingerprint=plan["next"]["token_fingerprint"],
+            backup=plan.get("backup", ""),
+        )
+    except Exception:  # noqa: BLE001 - the write already happened
+        pass
     return plan
+
+
+class SecretsRequest(BaseModel):
+    """One or more secrets to change. ``apply`` defaults to **false** (a check)."""
+
+    changes: dict[str, str] = Field(default_factory=dict)
+    apply: bool = False
+
+
+@router.get("/secrets")
+def deployment_secrets() -> dict[str, Any]:
+    """The editable secret set: presence and fingerprint, never a value."""
+
+    return env_secrets.posture(settings_obj=settings)
+
+
+@router.post("/secrets")
+def change_deployment_secrets(payload: SecretsRequest, request: Request) -> dict[str, Any]:
+    """Check, or apply, an admin rotation of the deployment's infrastructure secrets.
+
+    This is the one place a browser may write to the environment file, and it is
+    deliberately narrow: the keys that decide whether live money can move are
+    refused by name (``app/deployment/env_secrets.PROTECTED``), and so are the
+    bootstrap roots that would let a session mint its own authority. A check is
+    the default; ``apply: true`` writes, and either answer says
+    ``restart_required`` because a process setting cannot change underneath itself.
+    """
+
+    actor = _require_admin(request)
+    changes = [
+        env_secrets.SecretChange(key=key, value=value)
+        for key, value in (payload.changes or {}).items()
+    ]
+    if not payload.apply:
+        plan = env_secrets.preview(changes, settings_obj=settings)
+        _audit_secrets(actor, plan=plan, applied=False)
+        return {**plan, "applied": False}
+
+    try:
+        plan = env_secrets.apply(changes, settings_obj=settings)
+    except env_secrets.SecretRefused as exc:
+        _audit_secrets(actor, plan=exc.plan, applied=False)
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": exc.code,
+                "message": str(exc),
+                "blockers": exc.plan.get("blockers", []),
+                "plan": exc.plan,
+            },
+        ) from exc
+    _audit_secrets(actor, plan=plan, applied=True)
+    #: Keys and fingerprints only. The value an admin just typed is not echoed
+    #: back through the notification channel it may have just configured.
+    logger.warning(
+        "Deployment secrets changed; restart required",
+        extra={
+            "event": "deployment_secret_changed",
+            "actor": actor,
+            "keys": sorted(plan.get("changes", {})),
+            "backup": plan.get("backup", ""),
+        },
+    )
+    try:
+        from app.observability.notifications import notify_async
+
+        notify_async(
+            "deployment_secret_changed",
+            f"deployment secrets changed by {actor}: "
+            f"{', '.join(sorted(plan.get('changes', {}))) or 'nothing changed'}"
+            "; restart required",
+            keys=",".join(sorted(plan.get("changes", {})))[:200],
+            backup=plan.get("backup", ""),
+        )
+    except Exception:  # noqa: BLE001 - the write already happened
+        pass
+    return plan
+
+
+def _audit_secrets(actor: str, *, plan: dict[str, Any], applied: bool) -> None:
+    """Record the attempt — including a refused one — without a value."""
+
+    try:
+        SettingsStore().record(
+            setting="deployment:secrets",
+            old_value={
+                key: row.get("previous_fingerprint")
+                for key, row in (plan.get("changes") or {}).items()
+            },
+            new_value={
+                key: row.get("next_fingerprint")
+                for key, row in (plan.get("changes") or {}).items()
+            },
+            actor=actor,
+            source="deployment-api",
+            validation="ok" if plan.get("ok") else "refused",
+            detail=(
+                "; ".join(plan.get("blockers") or [])
+                or ("applied; restart required" if applied else "checked")
+            ),
+        )
+    except Exception:  # noqa: BLE001 - an audit outage must not fake a success
+        logger.warning(
+            "Deployment secret change could not be audited",
+            extra={"event": "deployment_secret_audit_failed"},
+        )
 
 
 @router.get("/info")

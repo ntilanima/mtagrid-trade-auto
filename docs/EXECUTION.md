@@ -462,6 +462,44 @@ actually take an order (`ARMED · MT5+CTRADER`), or says `NO BROKER ROUTED` when
 the layer is enabled but routing, an approval or an adapter state leaves none —
 an enabled layer alone is not the same as a usable order path.
 
+### Every account must be registered (AM-4)
+
+A broker session exists for a `trading_accounts` row and nothing else. The
+deployment environment — `CTRADER_ACCOUNT_ID`, `CTRADER_ACCESS_TOKEN`,
+`MT5_LOGIN` — is configuration; it used to be enough to make the panel show a
+funded demo account (balance `997.86`, masked `****6696`) that the operator had
+never added, and that the registry had already retired.
+
+`app/execution/account_sessions.py` is now the single answer to *whose* adapter
+is built. `POST /api/autotrader/connect` resolves each routed broker through it:
+
+| Refusal | When | Fix the operator is given |
+| --- | --- | --- |
+| `ACCOUNT_NOT_REGISTERED` | no row for that broker, or none eligible | add one in Settings → Account registry, with credentials and a demo/live execution mode |
+| `ACCOUNT_NOT_EXECUTABLE` | the named row is retired, disabled, `paper`/`disabled`, or has no stored credentials | fix the row; the reason is named |
+| `ACCOUNT_AMBIGUOUS` | two or more eligible accounts and the request named none | name `account_id`; the console never guesses which funded account to trade |
+| `ACCOUNT_BROKER_MISMATCH` | the named account belongs to the other broker | name an account of the broker being connected |
+| `ACCOUNT_REGISTRY_UNAVAILABLE` | the registry could not be read | fail closed: no session is invented |
+
+`GET /api/autotrader` carries two additions so the panel can prove it:
+
+* `registration` — every registered account with `eligible` and a stable
+  `reason` (`ELIGIBLE`, `ACCOUNT_RETIRED`, `EXECUTION_MODE_PAPER`,
+  `CREDENTIALS_MISSING`, …), plus a per-broker `{registered, eligible, reason}`;
+* `account_sources` — the registered account each *connected* session holds
+  (`account_id`, `name`, masked account, environment).
+
+`controls.connect` is withdrawn when no eligible account exists, and
+`control_reasons.connect` says "no registered account can be traded — add one in
+Settings → Account registry". `GET /api/autotrader/brokers/health` answers
+`no_registered_account` for a broker with no eligible row instead of probing an
+adapter built from `.env`. `app/execution/engine.py:build_adapters` (the default
+adapters for a process-local engine) resolves through the same seam.
+
+Nothing about permission moved: this decides *whose* adapter is built. The
+layer switch, the live conjunction, the per-account live authorisation, the risk
+gate, the kill switch and the idempotent ledger still decide at submission time.
+
 ### Five accounts, one at a time
 
 Below the matrix sits one **Account** block with a tab per account — Paper,

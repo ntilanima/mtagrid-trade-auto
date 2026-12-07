@@ -109,11 +109,16 @@ def quote_to_account_rate(symbol: str, config: Settings | None = None) -> float:
 
 
 def pip_value_per_lot(symbol: str, config: Settings | None = None) -> float:
-    """Value of one pip for one standard lot, in account currency."""
+    """Value of one pip for one standard lot, in account currency.
+
+    The contract size is the *instrument's*, not one global 100,000: gold trades
+    100 ounces a lot, so 100,000 here valued one pip of XAUUSD at $10,000 — a
+    thousand times the truth — and sized every gold trade to nothing.
+    """
 
     cfg = config or settings
     instrument = get_instrument(symbol)
-    quote_value = cfg.contract_size * instrument.pip_size
+    quote_value = instrument.contract_size * instrument.pip_size
     return quote_value * quote_to_account_rate(symbol, cfg)
 
 
@@ -187,7 +192,7 @@ def size_position(
         cost_amount = lots * costs_per_lot
         planned_loss = stop_risk + cost_amount
 
-    notional = lots * cfg.contract_size * float(signal.entry_price)
+    notional = lots * instrument.contract_size * float(signal.entry_price)
     return PositionSize(
         lots=lots,
         risk_amount=round(risk_amount, 2),

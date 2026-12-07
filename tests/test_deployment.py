@@ -172,20 +172,28 @@ def test_deployment_paths_avoid_forbidden_segments(client):
         "/api/deployment/readiness",
         "/api/deployment/info",
         "/api/deployment/mt5-transport",
+        #: Admin-only infrastructure secrets (Article 3.7, amendment AM-3). It
+        #: writes an environment file; it cannot arm execution, and the segments
+        #: below are the check that no path here ever reads like an order route.
+        "/api/deployment/secrets",
     }
     for path in paths:
         assert not any(token in path.lower() for token in forbidden), path
 
     # The invariant this test used to encode was "nothing here is a control".
-    # It is now "exactly one route writes, and it is the transport switch": the
-    # readiness report and the build info stay read-only, and a second writing
-    # route has to be a deliberate decision with its own tests.
+    # It is now "exactly these routes write": the readiness report and the build
+    # info stay read-only, and a further writing route has to be a deliberate
+    # decision with its own tests — which the secret rotation has
+    # (`tests/test_deployment_secrets.py`), because it writes the environment file.
     writers = [
         path
         for path, operations in paths.items()
         if set(operations) - {"get", "head", "options"}
     ]
-    assert writers == ["/api/deployment/mt5-transport"]
+    assert set(writers) == {
+        "/api/deployment/mt5-transport",
+        "/api/deployment/secrets",
+    }
 
 
 # --- the runner switch ----------------------------------------------------

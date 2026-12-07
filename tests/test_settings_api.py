@@ -340,6 +340,20 @@ def test_a_connectivity_test_is_not_recorded_as_a_critical_exception(client):
     assert "configured correctly" in newest["message"]
 
 
+def test_a_broker_test_needs_a_registered_account(client):
+    """A connection test is still a session, and sessions come from the registry.
+
+    The test used to build an adapter from the deployment environment, so this
+    endpoint could report a funded account nobody had registered (AM-4).
+    """
+
+    body = client.post("/api/settings/brokers/mt5/test").json()
+
+    assert body["connected"] is False
+    assert body["code"] == "ACCOUNT_NOT_REGISTERED"
+    assert body["orders_sent"] == 0
+
+
 def test_broker_test_connects_without_sending_an_order(client):
     body = client.post("/api/settings/brokers/mt5/test").json()
     assert body["orders_sent"] == 0

@@ -197,11 +197,20 @@ export default function Automation({ status, refreshStatus, notify }) {
   //: BROKER_REQUIRED as soon as two were connected.
   const [cycleBroker, setCycleBroker] = useState('');
   const [cycleResult, setCycleResult] = useState(null);
+  //: Which registered account a session should be opened for. The console never
+  //: guesses: with two eligible accounts the server refuses with
+  //: ACCOUNT_AMBIGUOUS until one is named here.
+  const [connectAccount, setConnectAccount] = useState('');
 
   const data = autotrader.data;
   const controls = data?.controls || {};
   const authorisation = data?.authorisation || {};
   const brokers = data?.brokers || [];
+  //: The registry, as the server reads it: which accounts exist, which ones may
+  //: trade, and which registered account each connected session is holding.
+  const registration = data?.registration || null;
+  const eligibleRegistered = (registration?.accounts || []).filter((row) => row.eligible);
+  const accountSources = data?.account_sources || {};
   const singleBroker = brokers.length === 1 ? brokers[0].name : undefined;
   const connectedBrokers = brokers.filter((broker) => broker.connected);
   const targetBroker =
@@ -394,12 +403,42 @@ export default function Automation({ status, refreshStatus, notify }) {
                 </span>
               </div>
 
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                <select
+                  value={connectAccount}
+                  onChange={(event) => setConnectAccount(event.target.value)}
+                  className={`${inputClass} sm:max-w-sm`}
+                  disabled={busy !== null || !controls.connect}
+                  aria-label="Registered account to open a session for"
+                >
+                  <option value="">
+                    {eligibleRegistered.length === 1
+                      ? `registered: ${eligibleRegistered[0].name} · ${eligibleRegistered[0].account}`
+                      : 'choose a registered account'}
+                  </option>
+                  {eligibleRegistered.map((row) => (
+                    <option key={row.account_id} value={row.account_id}>
+                      {row.name} · {row.broker} {row.environment} · {row.account}
+                    </option>
+                  ))}
+                </select>
+                <span className="text-[11px] text-muted">
+                  sessions come from Settings → Account registry; the deployment environment is not an account
+                </span>
+              </div>
+
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                 <Button
                   variant="success"
                   disabled={!controls.connect || busy !== null}
-                  title={why('connect', 'Open a demo broker session')}
-                  onClick={() => act('Connect', endpoints.autotraderConnect, 'Broker adapter connected')}
+                  title={why('connect', 'Open a demo broker session for this registered account')}
+                  onClick={() =>
+                    act(
+                      'Connect',
+                      () => endpoints.autotraderConnect(connectAccount ? { account_id: connectAccount } : {}),
+                      'Broker session opened for the registered account',
+                    )
+                  }
                 >
                   Connect
                 </Button>
@@ -641,11 +680,52 @@ export default function Automation({ status, refreshStatus, notify }) {
                     {account.equity_source ? (
                       <div className="text-[10px] text-muted mt-1">equity from: {account.equity_source}</div>
                     ) : null}
+                    {accountSources[name] ? (
+                      <div className="text-[10px] text-muted mt-1">
+                        registered account: {accountSources[name].name} · {accountSources[name].account} ·{' '}
+                        <span className="font-mono">{accountSources[name].account_id}</span>
+                      </div>
+                    ) : null}
                   </div>
                 ))
               ) : (
                 <p className="text-xs text-muted">Nothing is connected, so there is no account to show.</p>
               )}
+            </Card>
+
+            <Card className="p-4">
+              <div className="flex items-center justify-between mb-2">
+                <h2 className="text-sm font-semibold">Account registry</h2>
+                <Badge variant={registration?.available ? 'success' : 'warning'}>
+                  {registration?.available ? `${eligibleRegistered.length} ELIGIBLE` : 'NOTHING TO TRADE'}
+                </Badge>
+              </div>
+              {(registration?.accounts || []).length ? (
+                <div className="space-y-1.5 text-xs">
+                  {registration.accounts.map((row) => (
+                    <div key={row.account_id} className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold">{row.name}</span>
+                        <Badge variant={row.eligible ? 'success' : 'neutral'}>
+                          {row.eligible ? 'ELIGIBLE' : String(row.reason).replace(/_/g, ' ').toLowerCase()}
+                        </Badge>
+                      </div>
+                      <div className="font-mono text-[10px] text-muted mt-0.5">
+                        {row.broker} · {row.environment} · {row.account || 'no number'} · {row.execution_mode} ·{' '}
+                        {row.status}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-xs text-muted">
+                  No account is registered, so there is no broker session to open. Add one in Settings → Account
+                  registry — an account id in the deployment environment is not an account.
+                </p>
+              )}
+              {registration?.available === false && registration?.detail ? (
+                <p className="text-[10px] text-amber-200 mt-2">{registration.detail}</p>
+              ) : null}
             </Card>
 
             <Card className="p-4">

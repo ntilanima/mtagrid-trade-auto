@@ -18,6 +18,7 @@ import { ArrowDownRight, ArrowUpRight, Pause, Play, Radio, RefreshCw, Square } f
 import { Badge, Button, Callout, Card, ErrorNote, Loading, SectionHeader } from '../components/ui.jsx';
 import { endpoints } from '../lib/api.js';
 import { useApi } from '../lib/hooks.js';
+import { instrumentOf } from '../lib/instruments.js';
 import { price, relativeAge, timestamp } from '../lib/format.js';
 
 const POLL_MS = 30000;
@@ -281,7 +282,9 @@ export default function LiveMarket({ meta, navigate, notify }) {
                 //: A quote exists only when the read-only feed priced this symbol;
                 //: otherwise the row is a bar close and says so.
                 const quote = quotes[row.symbol] || null;
-                const digits = row.symbol.includes('JPY') ? 3 : 5;
+                //: Decimals and pip size from the server's instrument table: gold
+                //: is two decimals at 0.10 a pip, so the ticker cannot decide this.
+                const spec = instrumentOf(meta, row.symbol);
                 return (
                   <tr key={row.symbol} className="hover:bg-[#151822]">
                     <td className="py-2.5 px-4 font-sans font-semibold">
@@ -298,13 +301,13 @@ export default function LiveMarket({ meta, navigate, notify }) {
                         //: A real two-sided price, with the pair it belongs to stated —
                         //: never a single number that could be mistaken for a close.
                         <span className="font-mono">
-                          <span className="text-rose-300">{price(quote.bid, digits)}</span>
+                          <span className="text-rose-300">{price(quote.bid, spec.digits)}</span>
                           <span className="text-muted"> / </span>
-                          <span className="text-emerald-300">{price(quote.ask, digits)}</span>
+                          <span className="text-emerald-300">{price(quote.ask, spec.digits)}</span>
                         </span>
                       ) : row.last != null ? (
                         <span className="font-mono">
-                          {price(row.last, row.symbol.includes('JPY') ? 3 : 5)}
+                          {price(row.last, spec.digits)}
                           <span className="block text-[10px] text-muted">bar close</span>
                         </span>
                       ) : (
@@ -327,7 +330,7 @@ export default function LiveMarket({ meta, navigate, notify }) {
                     </td>
                     <td className="py-2.5 px-3 text-right font-mono">
                       {quote
-                        ? `${(quote.spread * (row.symbol.includes('JPY') ? 100 : 10000)).toFixed(1)} p`
+                        ? `${(quote.spread / spec.pipSize).toFixed(1)} p`
                         : '—'}
                     </td>
                     <td className={`py-2.5 px-3 font-mono ${quote?.stale ? 'text-amber-300' : 'text-zinc-400'}`}>

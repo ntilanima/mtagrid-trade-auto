@@ -317,9 +317,15 @@ def test_unclosed_candle_is_removed():
 
 
 def test_timeframe_period_mapping_covers_every_supported_timeframe():
+    from app.market_data.instruments import SUPPORTED_TIMEFRAMES
+
     assert trendbar_period("H1") == 9
     assert trendbar_period("m5") == 5
+    assert trendbar_period("M1") == 1
     assert trendbar_period("D1") == 12
+    #: Every frame the platform models must be requestable from this transport, or
+    #: the console would offer a timeframe the feed can only refuse.
+    assert {frame: trendbar_period(frame) for frame in SUPPORTED_TIMEFRAMES}
     with pytest.raises(CTraderError):
         trendbar_period("M2")
 

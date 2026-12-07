@@ -34,6 +34,23 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
+
+def _announce(event: str, message: str, **fields: Any) -> None:
+    """Tell the operator/admin channel about a change. Never fails the change.
+
+    Observability is a courtesy, not a control: a settings write that succeeded
+    must not be reported as failed because Telegram was unreachable, and a
+    notification must never be able to alter what was written.
+    """
+
+    try:
+        from app.observability.notifications import notify_async
+
+        notify_async(event, message, **fields)
+    except Exception:  # pragma: no cover - the write already happened
+        logger.debug("settings change could not be announced", exc_info=False)
+
+
 #: Fixed UTC windows per session. Documented in the settings UI.
 SESSION_WINDOWS: dict[str, tuple[int, int]] = {
     "sydney": (21, 6),
@@ -233,8 +250,19 @@ class RuntimeConfig:
         return bool(self.document().restrictions.paused)
 
     def notifications_allowed(self, event: str) -> bool:
+        """Whether the operator's policy delivers ``event``.
+
+        ``deliver_all`` is the default, because a filter that silently drops the
+        event an admin needed is worse than a busy phone: settings changes,
+        credential writes, authorisation decisions and failures are exactly the
+        traffic a narrow list used to lose. Turning it off restores the explicit
+        selection below.
+        """
+
         policy = self.document().notifications
-        return bool(policy.enabled and event in policy.events)
+        if not policy.enabled:
+            return False
+        return bool(policy.deliver_all or event in policy.events)
 
     def session_ok(self, now: datetime | None = None) -> tuple[bool, str]:
         return session_allows(self.sessions(), now)
@@ -305,6 +333,16 @@ class RuntimeConfig:
             )
             self._doc = candidate
             self._apply(candidate, sections=(section,))
+            _announce(
+                "settings_changed",
+                f"{section} settings changed by {actor} ({source}): "
+                f"{', '.join(sorted(changed)) or 'no value differed'}",
+                actor=actor,
+                section=section,
+                source=source,
+                keys=",".join(sorted(changed))[:200],
+                version=version,
+            )
             return self._section_payload(section, applied=True, changed=changed)
 
     def reset_section(
@@ -348,6 +386,14 @@ class RuntimeConfig:
             )
             self._doc = candidate
             self._apply(candidate, sections=(section,))
+            _announce(
+                "settings_reset",
+                f"{section} settings reset to defaults by {actor} ({source})",
+                actor=actor,
+                section=section,
+                source=source,
+                version=version,
+            )
             return self._section_payload(section, applied=True, changed=old_values)
 
     # --- view ---------------------------------------------------------

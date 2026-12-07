@@ -228,11 +228,14 @@ def test_a_handshake_that_cannot_run_is_reported_not_hidden(client, monkeypatch)
     monkeypatch.setattr(routes_ctrader, "get_account_monitor", lambda: stub_monitor)
     monkeypatch.setattr(routes_ctrader, "_ORDERS_PROBE", None)
 
-    class Refusing:
-        def __init__(self, *_args, **_kwargs):
-            raise BrokerNotConfigured("orders scope needs its own approval")
+    def refusing():
+        raise BrokerNotConfigured("orders scope needs its own approval")
 
-    monkeypatch.setattr(routes_ctrader, "CTraderExecutionAdapter", Refusing)
+    #: The probe resolves a *registered* account (Article 2.6); the seam is what
+    #: a test replaces, not the adapter class.
+    monkeypatch.setattr(
+        routes_ctrader, "_build_registered_handshake_adapter", refusing
+    )
 
     body = client.post("/api/ctrader/handshake").json()
 
@@ -264,6 +267,24 @@ def test_ctrader_endpoints_require_the_api_key_when_auth_is_on(client, monkeypat
 
     assert client.get("/api/ctrader/account").status_code == 401
     assert client.post("/api/ctrader/account/sync").status_code == 401
+
+
+def test_the_handshake_needs_a_registered_account(client, monkeypatch):
+    """The orders probe authenticates as a registered account, not as `.env`."""
+
+    monkeypatch.setattr(routes_ctrader, "_ORDERS_PROBE", None)
+    monkeypatch.setattr(routes_ctrader.settings, "execution_layer_enabled", True)
+    monkeypatch.setattr(routes_ctrader.settings, "execution_environment", "demo")
+    monkeypatch.setattr(routes_ctrader.settings, "ctrader_execution_enabled", True)
+    monkeypatch.setattr(routes_ctrader.settings, "ctrader_api_approved", True)
+    monkeypatch.setattr(routes_ctrader.settings, "ctrader_is_demo", True)
+    monkeypatch.setattr(routes_ctrader.settings, "broker_routing", "ctrader_only")
+
+    body = client.post("/api/ctrader/handshake").json()
+
+    assert body["ok"] is False
+    assert body["code"] == "ACCOUNT_NOT_REGISTERED"
+    assert body["orders_submitted"] == 0
 
 
 def test_a_successful_handshake_verifies_the_account_gates(client, monkeypatch):
@@ -310,7 +331,23 @@ def test_a_successful_handshake_verifies_the_account_gates(client, monkeypatch):
             return "PERMITTED"
 
     monkeypatch.setattr(routes_ctrader, "_ORDERS_PROBE", None)
-    monkeypatch.setattr(routes_ctrader, "CTraderExecutionAdapter", StubAdapter)
+    monkeypatch.setattr(
+        routes_ctrader,
+        "_build_registered_handshake_adapter",
+        lambda: (
+            StubAdapter(),
+            {
+                "source": "registry",
+                "account_id": "a1",
+                "name": "Demo account",
+                "account": "****6696",
+                "broker": "ctrader",
+                "environment": "demo",
+                "execution_mode": "demo",
+                "status": "verified",
+            },
+        ),
+    )
     monkeypatch.setattr(routes_ctrader, "ExecutionAuthorisation", StubAuthorisation)
     monkeypatch.setattr(routes_ctrader, "get_account_monitor", lambda: monitor())
     monkeypatch.setattr(
@@ -331,6 +368,7 @@ def test_a_successful_handshake_verifies_the_account_gates(client, monkeypatch):
     assert body["orders_submitted"] == 0
     assert body["positions"] == 0
     assert body["account"]["account"].startswith("****")
+    assert body["registered_account"]["account_id"] == "a1"
 
     readiness = client.get("/api/ctrader/readiness").json()
     assert readiness["gates"]["orders_session_verified"] is True

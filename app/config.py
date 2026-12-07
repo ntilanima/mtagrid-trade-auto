@@ -182,8 +182,8 @@ class Settings(BaseSettings):
     # --- instruments --------------------------------------------------
     default_symbol: str = "EURUSD"
     default_timeframe: str = "H1"
-    symbols: str = "EURUSD,GBPUSD,USDJPY,USDCHF,AUDUSD,USDCAD,NZDUSD"
-    timeframes: str = "M5,M15,M30,H1,H4,D1"
+    symbols: str = "EURUSD,GBPUSD,USDJPY,USDCHF,AUDUSD,USDCAD,NZDUSD,XAUUSD"
+    timeframes: str = "M1,M5,M15,M30,H1,H4,D1"
 
     # --- account and risk ---------------------------------------------
     account_currency: Literal["USD", "KES"] = "USD"
@@ -395,6 +395,11 @@ class Settings(BaseSettings):
     # --- optional notifications (never required) -----------------------
     telegram_bot_token: SecretStr = SecretStr("")
     telegram_chat_id: str = ""
+    #: The admin's own chat. Optional; when set, **every** message is also sent
+    #: there, so an operator channel with a narrow event filter cannot hide a
+    #: change or a failure from the person responsible for the deployment. It is a
+    #: second recipient, not a second authority: a Telegram message places nothing.
+    telegram_admin_chat_id: str = ""
 
     # --- validators ----------------------------------------------------
     @field_validator(

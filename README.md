@@ -25,7 +25,8 @@ MT5 host, and a PostgreSQL server).
 
 ## 1. What the platform does
 
-* Retrieves historical OHLCV candles for seven FX pairs and six timeframes.
+* Retrieves historical OHLCV candles for eight instruments — seven FX pairs and
+  XAUUSD — and seven timeframes, from one minute to daily.
 * Validates data (OHLC integrity, duplicates, missing bars, UTC normalisation) and
   identifies the source of every candle.
 * Computes EMA 20/50/100/200, RSI 14, MACD, ATR 14, ADX 14 (+DI/−DI), Bollinger Bands,

@@ -733,5 +733,14 @@ def test_the_database_ledger_persists_the_sized_volume_and_bracket():
 def test_unknown_instruments_are_refused_not_guessed():
     adapter = MT5Adapter(make_config())
     adapter.connect()
+    #: An index is not modelled here, and the adapter refuses rather than
+    #: inventing a contract size for it.
     with pytest.raises(BrokerRejected):
-        adapter.instrument("XAUUSD")
+        adapter.instrument("US500")
+
+    #: Gold *is* modelled, and the simulated terminal advertises its real lot
+    #: size — 100 ounces, not the FX 100,000 — because per-account sizing reads
+    #: this contract size back.
+    gold = adapter.instrument("XAUUSD")
+    assert gold.contract_size == pytest.approx(100.0)
+    assert gold.digits == 2

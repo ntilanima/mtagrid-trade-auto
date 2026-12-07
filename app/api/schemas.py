@@ -95,6 +95,20 @@ class AutotraderReconcileRequest(BaseModel):
     broker: str | None = None
 
 
+class AutotraderConnectRequest(BaseModel):
+    """Which registered account a broker session belongs to.
+
+    It names an account, never a trade: no side, no price and no volume.  Every
+    account must be registered (CONSTITUTION Article 2.6), so a deployment
+    cannot open a session for an account id that only exists in ``.env``.
+    ``account_id`` is required only when the registry holds more than one
+    eligible account for a routed broker — the console never guesses which
+    funded account to use.
+    """
+
+    account_id: str | None = Field(default=None, max_length=64)
+
+
 class AutotraderCycleRequest(BaseModel):
     """One strategy cycle: evaluate the newest closed bar and submit at most one
     signal.  It carries no side, price or volume: those come from the strategy

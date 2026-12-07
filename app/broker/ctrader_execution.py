@@ -179,6 +179,25 @@ class SimulatedCTraderExecutionBackend:
     def _price(symbol_id: int) -> float:
         return round(1.10000 + (int(symbol_id) % 7) * 0.01, 5)
 
+    def _contract_size_for(self, symbol_id: int) -> float:
+        """One lot, in units, for the instrument behind ``symbol_id``.
+
+        Every simulated fill used the FX 100,000. Gold is 100 ounces, so a
+        simulated gold close would have booked a thousand times the real profit
+        while ``instruments()`` advertised 100 — two answers to one question.
+        """
+
+        suffix = self.config.ctrader_symbol_suffix or ""
+        for name, value in self._symbol_ids.items():
+            if int(value) != int(symbol_id):
+                continue
+            base = name[: -len(suffix)] if suffix and name.endswith(suffix) else name
+            try:
+                return get_instrument(base).contract_size
+            except KeyError:
+                break
+        return float(self.config.contract_size)
+
     def connect(self) -> Mapping[str, Any]:
         self._maybe_fail("connect")
         self.connected = True
@@ -373,7 +392,7 @@ class SimulatedCTraderExecutionBackend:
             # ProtoOA position carries 1/2. Accept both rather than guessing.
             raw_side = record.get("tradeSide", "BUY")
             long_position = str(raw_side).upper() in ("BUY", "1")
-            contract = float(self.config.contract_size)
+            contract = self._contract_size_for(int(record["symbolId"]))
             lots = volume / DEFAULT_LOT_SIZE_CENTS
             move = (price - float(record["price"])) * (1 if long_position else -1)
             profit = round(move * lots * contract, 2)
@@ -711,7 +730,8 @@ class CTraderExecutionAdapter(BrokerAdapter):
                 broker_symbol=str(record.get("symbolName") or base),
                 digits=digits,
                 pip_size=instrument.pip_size,
-                contract_size=self.config.contract_size,
+                #: Per instrument: 100 ounces for gold, 100,000 units for a pair.
+                contract_size=instrument.contract_size,
                 volume_min=self._volume_lots(
                     record, "minVolume", self.config.min_lot_size
                 ),

@@ -15,6 +15,7 @@ import SectionForm from './SectionForm.jsx';
 import AccountRegistryPanel from './AccountRegistryPanel.jsx';
 import ConfigRegistryPanel from './ConfigRegistryPanel.jsx';
 import Mt5TransportPanel from './Mt5TransportPanel.jsx';
+import DeploymentSecretsPanel from './DeploymentSecretsPanel.jsx';
 import { AccountsPanel, BrokersPanel, SecurityPanel, TradingModePanel } from './panels.jsx';
 import TelegramPanel from './TelegramPanel.jsx';
 import { endpoints } from '../../lib/api.js';
@@ -30,6 +31,7 @@ const TABS = [
   { id: 'accounts', label: 'Account management', kind: 'panel' },
   { id: 'account-registry', label: 'Account registry', kind: 'panel' },
   { id: 'mt5-transport', label: 'MT5 transport', kind: 'panel' },
+  { id: 'deployment-secrets', label: 'Deployment secrets', kind: 'panel' },
   { id: 'config-registry', label: 'Configuration centre', kind: 'panel' },
   { id: 'trading-mode', label: 'Trading mode', kind: 'panel' },
   { id: 'routing', label: 'Broker routing', kind: 'section', section: 'routing' },
@@ -173,6 +175,8 @@ export default function SettingsCentre({ status, meta, notify, navigate, onDirty
           <AccountRegistryPanel notify={notify} />
         ) : active.id === 'mt5-transport' ? (
           <Mt5TransportPanel notify={notify} />
+        ) : active.id === 'deployment-secrets' ? (
+          <DeploymentSecretsPanel notify={notify} />
         ) : active.id === 'config-registry' ? (
           <ConfigRegistryPanel notify={notify} />
         ) : active.id === 'trading-mode' ? (

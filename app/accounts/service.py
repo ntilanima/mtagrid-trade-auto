@@ -259,6 +259,21 @@ class AccountService:
             )
         return CredentialCipher.from_settings(self.config)
 
+    def _announce(self, event: str, message: str, **fields: Any) -> None:
+        """Tell the operator/admin channel about a registry change.
+
+        Announcing is a courtesy: a notification that failed must never make an
+        account change look failed, and no field here ever carries a secret — only
+        field names, counts and the masked hint the API already returns.
+        """
+
+        try:
+            from app.observability.notifications import notify_async
+
+            notify_async(event, message, **fields)
+        except Exception:  # pragma: no cover - the change already happened
+            logger.debug("account change could not be announced", exc_info=False)
+
     def _audit(
         self,
         account_id: str,
@@ -649,6 +664,15 @@ class AccountService:
             },
             detail=f"owner scope {scope}",
         )
+        self._announce(
+            "account_registered",
+            f"{broker} {environment} account {public['name']} registered by {actor}",
+            account=public["name"],
+            broker=broker,
+            environment=environment,
+            execution_mode=execution_mode,
+            account_id=public["id"],
+        )
         return public
 
     def list_accounts(self, *, owner_scope: str | None = None) -> list[dict]:
@@ -906,6 +930,14 @@ class AccountService:
             new=after,
             detail=f"fields: {', '.join(sorted(patch))}" if patch else "no change",
         )
+        self._announce(
+            "account_updated",
+            f"account {public.get('name') or account_id} updated by {actor}: "
+            f"{', '.join(changed) or 'no stored value differed'}",
+            account_id=account_id,
+            fields=",".join(sorted(patch))[:200],
+            changed=",".join(changed)[:200],
+        )
         public["changed"] = changed
         return public
 
@@ -967,6 +999,14 @@ class AccountService:
             old={"name": name, "status": "active"},
             new={"status": "deleted"},
             detail=f"credentials destroyed: {destroyed}",
+        )
+        self._announce(
+            "account_retired",
+            f"account {name} retired by {actor}; credentials destroyed",
+            account_id=account_id,
+            account=name,
+            credentials_destroyed=destroyed,
+            positions_unchanged=True,
         )
         return {
             "deleted": True,
@@ -1115,6 +1155,18 @@ class AccountService:
             new={"fields": view["fields"], "hint": view["hint"]},
             detail=f"{broker}/{environment}: {len(view['fields'])} field(s) encrypted",
         )
+        #: Field names and the last-four hint only. The credentials themselves are
+        #: not in this message, and `scrub_text` is a second line of defence.
+        self._announce(
+            "account_credentials_written",
+            f"credentials stored for {broker}/{environment} account by {actor}"
+            f" ({', '.join(view['fields'])})",
+            account_id=account_id,
+            broker=broker,
+            environment=environment,
+            fields=",".join(view["fields"])[:200],
+            hint=view.get("hint", ""),
+        )
         return {
             "account_id": account_id,
             "environment": environment,
@@ -1152,6 +1204,12 @@ class AccountService:
             actor=actor,
             old={"present": removed},
             new={"present": False},
+        )
+        self._announce(
+            "account_credentials_cleared",
+            f"credentials removed from account {account_id} by {actor}",
+            account_id=account_id,
+            removed=removed,
         )
         return {"account_id": account_id, "removed": removed}
 
@@ -1528,6 +1586,21 @@ class AccountService:
             new={"state": state, "deployment_permits": deployment_permits},
             detail="acknowledgement verified" if state == "requested" else "activated",
         )
+        #: An authorisation decision is the single most important thing an admin
+        #: can be told about, whether it activated or was recorded and refused by
+        #: the deployment. The two are different events on purpose.
+        self._announce(
+            "live_authorisation_granted" if state == "authorised" else "live_authorisation_requested",
+            (
+                f"LIVE authorisation activated for account {account_id} by {actor}"
+                if state == "authorised"
+                else f"live authorisation requested for {account_id} by {actor}, "
+                "recorded but refused by this deployment (LIVE_TRADING_ENABLED is false)"
+            ),
+            account_id=account_id,
+            state=state,
+            deployment_permits=deployment_permits,
+        )
         return {
             "account_id": account_id,
             "state": state,
@@ -1572,6 +1645,13 @@ class AccountService:
             actor=actor,
             old={"authorised": was},
             new={"authorised": False},
+        )
+        self._announce(
+            "live_authorisation_revoked",
+            f"live authorisation revoked for account {account_id} by {actor}"
+            + ("" if was else " (it was not authorised)"),
+            account_id=account_id,
+            was_authorised=was,
         )
         return {
             "account_id": account_id,

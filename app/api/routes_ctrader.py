@@ -112,6 +112,23 @@ def ctrader_account_sync() -> dict:
     return get_account_monitor().refresh()
 
 
+def _build_registered_handshake_adapter():
+    """The probe's adapter, for a **registered** cTrader account.
+
+    The handshake reads the broker's own trader/symbol/reconcile state, which
+    means it needs an account. That account comes from the registry, never from
+    ``CTRADER_ACCOUNT_ID`` in the environment: this is the same rule the
+    Automated Trading console follows (CONSTITUTION Article 2.6), and the
+    reason a Settings screen can no longer report a funded account the operator
+    never added.
+    """
+
+    from app.execution import account_sessions
+
+    session = account_sessions.resolve("ctrader", config=settings)
+    return account_sessions.build_adapter(session, config=settings), session.describe()
+
+
 @router.post("/handshake")
 def ctrader_handshake() -> dict:
     """Prove the **orders** session works without sending an order.
@@ -136,7 +153,7 @@ def ctrader_handshake() -> dict:
         return dict(_ORDERS_PROBE)
 
     try:
-        adapter = CTraderExecutionAdapter(settings)
+        adapter, identity = _build_registered_handshake_adapter()
     except BrokerError as exc:
         _ORDERS_PROBE = {
             "ok": False,
@@ -154,6 +171,9 @@ def ctrader_handshake() -> dict:
         result = {
             "ok": True,
             "account": info.to_public_dict(),
+            #: Which registered account this probe authenticated as. A session is
+            #: never opened from the deployment environment (Article 2.6).
+            "registered_account": identity,
             "equity_source": info.equity_source,
             "positions": len(positions),
             "pending_orders": len(adapter.pending_orders()),

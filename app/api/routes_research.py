@@ -52,9 +52,17 @@ def scan(payload: ScanRequest, db: Session = Depends(get_db)) -> dict:
         "timeframe": timeframe,
         "scanned": len(results),
         "signals": sum(1 for item in results if item["signal"] is not None),
-        "approved": sum(1 for item in results if item["risk"]["approved"]),
-        "no_signal": sum(1 for item in results if item["risk"]["status"] == NO_SIGNAL),
-        "blocked": sum(1 for item in results if item["risk"]["status"] == BLOCKED),
+        #: A row with no data has no risk verdict — counting it as "approved"
+        #: would be worse than not counting it at all, so the failed rows are
+        #: named separately and never folded into a gate statistic.
+        "approved": sum(1 for item in results if (item.get("risk") or {}).get("approved")),
+        "no_signal": sum(
+            1 for item in results if (item.get("risk") or {}).get("status") == NO_SIGNAL
+        ),
+        "blocked": sum(
+            1 for item in results if (item.get("risk") or {}).get("status") == BLOCKED
+        ),
+        "failed": sum(1 for item in results if item.get("error")),
         "results": results,
         "execution": "NONE (research/paper only)",
         "label": "PAPER",
@@ -366,6 +374,21 @@ def create_backtest(payload: BacktestRequest, db: Session = Depends(get_db)) -> 
     response["id"] = run.id
     response["created_at"] = iso(run.created_at)
     response["strategy_options"] = sorted(STRATEGIES)
+    try:
+        from app.observability.notifications import notify_async
+
+        notify_async(
+            "backtest_completed",
+            f"backtest finished: {payload.strategy} {symbol} {timeframe} "
+            f"({result.total_trades} trades)",
+            symbol=symbol,
+            timeframe=timeframe,
+            strategy=payload.strategy,
+            trades=result.total_trades,
+            run_id=run.id,
+        )
+    except Exception:  # noqa: BLE001 - a backtest is not a notification
+        pass
     return response
 
 

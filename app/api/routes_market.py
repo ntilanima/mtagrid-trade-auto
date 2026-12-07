@@ -11,7 +11,7 @@ from app.config import settings
 from app.db.bootstrap import DEFAULT_STRATEGY_KEY
 from app.db.database import get_db
 from app.market_data.base import DataSourceConflict, ProviderError
-from app.market_data.instruments import SUPPORTED_SYMBOLS, SUPPORTED_TIMEFRAMES
+from app.market_data.instruments import INSTRUMENTS, SUPPORTED_SYMBOLS, SUPPORTED_TIMEFRAMES
 from app.market_data.service import MarketDataError, MarketDataService
 from app.safety import safety_status
 
@@ -27,6 +27,21 @@ def meta() -> dict:
         "safety": safety_status(settings),
         "symbols": list(SUPPORTED_SYMBOLS),
         "timeframes": list(SUPPORTED_TIMEFRAMES),
+        #: Per-instrument metadata, so no consumer guesses a price format from the
+        #: letters in the ticker. Gold is two decimals at 0.10 a pip and 100
+        #: ounces a lot; a yen pair is three decimals at 0.01 and 100,000 — a
+        #: console that inferred "contains JPY" got gold wrong on every cell.
+        "instruments": [
+            {
+                "symbol": item.symbol,
+                "base": item.base,
+                "quote": item.quote,
+                "digits": item.digits,
+                "pip_size": item.pip_size,
+                "contract_size": item.contract_size,
+            }
+            for item in INSTRUMENTS.values()
+        ],
         "default_symbol": settings.default_symbol,
         "default_timeframe": settings.default_timeframe,
         "provider": settings.market_data_provider,

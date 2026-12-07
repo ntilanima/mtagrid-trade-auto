@@ -62,6 +62,12 @@ export function CandlestickChart({
   target,
   levels = [],
   window: windowSize = 80,
+  //: The RSI column the series carries, if any. ``/api/candles`` has none and
+  //: ``/api/analysis/indicators`` returns ``rsi14`` — the pane is drawn only when
+  //: the data is actually there, so a chart fed bare bars never shows an empty
+  //: pane that reads as a measurement (CONSTITUTION Article 4.2).
+  rsiKey = 'rsi14',
+  showLastPrice = true,
 }) {
   const [hover, setHover] = useState(null);
   const data = candles.slice(-windowSize);
@@ -104,11 +110,27 @@ export function CandlestickChart({
   const width = 720;
   const chartRight = 640;
   const top = 16;
-  const bottom = height - 26;
+  //: A relative-strength pane is drawn only when the series carries one. The
+  //: price pane gives up exactly the height the pane takes plus the time axis,
+  //: so the candle scale stays honest instead of being squeezed under an overlay.
+  const hasRsi = data.some((candle) => Number.isFinite(Number(candle[rsiKey])));
+  const timeAxis = 14;
+  const rsiBand = hasRsi ? 52 : 0;
+  const bottom = height - timeAxis - (hasRsi ? rsiBand + 8 : 8);
   const plot = bottom - top;
+  const rsiTop = bottom + 8;
+  const rsiBottom = rsiTop + rsiBand;
   const step = (chartRight - 48) / Math.max(1, data.length);
   const bodyWidth = Math.max(3, step * 0.55);
   const y = (value) => bottom - ((value - bounds.min) / (bounds.max - bounds.min)) * plot;
+  //: 0–100 mapped into the pane and clamped: a short series can produce an RSI
+  //: outside the axis, and 103 is still "at the top", not "off the chart".
+  const rsiY = (value) => rsiBottom - (Math.min(100, Math.max(0, Number(value))) / 100) * rsiBand;
+  const lastRow = data[data.length - 1];
+  const lastClose = Number(lastRow?.close);
+  const firstClose = Number(data[0]?.close);
+  const windowChangePct =
+    Number.isFinite(firstClose) && firstClose ? ((lastClose - firstClose) / firstClose) * 100 : null;
 
   const lineFor = (key) => {
     const points = data
@@ -133,6 +155,20 @@ export function CandlestickChart({
         <span className="text-zinc-400">H <strong className="text-emerald-400">{fmtPrice(active.high, digits)}</strong></span>
         <span className="text-zinc-400">L <strong className="text-rose-400">{fmtPrice(active.low, digits)}</strong></span>
         <span className="text-zinc-400">C <strong className="text-violet-300">{fmtPrice(active.close, digits)}</strong></span>
+        {Number.isFinite(Number(active[rsiKey])) ? (
+          <span className="text-zinc-400">
+            RSI(14) <strong className="text-violet-300">{Number(active[rsiKey]).toFixed(1)}</strong>
+          </span>
+        ) : null}
+        {windowChangePct !== null ? (
+          <span className="text-zinc-400">
+            window{' '}
+            <strong className={windowChangePct >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
+              {windowChangePct >= 0 ? '+' : ''}
+              {windowChangePct.toFixed(2)}%
+            </strong>
+          </span>
+        ) : null}
         {/* One string, true on every device: a breakpoint cannot tell a phone from
             a touch tablet, and guessing "hover" at 768px is advice that device
             cannot take. */}
@@ -140,7 +176,13 @@ export function CandlestickChart({
       </div>
 
       <div className="w-full overflow-x-auto bg-[#0B0D12] border border-[#1C202E] rounded-lg p-2">
-        <svg viewBox={`0 0 ${width} ${height}`} className="w-full min-w-[520px] select-none" role="img" aria-label="Candlestick chart">
+        <svg
+          viewBox={`0 0 ${width} ${height}`}
+          className="w-full min-w-[520px] select-none"
+          role="img"
+          aria-label={hasRsi ? 'Candlestick chart with RSI pane' : 'Candlestick chart'}
+          onMouseLeave={() => setHover(null)}
+        >
           {gridLines.map((line) => (
             <g key={line.value}>
               <line x1="44" y1={line.y} x2={chartRight} y2={line.y} stroke="#191D2A" strokeDasharray="3 3" />
@@ -214,8 +256,95 @@ export function CandlestickChart({
             );
           })}
 
+          {Number.isFinite(lastClose) && showLastPrice ? (
+            <g pointerEvents="none">
+              <line
+                x1="44"
+                y1={y(lastClose)}
+                x2={chartRight}
+                y2={y(lastClose)}
+                stroke="#A78BFA"
+                strokeOpacity="0.5"
+                strokeDasharray="2 3"
+              />
+              <text x={chartRight + 6} y={y(lastClose) + 3} fill="#C4B5FD" fontSize="9.5" fontFamily="monospace">
+                {fmtPrice(lastClose, digits)}
+              </text>
+            </g>
+          ) : null}
+
+          {hasRsi ? (
+            <g>
+              <line x1="44" y1={rsiTop} x2={chartRight} y2={rsiTop} stroke="#242938" />
+              {[70, 30].map((level) => (
+                <g key={`rsi-${level}`}>
+                  <line
+                    x1="44"
+                    y1={rsiY(level)}
+                    x2={chartRight}
+                    y2={rsiY(level)}
+                    stroke="#242938"
+                    strokeDasharray="2 3"
+                  />
+                  <text x={chartRight + 6} y={rsiY(level) + 3} fill="#71717A" fontSize="9" fontFamily="monospace">
+                    {level}
+                  </text>
+                </g>
+              ))}
+              <polyline
+                fill="none"
+                stroke="#C4B5FD"
+                strokeWidth="1.3"
+                points={data
+                  .map((candle, index) =>
+                    Number.isFinite(Number(candle[rsiKey]))
+                      ? `${48 + index * step + step / 2},${rsiY(candle[rsiKey]).toFixed(1)}`
+                      : null
+                  )
+                  .filter(Boolean)
+                  .join(' ')}
+              />
+              <text x="44" y={rsiTop - 3} fill="#71717A" fontSize="9" fontFamily="monospace">
+                RSI
+              </text>
+            </g>
+          ) : null}
+
+          {/*: The crosshair is the only thing on this chart that answers a
+              pointer, and it reads the same row the strip above shows. */}
+          {hover != null && Number.isFinite(Number(active?.close)) ? (
+            <g pointerEvents="none">
+              <line
+                x1={48 + hover * step + step / 2}
+                y1={top}
+                x2={48 + hover * step + step / 2}
+                y2={height - timeAxis}
+                stroke="#94A3B8"
+                strokeOpacity="0.35"
+                strokeDasharray="2 2"
+              />
+              <line
+                x1="44"
+                y1={y(active.close)}
+                x2={chartRight}
+                y2={y(active.close)}
+                stroke="#94A3B8"
+                strokeOpacity="0.3"
+                strokeDasharray="2 2"
+              />
+              <circle
+                cx={48 + hover * step + step / 2}
+                cy={y(active.close)}
+                r="3"
+                fill="#C4B5FD"
+                stroke="#0B0D12"
+                strokeWidth="1.2"
+              />
+            </g>
+          ) : null}
+
           {[0, Math.floor(data.length / 2), data.length - 1].map((index) => (
-            <text key={index} x={48 + index * step + step / 2} y={height - 8} textAnchor="middle" fill="#9CA3AF" fontSize="9.5" fontFamily="monospace">
+            <text key={index} x={48 + index * step + step / 2} y={height - 4} textAnchor="middle" fill="#9CA3AF" fontSize="9.5" fontFamily="monospace">
               {shortTime(data[index].timestamp)}
             </text>
           ))}
@@ -226,6 +355,8 @@ export function CandlestickChart({
         <span className="text-violet-400">— EMA20</span>
         <span className="text-sky-400">— EMA50</span>
         <span className="text-amber-400">-- EMA200</span>
+        {hasRsi ? <span className="text-violet-300">— RSI(14)</span> : null}
+        {Number.isFinite(lastClose) ? <span className="text-violet-300">-- last {fmtPrice(lastClose, digits)}</span> : null}
         <span>candles: {data.length} shown of {candles.length}</span>
       </div>
     </div>

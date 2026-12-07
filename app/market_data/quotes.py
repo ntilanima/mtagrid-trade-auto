@@ -33,6 +33,17 @@ logger = logging.getLogger(__name__)
 QUOTE_STALE_AFTER_SECONDS = 15.0
 
 
+def _announce(event: str, message: str, **fields: Any) -> None:
+    """Announce a feed lifecycle change. Never fails the start or the stop."""
+
+    try:
+        from app.observability.notifications import notify_async
+
+        notify_async(event, message, **fields)
+    except Exception:  # pragma: no cover - observability is optional
+        logger.debug("quote feed change could not be announced", exc_info=False)
+
+
 @dataclass
 class QuoteState:
     """Everything the API may report. Nothing here is inferred."""
@@ -124,6 +135,12 @@ class QuoteService:
                 target=self._run, args=(wanted,), name="quote-feed", daemon=True
             )
             self._thread.start()
+            _announce(
+                "quote_feed_started",
+                f"read-only quote feed started for {', '.join(wanted)}",
+                symbols=",".join(wanted)[:200],
+                read_only=True,
+            )
             return self.state.snapshot()
 
     def stop(self) -> dict[str, Any]:
@@ -150,7 +167,14 @@ class QuoteService:
             self.state.connected = False
             if was_running:
                 logger.info("Quote feed stopped", extra={"symbols": self.state.symbols})
-            return self.state.snapshot()
+            snapshot = self.state.snapshot()
+        if was_running:
+            _announce(
+                "quote_feed_stopped",
+                "read-only quote feed stopped; no bid or ask is available until it is started again",
+                read_only=True,
+            )
+        return snapshot
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:

@@ -212,7 +212,10 @@ class SimulatedMT5Backend:
                 "name": broker_symbol,
                 "digits": instrument.digits,
                 "point": instrument.pip_size,
-                "trade_contract_size": self.config.contract_size,
+                #: The instrument's own lot size, not one global 100,000: gold is
+                #: 100 ounces, and a simulated broker advertising 100,000 made
+                #: per-account sizing price one gold lot at ~$400M.
+                "trade_contract_size": instrument.contract_size,
                 "volume_min": self.config.min_lot_size,
                 "volume_max": self.config.max_lot_size,
                 "volume_step": self.config.lot_step,

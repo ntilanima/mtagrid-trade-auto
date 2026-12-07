@@ -27,6 +27,7 @@ import {
   Radar,
   Radio,
   ScrollText,
+  Search,
   Server,
   Settings as SettingsIcon,
   ShieldAlert,
@@ -37,6 +38,7 @@ import {
 import LoginDialog from './components/LoginDialog.jsx';
 import LockScreen from './components/LockScreen.jsx';
 import SafetyPanel from './components/SafetyPanel.jsx';
+import CommandPalette from './components/CommandPalette.jsx';
 import { Badge, Button, Card, Modal, inputClass } from './components/ui.jsx';
 import {
   api,
@@ -51,7 +53,7 @@ import {
   setTokens,
 } from './lib/api.js';
 import { routingLabel } from './lib/brokers.js';
-import { useApi } from './lib/hooks.js';
+import { useApi, useLocalState } from './lib/hooks.js';
 import { logEvent } from './lib/sessionLog.js';
 
 import CommandCentre from './pages/CommandCentre.jsx';
@@ -123,26 +125,82 @@ function accountsSummary(automation) {
 }
 
 const NAV_ITEMS = [
-  { id: 'overview', label: 'Overview', icon: LayoutDashboard },
-  { id: 'command-centre', label: 'Command Centre', icon: Radar },
-  { id: 'engines', label: 'Engine Fleet', icon: Server },
-  { id: 'intelligence', label: 'Market Intelligence', icon: LineChart },
-  { id: 'live-market', label: 'Live Market', icon: Activity },
-  { id: 'signals', label: 'Trading Signals', icon: Radio },
-  { id: 'strategies', label: 'Strategy Center', icon: Cpu },
-  { id: 'automation', label: 'Automated Trading', icon: Bot },
-  { id: 'execution', label: 'Execution Centre', icon: ListChecks },
-  { id: 'terminal', label: 'Trade Terminal', icon: CandlestickChart },
-  { id: 'brokers', label: 'Broker Connections', icon: Cable },
-  { id: 'accounts', label: 'Accounts', icon: Wallet },
-  { id: 'risk', label: 'Risk Management', icon: ShieldAlert },
-  { id: 'backtesting', label: 'Backtesting', icon: FlaskConical },
-  { id: 'analytics', label: 'Portfolio Analytics', icon: PieChart },
-  { id: 'calendar', label: 'Economic Calendar', icon: Calendar },
-  { id: 'notifications', label: 'Notifications', icon: Bell },
-  { id: 'logs', label: 'Activity & Audit Logs', icon: ScrollText },
-  { id: 'settings', label: 'Settings', icon: SettingsIcon },
+  //: ``group`` is presentation only, but it is the same list every surface reads:
+  //: the sidebar, the mobile drawer, the jump palette and the PWA shortcuts all
+  //: come from here, so a page cannot exist in one and be missing from another.
+  { id: 'overview', label: 'Overview', icon: LayoutDashboard, group: 'CORE' },
+  { id: 'command-centre', label: 'Command Centre', icon: Radar, group: 'CORE' },
+  { id: 'engines', label: 'Engine Fleet', icon: Server, group: 'CORE' },
+  { id: 'intelligence', label: 'Market Intelligence', icon: LineChart, group: 'MARKET' },
+  { id: 'live-market', label: 'Live Market', icon: Activity, group: 'MARKET' },
+  { id: 'calendar', label: 'Economic Calendar', icon: Calendar, group: 'MARKET' },
+  { id: 'signals', label: 'Trading Signals', icon: Radio, group: 'STRATEGY' },
+  { id: 'strategies', label: 'Strategy Center', icon: Cpu, group: 'STRATEGY' },
+  { id: 'automation', label: 'Automated Trading', icon: Bot, group: 'EXECUTION' },
+  { id: 'execution', label: 'Execution Centre', icon: ListChecks, group: 'EXECUTION' },
+  { id: 'terminal', label: 'Trade Terminal', icon: CandlestickChart, group: 'EXECUTION' },
+  { id: 'brokers', label: 'Broker Connections', icon: Cable, group: 'INFRASTRUCTURE' },
+  { id: 'accounts', label: 'Accounts', icon: Wallet, group: 'INFRASTRUCTURE' },
+  { id: 'risk', label: 'Risk Management', icon: ShieldAlert, group: 'CONTROL' },
+  { id: 'backtesting', label: 'Backtesting', icon: FlaskConical, group: 'ANALYTICS' },
+  { id: 'analytics', label: 'Portfolio Analytics', icon: PieChart, group: 'ANALYTICS' },
+  { id: 'notifications', label: 'Notifications', icon: Bell, group: 'SYSTEM' },
+  { id: 'logs', label: 'Activity & Audit Logs', icon: ScrollText, group: 'SYSTEM' },
+  { id: 'settings', label: 'Settings', icon: SettingsIcon, group: 'SYSTEM' },
 ];
+
+//: Sidebar reading order. A NAV_ITEMS entry whose group is not listed here is
+//: still rendered (appended), so a new page cannot become invisible while
+//: somebody remembers to add a label.
+const NAV_GROUPS = [
+  'CORE',
+  'MARKET',
+  'STRATEGY',
+  'EXECUTION',
+  'INFRASTRUCTURE',
+  'CONTROL',
+  'ANALYTICS',
+  'SYSTEM',
+];
+
+/** ``[{ group, items }]``, in reading order, empty groups dropped. */
+function groupNavItems(items) {
+  const known = NAV_GROUPS.map((group) => ({
+    group,
+    items: items.filter((item) => (item.group || 'OTHER') === group),
+  }));
+  const extras = [
+    ...new Set(
+      items.map((item) => item.group || 'OTHER').filter((group) => !NAV_GROUPS.includes(group))
+    ),
+  ].map((group) => ({ group, items: items.filter((item) => (item.group || 'OTHER') === group) }));
+  return [...known, ...extras].filter((entry) => entry.items.length);
+}
+
+//: Severities an operator has to act on. ``info`` is recorded and listed on the
+//: Notifications page, but a count that included it would never reach zero.
+const ALERT_SEVERITIES = new Set(['warning', 'error', 'critical']);
+
+/**
+ * How many recorded alerts are newer than the last time this browser opened
+ * Notifications.
+ *
+ * There is no server-side "read" state, and inventing one would be a second
+ * truth: the event log is append-only. So the marker is local context — the same
+ * category as the session log — and the tooltip says so.
+ */
+function newAlertCount(events, seenAt) {
+  const rows = Array.isArray(events) ? events : [];
+  const seenMs = Date.parse(seenAt || '');
+  return rows.filter((row) => {
+    const actionable =
+      ALERT_SEVERITIES.has(String(row?.severity || '')) || row?.delivery?.status === 'failed';
+    if (!actionable) return false;
+    if (!Number.isFinite(seenMs)) return true;
+    const at = Date.parse(row?.occurred_at || '');
+    return Number.isFinite(at) ? at > seenMs : false;
+  }).length;
+}
 
 //: The first nav item is the home page. Overview answers "where do I stand?"
 //: before any page answers "what is every knob set to?".
@@ -160,6 +218,64 @@ function pageFromHash() {
   const id = window.location.hash.replace(/^#\/?/, '').toLowerCase();
   return PAGE_IDS.has(id) ? id : DEFAULT_PAGE;
 }
+
+/**
+ * The navigation list, drawn once for the sidebar and once for the mobile
+ * drawer.
+ *
+ * Two copies of this markup drifted before: the desktop sidebar and the phone
+ * drawer each filtered and rendered ``NAV_ITEMS``, so a change to one was a bug
+ * in the other. Grouping is why it is a component now.
+ */
+function NavLinks({ collapsed = false, current, onNavigate, alerts = 0 }) {
+  return (
+    <>
+      {groupNavItems(NAV_ITEMS).map(({ group, items }, groupIndex) => (
+        <div key={group} className={groupIndex === 0 ? 'space-y-0.5' : 'space-y-0.5 pt-1'}>
+          {collapsed ? (
+            <div className="mx-2 my-1.5 border-t border-[#1A1E2B]" aria-hidden="true" />
+          ) : (
+            <div className="px-2.5 pt-1.5 pb-1 text-[10px] font-mono uppercase tracking-widest text-muted">
+              {group}
+            </div>
+          )}
+          {items.map((item) => {
+            const Icon = item.icon;
+            const active = current === item.id;
+            //: The same number on the sidebar row and on the bell, from one count.
+            const badge = item.id === 'notifications' ? alerts : 0;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => onNavigate(item.id)}
+                title={collapsed ? item.label : undefined}
+                aria-current={active ? 'page' : undefined}
+                aria-label={
+                  badge ? `${item.label} — ${badge} new alert${badge === 1 ? '' : 's'}` : undefined
+                }
+                className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium ${
+                  active
+                    ? 'bg-violet-600/20 text-violet-200 border border-violet-500/35'
+                    : 'text-zinc-400 hover:text-zinc-100 hover:bg-[#131620] border border-transparent'
+                }`}
+              >
+                <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-violet-400' : ''}`} />
+                {collapsed ? null : <span className="truncate">{item.label}</span>}
+                {badge && !collapsed ? (
+                  <span className="ml-auto font-mono text-[10px] px-1.5 py-0.5 rounded-md bg-violet-600/25 text-violet-200 border border-violet-500/40">
+                    {badge > 9 ? '9+' : badge}
+                  </span>
+                ) : null}
+              </button>
+            );
+          })}
+        </div>
+      ))}
+    </>
+  );
+}
+
 
 export default function App() {
   //: The console opens on Overview, or on whatever page the URL names — an
@@ -197,8 +313,28 @@ export default function App() {
 
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
+  //: The jump palette. It only navigates, so it needs no authorisation and can
+  //: be opened from anywhere — unlike anything that changes trading state.
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  //: When this browser last opened Notifications. Local context, not a server
+  //: read flag: the event log is append-only and has no such column.
+  const [alertsSeenAt, setAlertsSeenAt] = useLocalState('mtg.alerts.seenAt', '');
   const drawerRef = useRef(null);
   const drawerCloseRef = useRef(null);
+
+  //: ⌘/Ctrl + K toggles the palette. Escape is handled inside the palette: a
+  //: global handler that closed whatever was open would also dismiss a dialog
+  //: the operator opened from somewhere else.
+  useEffect(() => {
+    const onKeyDown = (event) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        setPaletteOpen((open) => !open);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   //: A drawer covering the page must be dismissable from the keyboard, and must
   //: take focus while it is open: otherwise Tab walks the header the drawer is
@@ -267,6 +403,13 @@ export default function App() {
     enabled: !locked,
   });
   const meta = useApi(() => endpoints.meta(), [authEpoch], { enabled: !locked });
+  //: The server's own event log, read for one number: how many alerts are newer
+  //: than this browser's last visit to Notifications. Nothing is marked read on
+  //: the server, because the log has no read state to mark.
+  const alertFeed = useApi(() => endpoints.notificationEvents({ limit: 50 }), [authEpoch], {
+    pollMs: 60000,
+    enabled: !locked,
+  });
 
   const notify = useCallback((message, tone = 'info') => {
     logEvent(tone === 'error' ? 'error' : 'console', message);
@@ -340,6 +483,20 @@ export default function App() {
     : halted
       ? 'halted'
       : 'idle';
+
+  //: One count, two places: the bell and the sidebar's Notifications row.
+  const alertCount = useMemo(
+    () => newAlertCount(alertFeed.data?.events, alertsSeenAt),
+    [alertFeed.data, alertsSeenAt]
+  );
+
+  //: Opening Notifications moves the marker for this browser. It is written only
+  //: when there is something to mark, and only once the page has the data to look
+  //: at, so the badge cannot clear before the list it claims to have shown exists.
+  useEffect(() => {
+    if (page !== 'notifications' || !alertFeed.data || !alertCount) return;
+    setAlertsSeenAt(new Date().toISOString());
+  }, [page, alertFeed.data, alertCount, setAlertsSeenAt]);
 
   const applyKey = async () => {
     if (!keyDraft.trim()) return;
@@ -634,12 +791,34 @@ ${accountsSummary(automation)}`}
           ) : null}
           <button
             type="button"
+            onClick={() => setPaletteOpen(true)}
+            className="hidden md:inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-[#131620] hover:bg-[#1B1F2D] border border-[#252A3C] text-[11px] text-zinc-400 hover:text-zinc-200"
+            title="Jump to a page (Ctrl or ⌘ + K). Navigation only."
+            aria-label="Jump to a page"
+          >
+            <Search className="w-3.5 h-3.5 text-violet-300" />
+            <span className="hidden xl:inline">Jump to…</span>
+            <kbd className="hidden xl:inline text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#0B0D12] border border-[#252A3C] text-muted">
+              ⌘K
+            </kbd>
+          </button>
+          <button
+            type="button"
             onClick={() => navigate('notifications')}
             className="relative p-2 rounded-lg bg-[#131620] hover:bg-[#1B1F2D] border border-[#252A3C] text-zinc-300"
-            aria-label="Notifications"
+            aria-label={alertCount ? `Notifications — ${alertCount} new alert${alertCount === 1 ? '' : 's'}` : 'Notifications'}
+            title={
+              alertCount
+                ? `${alertCount} alert${alertCount === 1 ? '' : 's'} since you last opened Notifications (this browser only).`
+                : 'Notifications'
+            }
           >
             <Bell className="w-4 h-4" />
-            {status.data?.notifications?.enabled ? (
+            {alertCount ? (
+              <span className="absolute -top-1 -right-1 min-w-[1rem] h-4 px-1 rounded-full bg-violet-600 text-[10px] font-mono grid place-items-center text-white">
+                {alertCount > 9 ? '9+' : alertCount}
+              </span>
+            ) : status.data?.notifications?.enabled ? (
               <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-emerald-400" />
             ) : null}
           </button>
@@ -659,26 +838,7 @@ ${accountsSummary(automation)}`}
           className={`hidden lg:flex flex-col shrink-0 bg-[#0B0D13] border-r border-[#1A1E2B] transition-all ${collapsed ? 'w-16' : 'w-60'}`}
         >
           <nav className="flex-1 py-3 px-2 space-y-0.5 overflow-y-auto">
-            {NAV_ITEMS.map((item) => {
-              const Icon = item.icon;
-              const active = page === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => navigate(item.id)}
-                  title={collapsed ? item.label : undefined}
-                  className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium ${
-                    active
-                      ? 'bg-violet-600/20 text-violet-200 border border-violet-500/35'
-                      : 'text-zinc-400 hover:text-zinc-100 hover:bg-[#131620]'
-                  }`}
-                >
-                  <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-violet-400' : ''}`} />
-                  {collapsed ? null : <span className="truncate">{item.label}</span>}
-                </button>
-              );
-            })}
+            <NavLinks collapsed={collapsed} current={page} onNavigate={navigate} alerts={alertCount} />
           </nav>
           <div className="p-2 border-t border-[#1A1E2B]">
             <button
@@ -718,25 +878,14 @@ ${accountsSummary(automation)}`}
                   <X className="w-4 h-4" />
                 </button>
               </div>
-              {NAV_ITEMS.map((item) => {
-                const Icon = item.icon;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => {
-                      navigate(item.id);
-                      setMobileOpen(false);
-                    }}
-                    className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium ${
-                      page === item.id ? 'bg-violet-600/20 text-violet-200 border border-violet-500/35' : 'text-zinc-400'
-                    }`}
-                  >
-                    <Icon className="w-4 h-4" />
-                    {item.label}
-                  </button>
-                );
-              })}
+              <NavLinks
+                current={page}
+                alerts={alertCount}
+                onNavigate={(id) => {
+                  navigate(id);
+                  setMobileOpen(false);
+                }}
+              />
             </div>
             <div className="flex-1 bg-black/65" onClick={() => setMobileOpen(false)} />
           </div>
@@ -767,6 +916,14 @@ ${accountsSummary(automation)}`}
       </div>
 
       {toastNode}
+
+      <CommandPalette
+        open={paletteOpen}
+        items={NAV_ITEMS}
+        current={page}
+        onClose={() => setPaletteOpen(false)}
+        onNavigate={(id) => navigate(id)}
+      />
 
       {loginNode}
 

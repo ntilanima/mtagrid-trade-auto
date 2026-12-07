@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 TIMEFRAMES: dict[str, int] = {
+    "M1": 1,
     "M5": 5,
     "M15": 15,
     "M30": 30,
@@ -21,6 +22,11 @@ class Instrument:
     quote: str
     pip_size: float
     digits: int
+    #: Units in one lot. This is per instrument, never one global assumption:
+    #: 100,000 for an FX pair, 100 troy ounces for gold. A single 100,000 for
+    #: everything would price one lot of XAUUSD at ~$240M and size every gold
+    #: trade a thousand times too large.
+    contract_size: float = 100_000.0
 
 
 INSTRUMENTS: dict[str, Instrument] = {
@@ -33,6 +39,12 @@ INSTRUMENTS: dict[str, Instrument] = {
         Instrument("AUDUSD", "AUD", "USD", 0.0001, 5),
         Instrument("USDCAD", "USD", "CAD", 0.0001, 5),
         Instrument("NZDUSD", "NZD", "USD", 0.0001, 5),
+        #: Gold. Two decimals, quoted in USD, one lot = 100 oz. The pip is 0.10,
+        #: the convention retail platforms use for XAUUSD: a $0.10 move on 100 oz
+        #: is $10, which is one FX pip's value, and a "$5 stop" reads as 50 pips
+        #: rather than 500. Sizing uses ``contract_size`` (100), not this table's
+        #: default, so one lot is $240k of metal rather than $24bn.
+        Instrument("XAUUSD", "XAU", "USD", 0.1, 2, contract_size=100.0),
     )
 }
 

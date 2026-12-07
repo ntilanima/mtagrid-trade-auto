@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from app.config import Settings, settings
 from app.db.models import PaperAccount, PaperPosition, PaperTrade, SignalRecord
 from app.market_data.base import MarketDataProvider
-from app.market_data.service import MarketDataService
+from app.market_data.service import MarketDataError, MarketDataService
 from app.risk.gate import RiskContext, evaluate_signal
 from app.strategies import EmaTrendStrategy, get_strategy
 from app.strategies.base import TradeSignal
@@ -261,8 +261,44 @@ class AnalysisService:
         symbols: list[str] | None = None,
         limit: int = 400,
     ) -> list[dict]:
+        """Scan each symbol, isolating a failure to the instrument that failed.
+
+        An instrument with no feed must not take the board down with it: a broker
+        that does not carry XAUUSD used to make ``/api/analysis/scan`` answer 503,
+        so one unavailable symbol hid the seven that were fine. The failing row
+        says which symbol failed and why, and carries no signal, no risk verdict
+        and no price — nothing is filled in to keep the table rectangular.
+        """
+
         results = []
         for symbol in symbols or self.config.symbol_list:
-            results.append(self.scan(symbol, timeframe, limit=limit))
+            try:
+                results.append(self.scan(symbol, timeframe, limit=limit))
+            except (MarketDataError, ValueError) as exc:
+                logger.warning(
+                    "Scan failed for %s %s: %s", symbol, timeframe, exc
+                )
+                results.append(
+                    {
+                        "symbol": str(symbol).strip().upper(),
+                        "timeframe": str(timeframe).strip().upper(),
+                        "strategy": self.strategy.name,
+                        "mode": self.config.trading_mode,
+                        "data": None,
+                        "last_bar": None,
+                        "indicators": None,
+                        "signal": None,
+                        "setup": None,
+                        "signal_score": None,
+                        "risk": None,
+                        "signal_record_id": None,
+                        "execution": "NONE (research/paper only)",
+                        "label": "PAPER",
+                        "error": {
+                            "code": type(exc).__name__,
+                            "message": str(exc),
+                        },
+                    }
+                )
         return results
 

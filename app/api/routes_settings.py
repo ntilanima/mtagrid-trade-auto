@@ -250,14 +250,14 @@ def test_broker(broker: str, request: Request) -> dict[str, Any]:
         )
 
     try:
-        if name == "mt5":
-            from app.broker.mt5 import MT5Adapter
+        #: A connection test is still a session, and a session belongs to a
+        #: registered account (Article 2.6): the environment does not supply the
+        #: account this test authenticates as.
+        from app.execution import account_sessions
 
-            adapter = MT5Adapter(settings)
-        else:
-            from app.broker.ctrader_execution import CTraderExecutionAdapter
-
-            adapter = CTraderExecutionAdapter(settings)
+        session = account_sessions.resolve(name, config=settings)
+        adapter = account_sessions.build_adapter(session, config=settings)
+        identity = session.describe()
     except BrokerError as exc:
         return {
             "broker": name,
@@ -302,6 +302,9 @@ def test_broker(broker: str, request: Request) -> dict[str, Any]:
         "currency": public.get("currency"),
         "balance": public.get("balance"),
         "equity": public.get("equity"),
+        #: Which registered account this test authenticated as, so the answer can
+        #: be matched to a row in the Account registry.
+        "registered_account": identity,
         "simulated": bool(
             settings.mt5_simulated if name == "mt5" else settings.ctrader_execution_simulated
         ),

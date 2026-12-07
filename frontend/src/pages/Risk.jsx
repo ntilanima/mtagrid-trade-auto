@@ -3,8 +3,8 @@ import { Sliders } from 'lucide-react';
 import { Button } from '../components/ui.jsx';
 import { useApi } from '../lib/hooks.js';
 import { endpoints } from '../lib/api.js';
-import { Badge, Callout, Card, ErrorNote, Loading, SectionHeader, StatTile } from '../components/ui.jsx';
-import { money, pct, signedMoney, titleCase } from '../lib/format.js';
+import { Badge, Callout, Card, ErrorNote, Loading, SectionHeader, StatTile, UsageBar } from '../components/ui.jsx';
+import { money, pct } from '../lib/format.js';
 
 export default function Risk({ status, navigate }) {
   const autotrader = useApi(() => endpoints.autotrader(), [], { pollMs: 20000 });
@@ -44,45 +44,63 @@ export default function Risk({ status, navigate }) {
       {policy ? (
         <>
           <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-2.5">
-            <StatTile label="Risk / trade" value={pct(policy.risk_per_trade_pct)} tone="accent" />
-            <StatTile label="Daily loss cap" value={pct(policy.daily_loss_limit_pct)} tone="warning" />
-            <StatTile label="Weekly loss cap" value={pct(policy.weekly_loss_limit_pct)} tone="warning" />
-            <StatTile label="Max drawdown" value={pct(policy.max_drawdown_pct)} tone="warning" />
-            <StatTile label="Max consecutive losses" value={policy.max_consecutive_losses} />
+            <StatTile label="Risk / trade" value={pct(policy.risk_per_trade_pct)} tone="accent" source="POLICY" />
+            <StatTile label="Daily loss cap" value={pct(policy.daily_loss_limit_pct)} tone="warning" source="POLICY" />
+            <StatTile label="Weekly loss cap" value={pct(policy.weekly_loss_limit_pct)} tone="warning" source="POLICY" />
+            <StatTile label="Max drawdown" value={pct(policy.max_drawdown_pct)} tone="warning" source="POLICY" />
+            <StatTile label="Max consecutive losses" value={policy.max_consecutive_losses} source="POLICY" />
             {/* These two were enforced by the gate and only visible in the raw policy dump. */}
-            <StatTile label="Max daily trades" value={policy.max_daily_trades} />
-            <StatTile label="Max open positions" value={policy.max_open_positions} />
-            <StatTile label="Max open risk" value={pct(policy.max_open_risk_pct)} tone="warning" />
-            <StatTile label="Currency cluster" value={policy.max_positions_per_currency} />
-            <StatTile label="Min R:R" value={policy.min_reward_risk} />
+            <StatTile label="Max daily trades" value={policy.max_daily_trades} source="POLICY" />
+            <StatTile label="Max open positions" value={policy.max_open_positions} source="POLICY" />
+            <StatTile label="Max open risk" value={pct(policy.max_open_risk_pct)} tone="warning" source="POLICY" />
+            <StatTile label="Currency cluster" value={policy.max_positions_per_currency} source="POLICY" />
+            <StatTile label="Min R:R" value={policy.min_reward_risk} source="POLICY" />
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
             <Card className="lg:col-span-7 p-4 space-y-3">
-              <h2 className="text-sm font-semibold">Paper account consumption</h2>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold">Consumption against the caps</h2>
+                <span className="text-[10px] font-mono text-muted">a missing reading says unknown, never 0%</span>
+              </div>
               {paper ? (
-                <div className="space-y-3 text-xs">
-                  {[
-                    [
-                      `Open risk vs ${pct(policy.max_open_risk_pct)} ceiling`,
-                      Number(paper.open_risk || 0),
-                      Number(paper.equity || 0) * (policy.max_open_risk_pct / 100),
-                    ],
-                    ['Week realised vs weekly cap', Math.abs(Math.min(0, status?.paper?.week_realised_pnl || 0)), Number(paper.starting_balance || 0) * (policy.weekly_loss_limit_pct / 100)],
-                  ].map(([label, used, limit]) => (
-                    <div key={label}>
-                      <div className="flex justify-between mb-1">
-                        <span className="text-zinc-400">{label}</span>
-                        <span className="font-mono">{money(used, paper.currency)} / {money(limit, paper.currency)}</span>
-                      </div>
-                      <div className="h-2 bg-[#0B0D12] rounded-full overflow-hidden border border-[#1E2230]">
-                        <div
-                          className={`h-full ${limit > 0 && used / limit > 0.75 ? 'bg-rose-500' : 'bg-emerald-500'}`}
-                          style={{ width: `${Math.min(100, Math.max(2, limit > 0 ? (used / limit) * 100 : 2))}%` }}
-                        />
-                      </div>
-                    </div>
-                  ))}
+                <div className="space-y-3.5 text-xs">
+                  <UsageBar
+                    label={`Open risk vs ${pct(policy.max_open_risk_pct)} ceiling`}
+                    used={paper.open_risk}
+                    limit={Number(paper.equity || 0) * (policy.max_open_risk_pct / 100)}
+                    format={(value) => money(value, paper.currency)}
+                    source="PAPER LEDGER"
+                    note="Worst-case loss if every open stop is hit, from the ledger's own positions."
+                  />
+                  <UsageBar
+                    label="Week realised loss vs weekly cap"
+                    used={Math.abs(Math.min(0, status?.paper?.week_realised_pnl || 0))}
+                    limit={Number(paper.starting_balance || 0) * (policy.weekly_loss_limit_pct / 100)}
+                    format={(value) => money(value, paper.currency)}
+                    source="PAPER LEDGER"
+                    note="Only a realised loss consumes a loss cap; a profit does not create headroom for one."
+                  />
+                  <UsageBar
+                    label="Trades today vs daily trade cap"
+                    used={status?.kill_switch?.trades_today}
+                    limit={policy.max_daily_trades}
+                    format={(value) => String(Math.round(value))}
+                    source="KILL SWITCH"
+                    note="The durable counter the gate reads, not a browser count."
+                  />
+                  <UsageBar
+                    label="Broker daily loss vs its daily cap"
+                    used={riskEntries?.daily?.used}
+                    limit={riskEntries?.daily?.limit}
+                    format={(value) => money(value, paper.currency)}
+                    source="BROKER"
+                    note={
+                      riskEntries?.daily?.known
+                        ? `Reconciled from ${riskEntries.daily.brokers_measured} broker session(s).`
+                        : 'Unknown: no broker session has reconciled today, which blocks a submission the same way a breach does.'
+                    }
+                  />
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-[11px]">
                     <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">balance {money(paper.balance, paper.currency)}</div>
                     <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">equity {money(paper.equity, paper.currency)}</div>
@@ -124,10 +142,26 @@ export default function Risk({ status, navigate }) {
               ) : (
                 <p className="text-muted">No broker account is connected, so there is no broker-side risk state.</p>
               )}
-              {autotrader.data?.risk?.panel ? (
+              {/*
+                This block read ``autotrader.data.risk.panel``, a key the route has
+                never returned: ``panel_risk`` answers ``daily`` and ``drawdown``
+                directly, so the "panel status" line could not render. The panel's
+                daily figures are the gauge on the left; what was missing is the
+                worst drawdown and which broker reported it.
+              */}
+              {riskEntries?.drawdown ? (
                 <div className="p-2.5 rounded bg-[#0B0D12] border border-[#1E2230]">
-                  <div className="flex justify-between"><span className="text-zinc-400">Panel status</span><Badge variant={autotrader.data.risk.panel.status === 'breached' ? 'danger' : 'success'}>{titleCase(autotrader.data.risk.panel.status)}</Badge></div>
-                  <div className="font-mono text-[11px] mt-1">worst used: {autotrader.data.risk.panel.worst_used_pct != null ? pct(autotrader.data.risk.panel.worst_used_pct) : '—'}</div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-zinc-400">Worst broker drawdown</span>
+                    <Badge variant={riskEntries.drawdown.known ? 'warning' : 'neutral'}>
+                      {riskEntries.drawdown.known ? 'OBSERVED' : 'UNKNOWN'}
+                    </Badge>
+                  </div>
+                  <div className="font-mono text-[11px] mt-1">
+                    {riskEntries.drawdown.known
+                      ? `${pct(riskEntries.drawdown.pct)} from peak · ${riskEntries.drawdown.broker || 'broker'} · ${money(riskEntries.drawdown.amount, paper?.currency)}`
+                      : 'No broker session has published equity, so no drawdown is measurable.'}
+                  </div>
                 </div>
               ) : null}
             </Card>

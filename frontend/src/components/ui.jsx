@@ -1,4 +1,5 @@
 /** Shared presentation primitives (no business logic, no data fetching). */
+import { useEffect, useRef } from 'react';
 import { AlertTriangle, CheckCircle2, Info, Lock, X } from 'lucide-react';
 
 export function Card({ children, className = '', ...rest }) {
@@ -48,7 +49,7 @@ export function SectionHeader({ title, subtitle, right, badge }) {
   );
 }
 
-export function StatTile({ label, value, sub, tone = 'neutral', mono = true, title }) {
+export function StatTile({ label, value, sub, tone = 'neutral', mono = true, title, source }) {
   const toneClass = {
     positive: 'text-emerald-400',
     negative: 'text-rose-400',
@@ -65,11 +66,90 @@ export function StatTile({ label, value, sub, tone = 'neutral', mono = true, tit
   const valueSize = dense ? 'text-sm' : 'text-base sm:text-lg';
   return (
     <div className="bg-[#0D0F15] border border-[#1B1F2C] rounded-lg p-3.5" title={title}>
-      <div className="text-[11px] uppercase tracking-wider text-zinc-400 font-medium">{label}</div>
+      <div className="flex items-start justify-between gap-2">
+        <div className="text-[11px] uppercase tracking-wider text-zinc-400 font-medium">{label}</div>
+        {/*: Where the number came from. A tile that says ``SERVER RULE`` cannot be
+            read as a measurement, and a ``SIMULATED`` tile cannot be mistaken for
+            broker money — the label travels with the figure instead of living in a
+            footnote the reader may never reach (Article 4.2). */}
+        {source ? (
+          <span
+            className="text-[9px] font-mono uppercase tracking-wide text-muted border border-[#242938] rounded px-1 py-0.5 shrink-0"
+            title={`Source: ${source}`}
+          >
+            {source}
+          </span>
+        ) : null}
+      </div>
       <div className={`${valueSize} font-semibold mt-1 ${toneClass} ${mono ? 'font-mono tabular' : ''}`}>
         {value}
       </div>
       {sub ? <div className="text-[11px] text-muted mt-0.5 font-mono tabular">{sub}</div> : null}
+    </div>
+  );
+}
+
+/**
+ * One utilisation bar: how much of a server-enforced cap is in use.
+ *
+ * An unknown reading is drawn as unknown. A missing cap or a missing
+ * consumption is **not** 0%: an empty bar would claim "nothing used" about a
+ * figure the payload did not report (CONSTITUTION Article 4.2 — unknown is a
+ * state, never zero).
+ */
+export function UsageBar({ label, used, limit, format = (value) => String(value), note, source }) {
+  const usedNumber = Number(used);
+  const limitNumber = Number(limit);
+  const known =
+    used !== null &&
+    used !== undefined &&
+    limit !== null &&
+    limit !== undefined &&
+    Number.isFinite(usedNumber) &&
+    Number.isFinite(limitNumber) &&
+    limitNumber > 0;
+  const ratio = known ? (Math.max(0, usedNumber) / limitNumber) * 100 : null;
+  const pctUsed = ratio === null ? null : Math.min(100, ratio);
+  const level = pctUsed === null ? 'neutral' : pctUsed >= 95 ? 'danger' : pctUsed >= 80 ? 'warning' : 'success';
+  const bar = {
+    success: 'bg-emerald-500',
+    warning: 'bg-amber-400',
+    danger: 'bg-rose-500',
+    neutral: 'bg-zinc-600',
+  }[level];
+  return (
+    <div className="space-y-1.5">
+      <div className="flex flex-wrap items-baseline justify-between gap-2 text-[11px]">
+        <span className="flex items-center gap-1.5 text-zinc-300">
+          {label}
+          {source ? <span className="text-[9px] font-mono uppercase tracking-wide text-muted">{source}</span> : null}
+        </span>
+        <span className="font-mono text-zinc-400">
+          {known ? (
+            <>
+              <strong className="text-zinc-200">{format(usedNumber)}</strong> / {format(limitNumber)}
+            </>
+          ) : (
+            'unknown'
+          )}
+          {pctUsed !== null ? <span className="text-muted"> · {pctUsed.toFixed(0)}%</span> : null}
+        </span>
+      </div>
+      <div
+        className="h-2 rounded-full bg-[#0B0D12] border border-[#1E2230] overflow-hidden"
+        role="progressbar"
+        aria-label={label}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={pctUsed === null ? undefined : Math.round(pctUsed)}
+        aria-valuetext={pctUsed === null ? 'unknown' : `${Math.round(pctUsed)} percent of ${label}`}
+      >
+        <div
+          className={`h-full ${bar}`}
+          style={{ width: `${pctUsed === null ? 0 : Math.max(1, pctUsed)}%` }}
+        />
+      </div>
+      {note ? <div className="text-[10px] text-muted">{note}</div> : null}
     </div>
   );
 }
@@ -200,3 +280,94 @@ export function Modal({ open, title, onClose, children, wide = false }) {
     </div>
   );
 }
+
+/**
+ * A right-hand detail sheet.
+ *
+ * Same contract as ``Modal`` — it covers the page, so it must say so, trap
+ * focus, close on Escape and hand focus back — but it does not hide the list
+ * behind it: the operator keeps the row in view while reading the record. The
+ * page behind must not scroll at the same time, or a phone moves both under one
+ * finger.
+ */
+export function Drawer({ open, title, subtitle, badge, onClose, children, footer, width = 'max-w-md' }) {
+  const panelRef = useRef(null);
+  const closeRef = useRef(null);
+  const restoreRef = useRef(null);
+
+  useEffect(() => {
+    if (!open) return undefined;
+    restoreRef.current = document.activeElement;
+    closeRef.current?.focus();
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') {
+        event.stopPropagation();
+        onClose?.();
+        return;
+      }
+      if (event.key !== 'Tab' || !panelRef.current) return;
+      const focusable = panelRef.current.querySelectorAll(
+        'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
+      );
+      if (!focusable.length) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      document.body.style.overflow = previousOverflow;
+      //: Focus goes back to the row that opened the sheet, not to the page top.
+      if (restoreRef.current && typeof restoreRef.current.focus === 'function') {
+        restoreRef.current.focus();
+      }
+    };
+  }, [open, onClose]);
+
+  if (!open) return null;
+  return (
+    <div className="fixed inset-0 z-50 flex justify-end bg-black/70 backdrop-blur-sm" onClick={() => onClose?.()}>
+      <aside
+        ref={panelRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={typeof title === 'string' ? title : 'Details'}
+        onClick={(event) => event.stopPropagation()}
+        className={`w-full ${width} h-full bg-[#11131A] border-l border-[#262B3D] shadow-2xl flex flex-col`}
+      >
+        <div className="flex items-start justify-between gap-3 px-4 py-3 border-b border-[#1E2230]">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-sm font-semibold text-zinc-100 truncate">{title}</span>
+              {badge}
+            </div>
+            {subtitle ? <div className="text-[11px] text-muted mt-0.5">{subtitle}</div> : null}
+          </div>
+          <button
+            ref={closeRef}
+            type="button"
+            onClick={() => onClose?.()}
+            className="text-zinc-400 hover:text-zinc-200 shrink-0"
+            aria-label="Close details"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+        <div className="flex-1 overflow-y-auto px-4 py-3 text-xs text-zinc-300 space-y-3">{children}</div>
+        {footer ? (
+          <div className="px-4 py-3 border-t border-[#1E2230] flex flex-wrap items-center gap-2">{footer}</div>
+        ) : null}
+      </aside>
+    </div>
+  );
+}
+

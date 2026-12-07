@@ -5,6 +5,499 @@ where something is unproven it says so.
 
 ---
 
+## [Unreleased] — The admin hears everything, and can rotate the deployment's secrets
+
+**The finding.** The notification layer declared 26 events but had only **13 call
+sites** in the backend: settings writes, account registration and edits, credential
+writes, live-authorisation decisions, kill-switch engage and release, quote-feed
+start/stop, backtests and refused sign-ins were all **silent**. Delivery was also
+gated by an explicit event list in the runtime settings, so even a correctly
+emitted new event would have been suppressed by policy until somebody remembered
+to add it there too.
+
+**.env from the browser.** Rotating a bot token or a cTrader secret meant a shell
+session. The repository already had the safe half of that feature — an atomic,
+timestamped-backup environment writer used by the MT5 transport panel, admin-gated
+and audited — so this extends that path to a narrow, allowlisted set of
+infrastructure secrets and refuses the rest by name.
+
+### Added — `TELEGRAM_ADMIN_CHAT_ID` (a recipient, not an authority)
+* When set, **every** message is also delivered to the admin's own chat, beside
+  `TELEGRAM_CHAT_ID`. Two targets, one event; the same chat configured twice is
+  deduplicated; an admin-only deployment still sends.
+* A delivery that succeeded on one channel and failed on the other is recorded as
+  **`partial`** with the failing chat named. "delivered" would hide a broken admin
+  phone and "failed" would hide the message that did arrive.
+
+### Changed — `deliver_all`, so nothing is filtered by omission
+* `NotificationSettings.deliver_all` defaults **on**: every emitted event is sent.
+  The explicit list stays as a fallback filter and now names the new events, so
+  turning `deliver_all` off does not silently drop them.
+
+### Added — nineteen events, emitted where the change actually happens
+`settings_changed`, `settings_reset`, `config_rollback`, `account_registered`,
+`account_updated`, `account_retired`, `account_credentials_written`,
+`account_credentials_cleared`, `live_authorisation_granted`,
+`live_authorisation_requested`, `live_authorisation_revoked`,
+`kill_switch_released`, `quote_feed_started`, `quote_feed_stopped`,
+`deployment_secret_changed`, `mt5_transport_changed`, `auth_login_failed`,
+`auth_account_locked`, `backtest_completed` — and `kill_switch` now actually fires
+from `/autotrader/halt`, which had never announced itself.
+
+* Credential writes announce **field names and the last-four hint**, never a value.
+* A live-authorisation request the deployment refuses is its own event
+  (`live_authorisation_requested`), not a success dressed up as one.
+* A refused sign-in announces the email (the target) and the device, never the
+  password.
+
+### Added — `app/deployment/env_secrets.py`, `POST /api/deployment/secrets`
+* **Allowlist:** `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`,
+  `TELEGRAM_ADMIN_CHAT_ID`, `AUTH_TELEGRAM_BOT_TOKEN`, `CTRADER_CLIENT_ID`,
+  `CTRADER_CLIENT_SECRET`, `CTRADER_ACCESS_TOKEN`, `CTRADER_REFRESH_TOKEN`,
+  `CTRADER_ACCOUNT_ID`.
+* **Refused by name**, with the reason rendered in the console:
+  `LIVE_TRADING_ENABLED`, `EXECUTION_LAYER_ENABLED`, `EXECUTION_ENVIRONMENT`,
+  `LIVE_TRADING_ACKNOWLEDGEMENT`, `API_AUTH_ENABLED`, `APP_ENV`,
+  `MT5_LIVE_TRADING_ENABLED`, `CTRADER_IS_DEMO`, `EXECUTION_ENABLED`, and the
+  bootstrap roots `API_KEY`, `AUTH_JWT_SECRET`, `CREDENTIAL_ENCRYPTION_KEY`,
+  `DATABASE_URL`. Article 1.2 says no browser control exists for conditions 1–7; a
+  session that can mint its own `API_KEY` has found one anyway.
+* **Write-only:** `GET` answers `configured`, a 12-character fingerprint and a
+  `****last4` mask. The preview payload does not carry the value either — the first
+  cut did, and a test caught it.
+* **Atomic + reversible:** the same `rewrite_env` writer as the MT5 panel, with a
+  timestamped backup per call, a `restart_required` answer, an audit row carrying
+  actor and fingerprints, and a Telegram notice naming the keys.
+* Validation before any write: per-key format (numeric chat ids, a client-id
+  charset), minimum length for secrets, single-line values only, clearing by
+  submitting an empty value.
+
+### Added — Settings → **Deployment secrets** (`DeploymentSecretsPanel.jsx`)
+* One row per rotatable key with `SET`/`EMPTY`, fingerprint and `ENV FILE`/`PROCESS`
+  origin; password inputs; **Validate change** (writes nothing) then **Write to
+  environment file**; the plan renders every refusal with its reason, and the
+  protected list is shown rather than hidden.
+
+### Amended — `docs/CONSTITUTION.md` Article 3 (AM-3)
+* New clause 3.7 records the single browser-writable exception: its allowlist, its
+  write-only rule, its named refusals and its `restart_required` semantics. It
+  explicitly does not weaken 3.3 — nothing here can arm execution.
+
+### Corrected — the Telegram panel hid the reason and cleared the chat id
+* A save always sent `chat_id`, so pressing **Save** with the box empty (a token
+  rotation, a verification toggle) **erased** the stored chat id. It is now sent
+  only when it differs from the saved value, matching what the API already did for
+  tokens.
+* The test result showed `code` but not `message`, so `TELEGRAM_API_REFUSED` — a
+  wrapper for *any* refusal — was the only clue. It now shows Telegram's own
+  sentence plus a **Fix:** line: the bot's own id ("the bot can't send messages to
+  the bot"), `chat not found` ("press Start"), a blocked bot, or a revoked token.
+* **`GET /api/telegram/chats`** and a **Detect chat id** button: reads the ids
+  Telegram already knows from `getUpdates`, so the chat id is copied rather than
+  guessed. A bot cannot open a conversation, and "chat not found" is
+  indistinguishable from a typo without this.
+* Verified against the live bot: `chat not found`/`403` reproduces exactly as
+  `TELEGRAM_API_REFUSED`; `getUpdates` answered **0 chats**, i.e. the bot had never
+  been started — the actual reason no test could deliver.
+
+### Not built, and why
+* **`LIVE_TRADING_ENABLED` and its siblings stay out of reach.** "Admin can change
+  even `.env`" cannot include the seven conditions that authorise real money
+  without deleting Article 1.1/1.2; the console refuses them by name instead of
+  quietly omitting them.
+* **No arbitrary environment editing.** A free-form `KEY=value` box would let a typo
+  rewrite `DATABASE_URL` and brick the process with no undo. The allowlist *is* the
+  feature.
+* **No hot application.** A process setting cannot change underneath itself, so the
+  panel and the API both say `restart_required`.
+
+### Verified
+* `pytest tests/test_deployment_secrets.py` — the posture payload never contains a
+  value; every protected key is refused with the file unchanged; a rotation writes
+  atomically, keeps a backup, leaves unrelated lines (including
+  `LIVE_TRADING_ENABLED=false`) alone and answers `restart_required`; a bad format
+  and an unknown key are refused before any write; the route answers 409
+  `DEPLOYMENT_SECRET_REFUSED` for a protected key and writes nothing on a check.
+* `pytest tests/test_notifications.py` — the admin chat is a second recipient, the
+  same chat is not messaged twice, a half-broken pair reports `partial`, an
+  admin-only chat enables delivery, and `deliver_all` defaults on with the new
+  events in the filter list.
+* `pytest tests/test_notification_wiring.py` — start/stop/failure still announce
+  correctly, now scoped to the engine's own events so adding an event cannot fail a
+  test that is about engines.
+* `npm run build`; the full suite green.
+
+---
+
+## [Unreleased] — XAUUSD and M1: a symbol with its own lot size, a frame with a bounded history
+
+**The finding.** The platform was FX-shaped in three places that only look like
+formatting:
+
+1. **one global contract size.** `app/risk/sizing.py` multiplied a single
+   `contract_size` (100,000) by the instrument's pip size. For gold that values one
+   pip at **$10,000** instead of $10 and sizes every gold trade a thousand times too
+   large — the trade would be refused as "below the minimum", which reads as a risk
+   verdict rather than a unit bug;
+2. **a formatting guess.** Three console pages decided decimals with
+   `symbol.includes('JPY') ? 3 : 5`, which prints gold as `3,950.00000` and turns a
+   $0.35 spread into `0.0 p`;
+3. **an anchor that cannot shrink.** Synthetic candles are generated from a fixed
+   2024 epoch and then tailed to `limit` — fine for H1 (12,000 bars), a million-plus
+   bars for M1 on **every** request.
+
+**What "adding a symbol" now means.** It is one edit in
+`app/market_data/instruments.py`, and the rest follows: `/api/meta` publishes the
+table, the console formats from it, sizing prices it, and the synthetic feed knows
+its level.
+
+### Added — `app/market_data/instruments.py`
+* **XAUUSD** — 100 troy ounces a lot, two decimals, pip 0.10. At those units a $0.10
+  move on one lot is $10, the same as one FX pip, so a "$5 stop" is 50 pips and not
+  500, and a broker spread of 0.30 reads as 3 pips inside the ticket schema's 0–20
+  bound.
+* **M1** — `TIMEFRAMES["M1"] = 1`, first in reading order.
+* **`Instrument.contract_size`** — in the table, not in one setting: 100,000 for a
+  pair, 100 for gold. The broker's own spec agrees: `lot_size_cents: 10000` for
+  XAUUSD is 100 ounces.
+
+### Changed — pricing and the simulated brokers
+* `risk/sizing.py` (`pip_value_per_lot`, `size_position`) and
+  `risk/account_sizing.py` (`_quote_of` fallback) now use the instrument's contract
+  size. The notional follows: 0.10 lots of XAUUSD is $39,500 of metal, not $395M.
+* The **simulated MT5 terminal** and the **simulated cTrader session** advertised
+  `config.contract_size` for every symbol. They now advertise the instrument's, so
+  per-account sizing — which prefers the broker's spec — cannot read 100,000 back
+  for gold. The simulated cTrader *close* resolves the contract from the symbol
+  behind the position id for the same reason: a gold close would otherwise book a
+  thousand times the profit while `instruments()` advertised 100.
+
+### Added — `frontend/src/lib/instruments.js`, and `/api/meta.instruments`
+* `meta.instruments[]` = `{symbol, base, quote, digits, pip_size, contract_size}`.
+* The console reads it through one module instead of guessing from the ticker:
+  Overview (chart digits, watchlist bid/ask/spread), Live Market (digits, spread),
+  Market Intelligence (axis digits).
+* Signals, Backtesting and Trade Terminal now take their timeframe list from
+  `meta.timeframes`, so M1 appears in each of them without a second edit.
+
+### Added — `app/broker/ctrader_protocol.py`
+* **M1 was refused by this repository, not by the broker.** The trendbar map started
+  at M5, although `ProtoOATrendbarPeriod` counts from M1 = 1. `/api/candles?
+  symbol=EURUSD&timeframe=M1` now answers with real bars (`source: ctrader`,
+  200 bars, no synthetic substitution) instead of "cTrader does not provide 'M1'".
+
+### Changed — synthetic feed, and one scan that cannot take the board down
+* `_BASE_PRICE`/`_HOURLY_VOL` gained XAUUSD (labelled synthetic like every row).
+* Sub-five-minute frames generate a **bounded** recent window (6,000 bars) instead of
+  a 2024-anchored million. Slower frames are byte-identical, so an H1 bar keeps the
+  same price forever; an M1 bar is stable for a given `(end, limit)` window, and the
+  test pins both halves.
+* `AnalysisService.scan_many` isolates a per-symbol data failure: a broker without
+  gold used to make `/api/analysis/scan` answer **503**, hiding the seven symbols
+  that worked. The failing row now carries `error` and **no** risk verdict, and
+  `/api/analysis/scan` counts it under `failed` — never rolled into
+  `approved`/`blocked` to keep the arithmetic tidy.
+
+### Defaults
+* `SYMBOLS=…,XAUUSD` and `TIMEFRAMES=M1,…` in `app/config.py` and `.env.example`,
+  with a note that a broker which does not serve gold should drop it from the list.
+
+### Not changed, and why
+* **Strategy timeframe declarations.** The registry still says the EMA strategy
+  supports M15+. Nothing enforces that list — the gate validates a timeframe against
+  `TIMEFRAMES` — so M1 is *scannable* with any strategy. That gap predates this
+  change (M5 was already outside most strategies' declarations) and is now visible;
+  enforcing it is a separate change with its own effect on existing scans.
+* **The broker's symbol table.** Whether a broker carries `XAUUSD` and `m1` is its
+  answer, not this repository's: an unlisted instrument is reported as unlisted, and a
+  symbol with no configured broker id is reported with the instruction to set one
+  (`CTRADER_SYMBOL_IDS`). This deployment's broker does list gold (id 41), so the
+  mapping was added; a broker that does not would say so.
+
+### Verified
+* `pytest` — **full suite green** (the run used while developing this entry ended
+  `exit=0`; it includes the four new assertions below).
+* `test_gold_is_priced_on_its_own_contract_size` — one gold pip = **$10**, a $5 stop
+  = 50 pips, 0.10 lots, notional **$39,500**.
+* `test_one_minute_frames_are_bounded_and_reproducible` — M1 on gold: 300 rows, valid
+  OHLC, two decimals, identical on a second call.
+* `test_meta_lists_instruments_and_safety` — the API publishes the registry, and the
+  XAUUSD row is exactly `{digits: 2, pip_size: 0.1, contract_size: 100.0}`.
+* `test_gold_on_one_minute_is_served_and_labelled` — `/api/candles?symbol=XAUUSD&
+  timeframe=M1` answers 200 with two-decimal closes and the synthetic label.
+* `test_only_the_instruments_the_platform_models_are_kept` / `test_unknown_instruments_are_refused_not_guessed`
+  — gold is now modelled (kept, resolvable at 100 oz); an index is still refused.
+* `npm run build`, and the console re-rendered in headless Chrome against the running
+  API with **0 exceptions, 0 console errors, 0 non-2xx** (that process predates this
+  change, so it also proves the console's no-`instruments` fallback path).
+
+### Verified against the running deployment, not only in tests
+* `GET /api/meta` — `symbols` now ends `…,NZDUSD,XAUUSD`; `timeframes` starts `M1,…`;
+  `instruments` carries the table.
+* `GET /api/candles?symbol=EURUSD&timeframe=M1` — **200 real bars, `source: ctrader`**.
+* `GET /api/candles?symbol=XAUUSD&timeframe=H1` — **50 real bars**, last close 3771.81,
+  `is_synthetic: false`. Gold M1: 200 bars, `2026-12-07T07:46 → 11:05`.
+* `GET /api/analysis/indicators?symbol=XAUUSD&timeframe=M1` — 200 series points, EMA20
+  3770.39537, RSI14 46.46, `indicator_as_of` 11:05 UTC.
+* The console, in headless Chrome: the chart select lists all eight symbols, `M1`
+  loads gold from the broker, the strip reads `O 3776.18 H 3778.44 L 3776.47 C 3777.61
+  RSI(14) 55.6`, pivots read `SUPPORT 3630.69 / RESISTANCE 3778.04`, the EMA cell reads
+  `3760.92 / 3730.06 / 3638.97` at **two decimals**, the time axis reads 09:48 / 10:28 /
+  11:07, and the run had **0 exceptions, 0 console errors, 0 non-2xx responses**.
+
+### One number this table decides differently from the broker
+* The broker's own `XAUUSD` spec reports `pip_position: 2`, i.e. a pip of **0.01**.
+  This table prices a pip at **0.10** — $10 a lot, the same as one FX pip — because a
+  pip of 0.01 would print a routine 30-pip gold spread and put every gold ticket
+  outside the 0–20 `spread_pips` bound. Lot sizing is unaffected either way: it comes
+  from `contract_size x pip_size` and the stop distance in price, which cancel.
+
+### Deployment note (resolved)
+`CTRADER_SYMBOL_IDS` in this deployment's `.env` listed only the seven pairs. The
+broker's own symbol table (read through `GET /api/accounts/{id}/symbols?symbols=XAUUSD`)
+answers `symbol_id: 41, digits: 2, lot_size_cents: 10000, listed: true` — so gold was
+mapped as `XAUUSD=41` and now serves real candles. A broker that does not list gold
+reports it as unlisted; nothing is guessed. The running API process had to be reloaded
+for the environment change to take effect, and `/api/meta` also requires that reload to
+stop advertising the old instrument list.
+
+---
+
+## [Unreleased] — Overview: money at a glance, one symbol's market context, and the newest recorded events
+
+**The finding.** Overview answered *"which accounts exist and what may each do?"* and
+nothing else: no money tile row, no chart, no activity. Three of the four blocks the
+reference console carries could be built from endpoints that already existed. The
+fourth — a "subsystem health and adapter boundary" block — was **not** added, because
+the page, the account matrix and Broker Connections already answer that question and a
+third copy is a third place to keep true.
+
+**Two payload facts decided the shape.** `/api/candles` returns `open/high/low/close/
+volume/source` and **no indicator column**, while `/api/analysis/indicators` returns the
+same bars **plus** `ema20/50/200`, `rsi14`, `macd_hist` and a snapshot. And
+`/api/quotes` answers `running:false` with an empty map until the operator starts the
+read-only session, because opening a broker session is an action.
+
+### Changed — `frontend/src/components/charts.jsx`
+* **An RSI pane, drawn only when the series carries a finite `rsi14`** — so a chart fed
+  bare bars shows no pane rather than an empty one that reads as a measurement
+  (Article 4.2). The price pane gives up exactly the pane's height plus the time axis;
+  `height` is unchanged, so no caller's layout moved.
+* **Last-price line with its value**, a **hover crosshair** that reads the same row as
+  the OHLC strip, and `RSI(14)` + window Δ% in that strip.
+* This also repairs a latent emptiness: the component read `ema20/50/200` off bars that
+  `/api/candles` never carried, so the overlays drew nothing wherever candles were the
+  source. They are now filled from the route that actually returns them.
+
+### Changed — `frontend/src/pages/Overview.jsx`
+* **One tile per account, not per paper figure** — the five scopes the matrix below
+  already lists (paper, cTrader demo/live, MT5 demo/live) plus `Signals evaluated`, each
+  with a provenance chip: `SIMULATED` for the ledger, `BROKER` when a session reported
+  money, `NO SESSION` for a demo adapter that is closed, `POLICY` for a live scope. A
+  closed or locked scope shows `—` and its state, never a remembered or zero balance.
+  The first cut of this row was four *paper* tiles — one of five accounts, repeating the
+  four figures the "Paper account" card reports directly below it. The row now speaks
+  for all five, and broker money is never summed: two balances are two facts.
+* **Market performance & indicator overlay** — 200-bar tail from
+  `/api/analysis/indicators`, EMA 20/50/200 + RSI 14, **confirmed swing pivots** drawn
+  as `SUPPORT`/`RESISTANCE` (not stops), an EMA-stack verdict derived from the three
+  reported values, RSI/ADX/ATR readings, symbol and timeframe selectors from
+  `/api/meta`, and zoom that only windows bars the server sent.
+* **Market watch** — bid/ask/spread for the seven symbols **while the read-only quote
+  feed runs**; otherwise every row reads `NO FEED`, the card explains why, and it links
+  to Live Market where the feed is started. Spread is computed in pips from the
+  server's own bid and ask. A stored bar close is never printed as a bid.
+* **Recent operational activity** — the five newest rows of
+  `/api/command-centre/activity` (stage, outcome, symbol, side, broker, account,
+  timestamp) with a link to the full log. An outcome this build does not recognise
+  renders neutral rather than "failed".
+* **System health** — same six verdicts, now two columns beside the activity list.
+
+### Not built, and why
+* **"Today's paper P&L"** — `/api/status` reports *week* and *month* realised P&L and no
+  daily figure. The tile is **unrealised P&L** (`equity − balance`), which is derivable,
+  instead of a "today" number built from a seven-day total.
+* **"Active strategies"** — `/api/strategies` is a catalogue of registered strategies
+  with parameters and bounds; it has no `active` flag. Engine and account assignment
+  live on the fleet and account pages, so no tile invents a count.
+
+### Verified
+* `npm run build`.
+* Headless Chrome against the deployed bundle (`:8000/app/`) with the deployment key:
+  **0 exceptions, 0 console errors, 0 non-2xx responses** on Overview, Market
+  Intelligence and Trade Terminal (the three pages that draw `CandlestickChart`); the
+  Overview screenshot shows the pane, the pivots and the `NO FEED` watchlist.
+* `pytest tests/test_console_shell.py tests/test_console_navigation.py
+  tests/test_console_data_provenance.py tests/test_console_live_copy.py` — 28 passed.
+* Payloads confirmed against the running API **before** the code was written:
+  `series[]` carries `rsi14/ema20/50/200`; `/api/quotes` answers `running:false` with
+  `quotes:{}`; `/api/command-centre/activity` returns `stage/outcome/message/created_at`.
+
+---
+
+## [Unreleased] — Console shell: grouped navigation, a jump palette, and honest detail sheets
+
+Three additions to the React console, all of them presentation over endpoints that
+already existed. None can widen an authorisation, and that was the test each one
+had to pass.
+
+### Added — `frontend/src/components/CommandPalette.jsx`
+* **⌘/Ctrl + K jump palette** over `NAV_ITEMS`: the same list the sidebar draws, so
+  a page cannot exist in one and be missing from the other. Arrow keys, Home/End,
+  Enter, Escape; `role="combobox"` + `role="listbox"` with
+  `aria-activedescendant`; focus moves in on open and returns to whatever had it on
+  close; the page behind does not scroll.
+* **It navigates and nothing else.** It does not import the API layer and has no
+  command for place, close, halt, release or connect — a keyboard accelerator that
+  changes trading state would be a control surface nobody audited, and every one of
+  those actions already lives behind the server's `controls` flags.
+
+### Added — `frontend/src/components/ui.jsx`
+* **`Drawer`** — a right-hand detail sheet with the same contract as `Modal` (covers
+  the page, says so, traps focus, Escape closes, focus returns to the row that
+  opened it, body scroll locked) but it leaves the row in view. One primitive, used
+  by Signals, Activity & Audit and the Execution Centre instead of three overlays.
+* **`UsageBar`** — utilisation against a server-enforced cap, with
+  `role="progressbar"` and `aria-valuetext`. A missing cap or a missing reading is
+  drawn as **unknown**, never as an empty bar: 0% is a claim, and the payload did
+  not make it (Article 4.2).
+* **`StatTile` gained `source`** — a `SERVER`/`POLICY`/`BROKER`/`LEDGER`/`SIMULATED`
+  chip that travels with the figure instead of living in a footnote.
+
+### Changed — `frontend/src/App.jsx`
+* **Sidebar groups** (`CORE`, `MARKET`, `STRATEGY`, `EXECUTION`, `INFRASTRUCTURE`,
+  `CONTROL`, `ANALYTICS`, `SYSTEM`). The desktop sidebar and the phone drawer had
+  two copies of the nav markup; both are now `NavLinks`, fed by `groupNavItems()`
+  from one `NAV_ITEMS`, so grouping cannot drift between them.
+* **Alert count** on the bell and on the Notifications row, from one number: the
+  server's own event log, filtered to `warning`/`error`/`critical` (and any failed
+  delivery), counted since this browser last opened Notifications. There is no
+  server-side read flag and none was invented — the marker is local context and
+  the tooltip says so.
+* **Jump button** in the header with its ⌘K hint, so the palette is discoverable
+  without knowing the shortcut.
+
+### Changed — pages
+* **Risk** — the two ad-hoc bars became four `UsageBar`s with provenance: open risk
+  vs its ceiling, week realised loss vs the weekly cap, trades today vs the daily
+  trade cap (the durable counter the gate reads), and the broker's reconciled daily
+  loss vs its cap.
+* **Execution Centre** — a **Boundary pipeline** strip (signal → risk gate → ledger
+  reservation → broker acknowledgement → position/closure) built from the rows in
+  the window; a stage nothing recorded reads `UNKNOWN`/`NONE`, never green. The
+  summary tiles carry `LEDGER`/`BROKER`/`GATE`/`RECONCILE` provenance.
+* **Signals, Activity & Audit, Execution Centre** — "Full record" opens the row the
+  server persisted, including the fields the table has no column for (and, in the
+  audit case, the old/new diff). Nothing is reconstructed.
+
+### Fixed
+* **Risk read `autotrader.data.risk.panel`, a key the route has never returned.**
+  `panel_risk()` answers `daily` and `drawdown` directly, so the "Panel status" line
+  could never render and always fell through to nothing. It now shows the worst
+  broker drawdown and which broker reported it — or says no session has published
+  equity, which is the honest answer.
+
+### Not copied from the reference mockup, deliberately
+Fabricated candles and sample economic-calendar rows (an invented market fact), a
+paper ticket that lets the browser choose volume (size comes from the risk gate),
+the mockup's client-side accounts/engines/kill-switch state (a second authority over
+money), and its private design system (this console already has `ui.jsx`).
+
+### Verified
+* `npm run build` — 2,236 modules, no errors.
+* The **built** console driven in headless Chrome against this deployment:
+  all eight group headers render; ⌘K opens the palette listing all 19 pages,
+  type-to-filter narrows it, Escape closes it; the bell label reports
+  `15 new alerts`; the Risk page renders four labelled progressbars and its
+  `POLICY` chips; the Execution Centre renders the boundary pipeline; a lifecycle
+  row and an audit row each open the drawer (Escape closes it); **no JavaScript
+  errors**.
+* `tests/test_console_shell.py` (10 static checks) pins the parts that can go
+  quietly wrong: a nav item without a group, a palette that could reach the API,
+  a drawer or gauge that is not the shared primitive, and a pipeline that reports
+  stages it cannot prove. The existing console tests
+  (`test_console_navigation`, `test_console_live_copy`, `test_pwa_assets`,
+  `test_console`, `test_console_data_provenance`, `test_console_smoke`) still pass.
+
+
+## [Unreleased] — AM-4: every account must be registered
+
+**The defect.** The Automated Trading console held a cTrader demo session and
+displayed a real balance for an account the operator had never added. The
+deployment's `.env` carried `CTRADER_ACCOUNT_ID=49786696`, `CTRADER_IS_DEMO=true`
+and an access token, and `POST /api/autotrader/connect` built
+`CTraderExecutionAdapter(settings)` from exactly that: so the panel showed
+`ctrader · demo · bal 997.86 · eq 997.86` (`****6696`) while the registry row for
+that same account had been retired days earlier. `app/execution/engine.py`
+`build_adapters` did the same for both brokers. Nothing in the code hard-coded
+the account — an audit confirmed that — but nothing required it to be registered
+either, which is the same bug wearing a different coat.
+
+**The rule now.** A session exists for a `trading_accounts` row, with that row's
+own encrypted credentials, and for nothing else (CONSTITUTION Article 2.6,
+amendment AM-4).
+
+### Added — `app/execution/account_sessions.py`
+* `resolve(broker, account_id=None)` — the single answer to *whose* adapter is
+  built, with stable codes: `ACCOUNT_NOT_REGISTERED` (nothing eligible for this
+  broker, and the message says to add one in Settings → Account registry and
+  that `.env` is not an account), `ACCOUNT_NOT_EXECUTABLE` (retired, disabled,
+  `paper`/`disabled` execution mode, or no stored credentials — the reason is
+  named), `ACCOUNT_AMBIGUOUS` (two eligible accounts, none named: the console
+  never guesses which funded account to trade), `ACCOUNT_BROKER_MISMATCH` and
+  `ACCOUNT_REGISTRY_UNAVAILABLE` (fail closed, never invent a session).
+* `registry_report()` — the read-only panel payload: every registered account
+  with `eligible` and a stable `reason`, plus a per-broker
+  `{registered, eligible, reason}`. It decrypts nothing and opens no session.
+* `build_registered_adapters()` and `routed_brokers()` — one implementation of
+  which brokers exist and which account each one's adapter belongs to.
+
+### Changed
+* `app/engines/factory.py`: the per-account gate is public as
+  `build_execution_adapter` (`_execution_adapter` stays as the same-object alias
+  the worker and its tests patch), so the console and a supervised engine cannot
+  drift apart. A **simulated** cTrader session no longer opens a socket to
+  "discover" symbols it already has from configuration.
+* `app/execution/engine.py:build_adapters` builds from the registry; a broker
+  with no eligible registered account is absent from the mapping instead of
+  being built from `.env`.
+* `app/api/routes_autotrader.py`: `connect` accepts an optional `account_id`
+  (`AutotraderConnectRequest`) and answers the registry's code instead of
+  `BROKER_NOT_CONFIGURED`; `/brokers/health` reports `no_registered_account`
+  rather than probing a phantom adapter; `GET /api/autotrader` gained
+  `registration` and `account_sources`; `controls.connect` is withdrawn when no
+  eligible account exists and `control_reasons.connect` says why; a
+  `CTRADER_ACCOUNT_ID` in the environment with no registered cTrader account now
+  produces a warning that says it will not be traded.
+* `app/execution/runtime.py`: the connected engine records which registered
+  account each session holds, and a disconnect forgets it.
+
+### Console
+* An **account picker** next to Connect (the only thing the request carries is
+  `account_id`; there is still no side, price or volume).
+* An **Account registry** card listing every registered account with an
+  `ELIGIBLE` badge or the exact obstacle, and the registered account named under
+  each broker balance.
+
+### Verified
+* `pytest tests` — the whole suite, exit 0, no failures. New coverage in
+  `tests/test_account_sessions.py` (15 cases) and ten cases across
+  `tests/test_autotrader_api.py`, `tests/test_ctrader_api.py` and
+  `tests/test_settings_api.py`, including "a deployment with no registered
+  account cannot connect", "a `CTRADER_ACCOUNT_ID` in `.env` is never traded",
+  "two eligible accounts need a choice", "the session names the account it
+  holds", and "a connection test and the cTrader orders handshake need a
+  registered account".
+* `npm run build` in `frontend/` — 2,235 modules, no errors.
+* Read against this deployment's own PostgreSQL: `registry_report()` returned
+  `CTRADER DEMO 1` (ctrader, demo, `verification_pending`, credentials present)
+  and `MT5 DEMO 1` as `ELIGIBLE`, the retired `CTRADER 1` row absent from the
+  listing (soft-deleted), and `GET /api/autotrader` reported
+  `registration.available: true` with `controls.connect: true` — where before
+  the change the same console showed a `997.86` cTrader session with no
+  registered row behind it.
+
+
 ## [Unreleased] — A paper account trades like a demo account, from its own ledger
 
 `execution_mode=paper` used to be a label, not an execution mode: the engine

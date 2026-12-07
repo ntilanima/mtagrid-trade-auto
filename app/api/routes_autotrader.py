@@ -23,6 +23,7 @@ from fastapi import APIRouter, HTTPException, Request
 
 from app.api.schemas import (
     AutotraderCloseRequest,
+    AutotraderConnectRequest,
     AutotraderCycleRequest,
     AutotraderHaltRequest,
     AutotraderProtectRequest,
@@ -30,7 +31,6 @@ from app.api.schemas import (
     AutotraderTicketRequest,
 )
 from app.broker.base import BrokerAdapter
-from app.broker.ctrader_execution import CTraderExecutionAdapter
 from app.broker.errors import (
     BrokerConnectionError,
     BrokerError,
@@ -38,8 +38,8 @@ from app.broker.errors import (
     LiveTradingRefused,
 )
 from app.broker.models import Environment, ExecutionMode, Position
-from app.broker.mt5 import MT5Adapter
 from app.config import Settings, settings
+from app.execution import account_sessions
 from app.execution.authorisation import ExecutionAuthorisation
 from app.execution.autotrade import close_demo_position, run_cycle, submit_ticket
 from app.execution.control import DatabaseExecutionControl
@@ -124,19 +124,31 @@ def _broker_open_risk(positions: Sequence[Position]) -> dict:
 
 
 def _configured_brokers(config: Settings) -> list[str]:
-    if config.broker_routing == "mt5_only":
-        return ["mt5"]
-    if config.broker_routing == "ctrader_only":
-        return ["ctrader"]
-    return ["mt5", "ctrader"]
+    """The brokers this deployment's routing would ever send an order to."""
+
+    return account_sessions.routed_brokers(config)
 
 
-def _build_adapter(name: str, config: Settings) -> BrokerAdapter:
-    if name == "mt5":
-        return MT5Adapter(config)
-    if name == "ctrader":
-        return CTraderExecutionAdapter(config)
-    raise ValueError(f"unknown broker {name!r}")  # pragma: no cover - defensive
+def _build_registered_adapter(
+    name: str,
+    config: Settings,
+    *,
+    account_id: str | None = None,
+) -> tuple[BrokerAdapter, dict]:
+    """One adapter, for one **registered** account, or a named refusal.
+
+    There is no environment-configured path left here: ``CTRADER_ACCOUNT_ID``,
+    ``CTRADER_ACCESS_TOKEN`` and ``MT5_LOGIN`` are deployment configuration, not
+    an account, and a session built from them showed a broker account the
+    operator had never added to the registry.  The registry is the only source
+    (CONSTITUTION Article 2.6).
+    """
+
+    session = account_sessions.resolve(
+        name, account_id=account_id, config=config
+    )
+    adapter = account_sessions.build_adapter(session, config=config)
+    return adapter, session.describe()
 
 
 def _http_error(exc: BrokerError) -> HTTPException:
@@ -222,6 +234,7 @@ def _warnings(
     halted: bool,
     ledger_ok: bool,
     risk: dict | None = None,
+    registration: dict | None = None,
 ) -> list[str]:
     notes: list[str] = []
     if not authorisation.layer_enabled:
@@ -233,6 +246,21 @@ def _warnings(
         notes.append(
             "The layer is configured for a live environment; every broker call "
             "is still demo-gated by the adapters."
+        )
+    if registration is not None and not registration.get("available"):
+        notes.append(
+            "No registered account can be traded, so no broker session can be "
+            "opened: every session comes from Settings → Account registry, not "
+            "from CTRADER_ACCOUNT_ID or MT5_LOGIN in the deployment environment."
+        )
+    if settings.ctrader_account_id and not any(
+        row.get("broker") == "ctrader" and row.get("eligible")
+        for row in (registration or {}).get("accounts", [])
+    ):
+        notes.append(
+            "CTRADER_ACCOUNT_ID is set in the deployment environment, but the "
+            "console will not trade it: register the account in Settings → "
+            "Account registry and it will be used from there."
         )
     if engine is None:
         notes.append(
@@ -302,6 +330,7 @@ def _control_reasons(
     cycle_enabled: bool,
     connected: bool | None = None,
     paused: bool = False,
+    registration: dict | None = None,
 ) -> dict[str, str]:
     """Why each *disabled* control is disabled, naming the first unmet precondition.
 
@@ -328,6 +357,15 @@ def _control_reasons(
         reasons["connect"] = _order_gate_reason(authorisation)
     elif has_engine:
         reasons["connect"] = "a broker adapter is already connected"
+    elif registration is not None and not registration.get("available"):
+        #: The registry is the only source of sessions (Article 2.6). A deployment
+        #: with no eligible account says *that* rather than "BROKER_NOT_CONFIGURED",
+        #: which used to read like a missing token.
+        reasons["connect"] = (
+            "no registered account can be traded — add one in Settings → "
+            "Account registry, with its credentials and a demo or live execution "
+            "mode"
+        )
 
     for name in ("disconnect", "protect", "reconcile", "close"):
         require_connection(name)
@@ -375,6 +413,9 @@ def autotrader_status() -> dict:
     halted = bool(engine is not None and engine.halted)
     halt_reason = engine.halt_reason if engine is not None else ""
     accounts = engine.accounts() if engine is not None else {}
+    #: The registry, read once per request: it is what decides whether Connect
+    #: is offered at all, so the controls and the reasons agree with it.
+    registration = account_sessions.registry_report(settings)
     positions = engine.positions() if engine is not None else []
     pending = engine.pending_orders() if engine is not None else []
     daily = engine.daily_state() if engine is not None else {}
@@ -405,6 +446,12 @@ def autotrader_status() -> dict:
                 "account": accounts.get(name),
                 "daily": daily.get(name),
                 "risk": entry,
+                #: What the registry holds for this broker: how many accounts,
+                #: which of them could trade, and the first obstacle when none
+                #: can. The panel explains a greyed Connect from this, not from
+                #: a guess about tokens.
+                "registered": (registration.get("brokers", {}) or {}).get(name) or {},
+                "source": (getattr(_RUNTIME, "account_sources", {}) or {}).get(name),
             }
         )
     risk = panel_risk(risk_entries)
@@ -464,8 +511,11 @@ def autotrader_status() -> dict:
     #: hidden behind BROKER_REQUIRED at submission time.
     connected_brokers = [entry for entry in brokers if entry.get("connected")]
     controls = {
+        #: A session needs a *registered* account as well as an armed layer: the
+        #: registry is the only source of identity (Article 2.6).
         "connect": authorisation.broker_order_capable
-        and _RUNTIME.engine is None,
+        and _RUNTIME.engine is None
+        and bool(registration.get("available")),
         "disconnect": _RUNTIME.engine is not None,
         # The halt is a global, persisted switch: it can be engaged before a
         # broker is connected, and it survives a restart.
@@ -530,7 +580,9 @@ def autotrader_status() -> dict:
         "validation": validation,
         "history": history,
         "errors": errors,
-        "warnings": _warnings(authorisation, engine, halted, ledger_ok, risk),
+        "warnings": _warnings(
+            authorisation, engine, halted, ledger_ok, risk, registration
+        ),
         "controls": controls,
         #: One entry per *disabled* control, naming the first unmet precondition.
         #: Derived from the same values as ``controls`` itself.
@@ -541,7 +593,14 @@ def autotrader_status() -> dict:
             cycle_enabled,
             connected=bool(connected_brokers),
             paused=submission_paused,
+            registration=registration,
         ),
+        #: Which registered accounts the console *could* trade, and why each one
+        #: that cannot, cannot. Every session comes from this list; the
+        #: deployment environment contributes no account identity (Article 2.6).
+        "registration": registration,
+        #: Which registered account each *connected* session is holding.
+        "account_sources": dict(getattr(_RUNTIME, "account_sources", {})),
         "live_trading": {
             "authorised": authorisation.live_allowed,
             "simulated_only": not authorisation.broker_order_capable,
@@ -571,7 +630,16 @@ def autotrader_status() -> dict:
 
 
 @router.post("/connect")
-def connect_autotrader() -> dict:
+def connect_autotrader(payload: AutotraderConnectRequest | None = None) -> dict:
+    """Open one broker session per routed broker — for **registered** accounts.
+
+    The request may name ``account_id`` to choose which registered account a
+    broker's session belongs to (a scope, never a trade).  Without it, a broker
+    with exactly one eligible registered account connects, and a broker with
+    several refuses with ``ACCOUNT_AMBIGUOUS`` rather than picking one.  No
+    adapter is ever built from the deployment environment alone.
+    """
+
     authorisation = _authorisation()
     try:
         authorisation.require(_mode(authorisation))
@@ -583,17 +651,44 @@ def connect_autotrader() -> dict:
         return {
             "connected": sorted(existing.accounts()),
             "accounts": existing.accounts(),
+            "account_sources": dict(getattr(_RUNTIME, "account_sources", {})),
             "problems": [],
         }
 
+    wanted = str(payload.account_id).strip() if payload and payload.account_id else ""
+    targets = list(_configured_brokers(settings))
+    if wanted:
+        #: Naming an account names its broker: the other routed broker is not
+        #: probed with an account that cannot be its own, and an account the
+        #: registry does not list falls through to `resolve`, which refuses it
+        #: by name.
+        owned = [
+            str(row.get("broker") or "")
+            for row in account_sessions.registry_report(settings).get("accounts", [])
+            if str(row.get("account_id")) == wanted
+        ]
+        if owned:
+            targets = [name for name in targets if name in owned] or targets
     problems: list[dict] = []
     adapters: dict[str, BrokerAdapter] = {}
-    for name in _configured_brokers(settings):
+    sources: dict[str, dict] = {}
+    for name in targets:
+        target = wanted or None
         try:
-            adapters[name] = _build_adapter(name, settings)
+            adapters[name], sources[name] = _build_registered_adapter(
+                name, settings, account_id=target
+            )
         except BrokerError as exc:
             problems.append(
                 {"broker": name, "code": exc.code, "message": str(exc)}
+            )
+        except Exception as exc:  # pragma: no cover - defensive
+            problems.append(
+                {
+                    "broker": name,
+                    "code": "BROKER_NOT_CONFIGURED",
+                    "message": type(exc).__name__,
+                }
             )
 
     if not adapters:
@@ -606,8 +701,8 @@ def connect_autotrader() -> dict:
         raise HTTPException(
             status_code=409,
             detail={
-                "code": "BROKER_NOT_CONFIGURED",
-                "message": "no broker adapter could be built",
+                "code": _connect_refusal_code(problems),
+                "message": "no broker session could be opened",
                 "problems": problems,
             },
         )
@@ -642,6 +737,9 @@ def connect_autotrader() -> dict:
         if _RUNTIME.engine is None:
             _RUNTIME.engine = engine
             _RUNTIME.connected_at = datetime.now(timezone.utc)
+            _RUNTIME.account_sources = {
+                name: source for name, source in sources.items() if name in connected
+            }
         else:  # pragma: no cover - a concurrent connect won the race
             engine.disconnect_all()
             engine = _RUNTIME.engine
@@ -651,14 +749,38 @@ def connect_autotrader() -> dict:
         extra={
             "event": "autotrader_connect",
             "brokers": sorted(connected),
+            "accounts": {
+                name: source.get("account_id")
+                for name, source in _RUNTIME.account_sources.items()
+            },
             "mode": engine.mode.value,
         },
     )
     return {
         "connected": sorted(connected),
         "accounts": engine.accounts(),
+        #: Which *registered* account each session belongs to. The console shows
+        #: this next to the balance so an operator can match the money on screen
+        #: to a row in Settings → Account registry.
+        "account_sources": dict(_RUNTIME.account_sources),
         "problems": problems,
     }
+
+
+def _connect_refusal_code(problems: list[dict]) -> str:
+    """The 409 code, taken from the refusals rather than hard-coded.
+
+    A deployment with no registered account used to answer
+    ``BROKER_NOT_CONFIGURED`` — which reads like a missing token — for what was
+    in fact "you have not added an account". The first problem's code is the
+    honest answer when they agree; otherwise the general one.
+    """
+
+    codes = {str(problem.get("code") or "") for problem in problems}
+    codes.discard("")
+    if len(codes) == 1:
+        return codes.pop()
+    return "BROKER_NOT_CONFIGURED"
 
 
 @router.post("/ticket")
@@ -798,6 +920,13 @@ def halt_autotrader(payload: AutotraderHaltRequest | None = None) -> dict:
                 extra={"event": "kill_switch_not_persisted", "reason": type(exc).__name__},
             )
     metrics.increment("kill_switch_engaged")
+    notify(
+        "kill_switch",
+        f"global kill switch ENGAGED by {reason!r}; every new order is refused",
+        reason=reason,
+        persisted=persisted,
+        mode=engine.mode.value if engine is not None else _mode(_authorisation()).value,
+    )
     return {
         "halted": True,
         "reason": reason,
@@ -876,6 +1005,12 @@ async def release_autotrader(request: Request) -> dict:
                 },
             ) from exc
     metrics.increment("kill_switch_released")
+    notify(
+        "kill_switch_released",
+        "global kill switch RELEASED; orders are permitted again by the switch "
+        "(the ten-condition conjunction still decides each submission)",
+        mode=mode.value,
+    )
     return {
         "halted": False,
         "mode": mode.value,
@@ -902,23 +1037,42 @@ def protect_autotrader(payload: AutotraderProtectRequest | None = None) -> dict:
 def brokers_health() -> dict:
     """Per-broker diagnostics for the console.
 
-    Read-only: it never connects, never submits and never returns a secret.  A
-    broker the engine already holds is asked directly, so the answer describes
-    the live session rather than a fresh configuration probe; a broker that is
-    not connected is still probed so "bridge down" and "not connected yet" are
-    different answers.
+    Read-only: it never submits, never opens an order path and never returns a
+    secret.  A broker the engine already holds is asked directly, so the answer
+    describes the live session rather than a fresh configuration probe.  A
+    broker that is not connected is probed **only when a registered account
+    exists for it** — the old code built an adapter straight from ``.env``,
+    which meant the health card could report on an account nobody had
+    registered.  With no registered account the answer is
+    ``no_registered_account``, not a phantom session.
     """
 
     generated_at = datetime.now(timezone.utc).isoformat()
     engine = _RUNTIME.engine
     connected: dict[str, BrokerAdapter] = dict(engine.adapters) if engine is not None else {}
+    registration = account_sessions.registry_report(settings)
 
     brokers: dict[str, dict] = {}
     for name in ("mt5", "ctrader"):
         adapter = connected.get(name)
         if adapter is None:
+            eligible = (registration.get("brokers", {}).get(name) or {}).get("eligible") or []
+            if not eligible:
+                brokers[name] = {
+                    "broker": name,
+                    "state": "no_registered_account",
+                    "healthy": False,
+                    "connected": False,
+                    "code": "ACCOUNT_NOT_REGISTERED",
+                    "detail": (
+                        "no registered account can be traded for this broker; add "
+                        "one in Settings → Account registry, then connect"
+                    ),
+                    "registered": registration.get("brokers", {}).get(name) or {},
+                }
+                continue
             try:
-                adapter = _build_adapter(name, settings)
+                adapter, _source = _build_registered_adapter(name, settings)
             except BrokerError as exc:
                 brokers[name] = {
                     "broker": name,
@@ -927,6 +1081,7 @@ def brokers_health() -> dict:
                     "connected": False,
                     "detail": str(exc),
                     "code": exc.code,
+                    "registered": registration.get("brokers", {}).get(name) or {},
                 }
                 continue
             except Exception as exc:  # pragma: no cover - defensive
@@ -936,18 +1091,21 @@ def brokers_health() -> dict:
                     "healthy": False,
                     "connected": False,
                     "detail": type(exc).__name__,
+                    "registered": registration.get("brokers", {}).get(name) or {},
                 }
                 continue
         try:
-            brokers[name] = dict(adapter.health())
+            entry = dict(adapter.health())
         except Exception as exc:  # pragma: no cover - defensive
-            brokers[name] = {
+            entry = {
                 "broker": name,
                 "state": "unavailable",
                 "healthy": False,
                 "connected": False,
                 "detail": type(exc).__name__,
             }
+        entry["registered"] = registration.get("brokers", {}).get(name) or {}
+        brokers[name] = entry
 
     authorisation = _authorisation()
     return {

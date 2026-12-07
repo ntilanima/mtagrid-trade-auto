@@ -66,7 +66,12 @@ ACCOUNT_REQUEST_TYPES = frozenset(
 )
 
 #: cTrader ``ProtoOATrendbarPeriod`` values for the supported timeframes.
+#: Application timeframe -> cTrader ``ProtoOATrendbarPeriod``. The enum keeps
+#: counting below M5 (M1 = 1, M2 = 2, M3 = 3, M4 = 4); only the periods this
+#: platform models are listed, and M1 is the one of those an operator can now ask
+#: for. A frame missing here is refused by name rather than sent as something else.
 TRENDBAR_PERIODS: dict[str, int] = {
+    "M1": 1,
     "M5": 5,
     "M15": 7,
     "M30": 8,

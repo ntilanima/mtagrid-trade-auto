@@ -23,7 +23,15 @@ def test_only_the_instruments_the_platform_models_are_kept():
         "USDJPY": 4,
     }
 
-    assert supported_symbol_map(broker) == {"EURUSD": 1, "GBPUSD": 2, "USDJPY": 4}
+    #: XAUUSD is modelled (100 ounces a lot, two decimals), so its broker id is
+    #: kept like any pair's. Equities and indices are still dropped: they are the
+    #: tickers that made ``get_instrument`` raise and no cTrader engine start.
+    assert supported_symbol_map(broker) == {
+        "EURUSD": 1,
+        "GBPUSD": 2,
+        "USDJPY": 4,
+        "XAUUSD": 41,
+    }
 
 
 def test_a_configured_suffix_is_stripped_to_the_application_symbol():

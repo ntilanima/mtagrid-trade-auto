@@ -13,7 +13,7 @@
  */
 import { useMemo, useState } from 'react';
 import { AlertTriangle, ListChecks, RefreshCw } from 'lucide-react';
-import { Badge, Button, Callout, Card, ErrorNote, Loading, SectionHeader, inputClass } from '../components/ui.jsx';
+import { Badge, Button, Callout, Card, Drawer, ErrorNote, Loading, SectionHeader, StatTile, inputClass } from '../components/ui.jsx';
 import { endpoints } from '../lib/api.js';
 import { useApi } from '../lib/hooks.js';
 import { number, price, timestamp } from '../lib/format.js';
@@ -130,23 +130,95 @@ function EventRow({ event, index }) {
     </li>
   );
 }
-function SummaryTile({ label, value, tone = 'neutral' }) {
-  const tones = {
-    neutral: 'text-zinc-200',
-    success: 'text-emerald-300',
-    danger: 'text-rose-300',
-    warning: 'text-amber-300',
-  };
+/**
+ * The five stages a broker order passes through, summarised for the window on
+ * screen.
+ *
+ * Each node reports what the payload proves and nothing else. A stage nothing
+ * recorded says so — ``none in window``, ``log unavailable`` — rather than
+ * turning green, because a green stage is read as "this happened".
+ */
+function PipelineStrip({ data, summary, rows }) {
+  const eventsAvailable = data?.events_available !== false;
+  const ledgerAvailable = data?.ledger_available !== false;
+  const rejected = rows.filter((row) => String(row.status || '').toLowerCase() === 'rejected').length;
+  const acknowledged = rows.filter((row) => Boolean(row.broker_order_id)).length;
+  const filled = summary.filled ?? 0;
+  const uncertain = summary.uncertain ?? 0;
+
+  const nodes = [
+    {
+      key: 'signal',
+      label: 'Signal',
+      status: eventsAvailable ? 'RECORDED' : 'UNKNOWN',
+      tone: eventsAvailable ? ((summary.total ?? 0) > 0 ? 'success' : 'neutral') : 'warning',
+      value: eventsAvailable ? `${summary.total ?? 0} in window` : 'lifecycle log unavailable',
+      detail: 'Recorded before an order exists; the row below is the reservation, not the signal.',
+    },
+    {
+      key: 'risk',
+      label: 'Risk gate',
+      status: rejected ? 'REFUSED' : 'NO REFUSAL',
+      tone: rejected ? 'danger' : 'success',
+      value: rejected ? `${rejected} refused` : 'none in window',
+      detail: 'A refusal is a decision, not an error — and nothing refused reaches a broker.',
+    },
+    {
+      key: 'reservation',
+      label: 'Ledger reservation',
+      status: ledgerAvailable ? 'AVAILABLE' : 'UNKNOWN',
+      tone: ledgerAvailable ? 'success' : 'warning',
+      value: ledgerAvailable ? 'idempotency keys reserve' : 'ledger unavailable',
+      detail: 'The key is reserved before the broker is contacted, so a retry cannot duplicate.',
+    },
+    {
+      key: 'broker',
+      label: 'Broker acknowledgement',
+      status: acknowledged ? 'ACKNOWLEDGED' : 'NONE',
+      tone: acknowledged ? 'success' : 'neutral',
+      value: acknowledged ? `${acknowledged} with a broker order id` : 'none in window',
+      detail: 'A broker order id exists only because the broker answered.',
+    },
+    {
+      key: 'position',
+      label: 'Position / closure',
+      status: uncertain ? 'UNSETTLED' : filled || (summary.closed ?? 0) ? 'SETTLED' : 'NONE',
+      tone: uncertain ? 'danger' : filled || (summary.closed ?? 0) ? 'success' : 'neutral',
+      value: `${filled} filled · ${summary.closed ?? 0} closed`,
+      detail: 'A position appears after a fill, never merely because a request was accepted.',
+    },
+  ];
+
   return (
-    <div className="p-2.5 rounded-lg bg-[#0B0D12] border border-[#1E2230]">
-      <div className="text-[10px] uppercase tracking-wider text-muted">{label}</div>
-      <div className={`text-lg font-semibold font-mono ${tones[tone]}`}>{value}</div>
-    </div>
+    <Card className="p-3.5 space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-sm font-semibold">Boundary pipeline</h2>
+        <span className="text-[10px] font-mono text-muted">
+          {rows.length} row{rows.length === 1 ? '' : 's'} in this window · nothing here is predicted
+        </span>
+      </div>
+      <ol className="grid grid-cols-1 sm:grid-cols-3 xl:grid-cols-5 gap-2">
+        {nodes.map((node, index) => (
+          <li key={node.key} className="p-2.5 rounded-lg bg-[#0B0D12] border border-[#1E2230] space-y-1.5">
+            <div className="flex items-center justify-between gap-1">
+              <span className="text-[10px] font-mono text-muted">{index + 1}</span>
+              <Badge variant={node.tone}>{node.status}</Badge>
+            </div>
+            <div className="text-[11px] font-semibold text-zinc-200">{node.label}</div>
+            <div className="text-[11px] font-mono text-zinc-400 break-words">{node.value}</div>
+            <p className="text-[10px] text-muted leading-snug">{node.detail}</p>
+          </li>
+        ))}
+      </ol>
+    </Card>
   );
 }
 
 export default function ExecutionCentre({ notify }) {
   const [filters, setFilters] = useState({ broker: '', status: '', limit: 25 });
+  //: The full record for one order: every ledger field plus the whole lifecycle,
+  //: which a card cannot fit without turning the list into a wall of JSON.
+  const [openRow, setOpenRow] = useState(null);
   const executions = useApi(
     () => endpoints.executions(filters),
     [filters.broker, filters.status, filters.limit],
@@ -213,12 +285,14 @@ export default function ExecutionCentre({ notify }) {
       ) : null}
 
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
-        <SummaryTile label="Executions" value={summary.total ?? 0} />
-        <SummaryTile label="Filled" value={summary.filled ?? 0} tone="success" />
-        <SummaryTile label="Rejected" value={summary.rejected ?? 0} tone="danger" />
-        <SummaryTile label="Open" value={summary.open ?? 0} tone="warning" />
-        <SummaryTile label="Closed" value={summary.closed ?? 0} />
-        <SummaryTile label="Uncertain" value={summary.uncertain ?? 0} tone="danger" />
+        {/*: The provenance label is part of each tile: a fill is broker money, a
+            refusal is the gate's decision, and neither is this page's own count. */}
+        <StatTile label="Executions" value={summary.total ?? 0} source="LEDGER" />
+        <StatTile label="Filled" value={summary.filled ?? 0} tone="positive" source="BROKER" />
+        <StatTile label="Rejected" value={summary.rejected ?? 0} tone="negative" source="GATE" />
+        <StatTile label="Open" value={summary.open ?? 0} tone="warning" source="LEDGER" />
+        <StatTile label="Closed" value={summary.closed ?? 0} source="BROKER" />
+        <StatTile label="Uncertain" value={summary.uncertain ?? 0} tone="negative" source="RECONCILE" />
       </div>
       {/* These counts are computed from the rows below, not from all history: the window
           selector changes them. Saying so beats leaving "Executions 10" to be read as
@@ -227,6 +301,8 @@ export default function ExecutionCentre({ notify }) {
         Counts describe the executions shown below (window: {data?.limit ?? filters.limit}), not all
         history.
       </p>
+
+      <PipelineStrip data={data} summary={summary} rows={rows} />
 
       {data?.events_durable === false ? (
         <div className="p-2.5 rounded-lg border border-amber-500/30 bg-amber-500/10 text-[11px] text-amber-200 flex items-start gap-2">
@@ -337,12 +413,17 @@ export default function ExecutionCentre({ notify }) {
                 ) : null}
                 {row.derived_from_ledger ? <Badge variant="warning">LEDGER ONLY</Badge> : null}
               </div>
-              <span className="text-[10px] font-mono text-muted">
-                {timestamp(row.last_at)}
-                {row.latency_ms !== null && row.latency_ms !== undefined
-                  ? ` · ${number(row.latency_ms / 1000, 2)} s end-to-end`
-                  : ''}
-              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <span className="text-[10px] font-mono text-muted">
+                  {timestamp(row.last_at)}
+                  {row.latency_ms !== null && row.latency_ms !== undefined
+                    ? ` · ${number(row.latency_ms / 1000, 2)} s end-to-end`
+                    : ''}
+                </span>
+                <Button variant="ghost" className="!px-2 !py-1" onClick={() => setOpenRow(row)}>
+                  Full record
+                </Button>
+              </div>
             </div>
 
             <StageTrack stages={row.stages} seen={row.stages_seen} />
@@ -397,6 +478,81 @@ export default function ExecutionCentre({ notify }) {
           </Card>
         ))}
       </div>
+
+      {openRow ? (
+        <Drawer
+          open
+          width="max-w-lg"
+          title={`${openRow.symbol || '—'} · ${String(openRow.side || '—').toUpperCase()}`}
+          subtitle={`${openRow.broker || 'unknown broker'} · ${openRow.client_order_id}`}
+          badge={<Badge variant={statusTone(openRow.status)}>{String(openRow.status || 'unknown').toUpperCase()}</Badge>}
+          onClose={() => setOpenRow(null)}
+          footer={
+            <Button variant="ghost" onClick={() => setOpenRow(null)}>
+              Close
+            </Button>
+          }
+        >
+          <div className="space-y-1">
+            <div className="text-[11px] uppercase tracking-wider text-zinc-400">Lifecycle</div>
+            <StageTrack stages={openRow.stages} seen={openRow.stages_seen} />
+            {openRow.derived_from_ledger ? (
+              <p className="text-[11px] text-amber-300/80">
+                No lifecycle events exist for this order (it predates the event log). The tracker is
+                left empty rather than inferred.
+              </p>
+            ) : null}
+          </div>
+
+          <dl className="grid grid-cols-2 gap-x-4 gap-y-1.5 font-mono text-[11px]">
+            {[
+              ['Volume', Number(openRow.volume) > 0 ? `${number(openRow.volume, 2)} lots` : '—'],
+              ['Filled volume', openRow.filled_volume ? number(openRow.filled_volume, 2) : '—'],
+              ['Stop', priceOrDash(openRow.stop_price)],
+              ['Target', priceOrDash(openRow.target_price)],
+              ['Average fill', priceOrDash(openRow.average_price)],
+              ['Broker order', openRow.broker_order_id || '—'],
+              ['Strategy', openRow.signal?.strategy || '—'],
+              ['Last code', openRow.code || '—'],
+              ['Commission', signedAmount(openRow.commission)],
+              ['Swap', signedAmount(openRow.swap)],
+              ['Realised P/L', signedAmount(openRow.profit)],
+              ['Last event', timestamp(openRow.last_at)],
+            ].map(([label, value]) => (
+              <div key={label} className="flex items-baseline justify-between gap-2 border-b border-[#181C28] py-1">
+                <dt className="text-muted">{label}</dt>
+                <dd className="text-zinc-200 text-right break-all">{value ?? '—'}</dd>
+              </div>
+            ))}
+          </dl>
+
+          {openRow.message ? <p className="text-[11px] text-zinc-300">{openRow.message}</p> : null}
+
+          {openRow.events?.length ? (
+            <div className="space-y-1">
+              <div className="text-[11px] uppercase tracking-wider text-zinc-400">
+                {openRow.events.length} lifecycle event{openRow.events.length === 1 ? '' : 's'}
+              </div>
+              <ul>
+                {openRow.events.map((event, index) => (
+                  <EventRow key={event.id ?? index} event={event} index={index + 1} />
+                ))}
+              </ul>
+            </div>
+          ) : null}
+
+          <div className="space-y-1">
+            <div className="text-[11px] uppercase tracking-wider text-zinc-400">Stored record</div>
+            <pre className="p-2 rounded-lg bg-[#0B0D12] border border-[#1E2230] text-[10px] leading-relaxed overflow-x-auto text-zinc-400">
+              {JSON.stringify(openRow, null, 2)}
+            </pre>
+            <p className="text-[10px] text-muted">
+              Append-only: this is what the ledger and the event log hold. The Execution Centre cannot
+              edit an execution.
+            </p>
+          </div>
+        </Drawer>
+      ) : null}
     </div>
   );
 }

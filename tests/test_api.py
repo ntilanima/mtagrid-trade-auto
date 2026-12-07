@@ -14,19 +14,49 @@ def test_health_reports_safe_mode(client):
 
 
 def test_meta_lists_instruments_and_safety(client):
+    from app.market_data.instruments import SUPPORTED_SYMBOLS, SUPPORTED_TIMEFRAMES
+
     body = client.get("/api/meta").json()
-    assert body["symbols"] == [
-        "EURUSD",
-        "GBPUSD",
-        "USDJPY",
-        "USDCHF",
-        "AUDUSD",
-        "USDCAD",
-        "NZDUSD",
-    ]
-    assert body["timeframes"] == ["M5", "M15", "M30", "H1", "H4", "D1"]
+    #: The registry is the list, not a literal repeated here: adding an instrument
+    #: is one edit in ``app/market_data/instruments.py``, and this test keeps
+    #: asserting that the API publishes every one of them.
+    assert body["symbols"] == list(SUPPORTED_SYMBOLS)
+    assert body["timeframes"] == list(SUPPORTED_TIMEFRAMES)
+    assert "XAUUSD" in body["symbols"]
+    assert "M1" in body["timeframes"]
+
+    #: Per-instrument facts the console formats from. Gold is 100 ounces a lot at
+    #: two decimals and a 0.10 pip; a 100,000-unit default would price one lot at
+    #: ~$400M and size every gold trade a thousand times too large.
+    table = {row["symbol"]: row for row in body["instruments"]}
+    assert table["XAUUSD"] == {
+        "symbol": "XAUUSD",
+        "base": "XAU",
+        "quote": "USD",
+        "digits": 2,
+        "pip_size": 0.1,
+        "contract_size": 100.0,
+    }
+    assert table["USDJPY"]["digits"] == 3
+    assert table["EURUSD"]["contract_size"] == 100_000.0
     assert body["safety"]["simulated_only"] is True
     assert body["safety"]["live_trading_enabled"] is False
+
+
+def test_gold_on_one_minute_is_served_and_labelled(client):
+    """The newest instrument on the shortest frame, end to end."""
+
+    response = client.get("/api/candles?symbol=XAUUSD&timeframe=M1&limit=120")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["symbol"] == "XAUUSD"
+    assert body["timeframe"] == "M1"
+    assert len(body["candles"]) == 120
+    assert body["is_synthetic"] is True
+    # Two decimals for gold: a five-decimal close would be a mispriced instrument.
+    assert all(round(candle["close"], 2) == candle["close"] for candle in body["candles"])
+    # A metal price, not a yen one.
+    assert 1_000 < body["candles"][-1]["close"] < 10_000
 
 
 def test_candles_are_normalised_and_labelled(client):
@@ -253,16 +283,28 @@ def test_meta_exposes_separate_paper_and_backtest_balances(client):
 
 
 def test_scan_reports_no_signal_rather_than_signal_present(client):
+    from app.config import settings
+
     body = client.post(
         "/api/analysis/scan", json={"timeframe": "H1", "limit": 400}
     ).json()
 
-    assert body["scanned"] == len(body["results"]) == 7
-    assert body["no_signal"] + body["blocked"] + body["approved"] == body["scanned"]
+    assert body["scanned"] == len(body["results"]) == len(settings.symbol_list)
+    #: A row with no data carries no risk verdict and is counted separately: it is
+    #: never folded into approved/blocked to keep the arithmetic tidy.
+    assert body["failed"] == sum(1 for item in body["results"] if item.get("error"))
+    assert (
+        body["no_signal"] + body["blocked"] + body["approved"]
+        == body["scanned"] - body["failed"]
+    )
     assert body["signals"] == sum(1 for item in body["results"] if item["signal"])
 
     for result in body["results"]:
         risk = result["risk"]
+        if risk is None:
+            assert result["error"], "a row without a risk verdict must say why"
+            assert result["signal"] is None
+            continue
         assert risk["status"] in {"APPROVED", "BLOCKED", "NO_SIGNAL"}
         assert risk["display_code"] != "SIGNAL_PRESENT"
         if result["signal"] is None:

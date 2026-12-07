@@ -197,6 +197,57 @@ def test_reset_clears_the_override(client, api):
     assert reset.json()["configured"] is False
 
 
+def test_the_chat_lookup_reads_the_ids_telegram_already_knows(client, api, monkeypatch):
+    """The panel copies the chat id instead of asking the operator to guess it.
+
+    A bot cannot start a conversation, so `sendMessage` to an id nobody has
+    messaged from answers "chat not found" — which the console could only show as
+    `TELEGRAM_API_REFUSED`. This read answers the question from Telegram's side.
+    """
+
+    import app.api.routes_telegram as routes
+
+    saved = routes.telegram_settings.save({"bot_token": TOKEN}, actor="test")
+    assert saved["configured"] is True
+
+    monkeypatch.setattr(
+        routes,
+        "get_updates",
+        lambda token, limit=100: [
+            {"message": {"chat": {"id": 4242, "type": "private", "first_name": "Ada"}}},
+            {"message": {"chat": {"id": -100777, "type": "supergroup", "title": "Ops"}}},
+            # A second message from the same chat must not duplicate the row.
+            {"message": {"chat": {"id": 4242, "type": "private", "first_name": "Ada"}}},
+        ],
+    )
+
+    body = client.get("/api/telegram/chats").json()
+    assert body["count"] == 2
+    assert {row["id"] for row in body["chats"]} == {"4242", "-100777"}
+    #: No token, and no message text, is echoed back.
+    assert TOKEN not in str(body)
+
+
+def test_the_chat_lookup_explains_that_the_bot_was_never_started(client, api):
+    import app.api.routes_telegram as routes
+
+    body = client.get("/api/telegram/chats").json()
+    if body.get("code") == "TELEGRAM_TOKEN_MISSING":
+        assert "press Start" in body["message"]
+    else:  # a deployment with a token configured: an empty list is the answer
+        assert body["chats"] == []
+        assert "Press Start" in body["note"]
+    assert routes.get_updates  # the route reads updates, never sends
+
+
+def test_saving_without_a_chat_id_keeps_the_stored_one(client, api):
+    """Omitting `chat_id` must not erase it — a token-only save used to."""
+
+    client.put("/api/telegram", json={"bot_token": TOKEN, "chat_id": CHAT})
+    saved = client.put("/api/telegram", json={"verification_enabled": False}).json()
+    assert saved["chat_id"] == CHAT
+
+
 def test_telegram_settings_require_auth_when_the_deployment_does(client, api, monkeypatch):
     monkeypatch.setattr(settings, "api_auth_enabled", True)
     monkeypatch.setattr(settings, "api_key", SecretStr("k" * 32))

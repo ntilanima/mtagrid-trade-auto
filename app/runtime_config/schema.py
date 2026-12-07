@@ -631,6 +631,16 @@ class NotificationSettings(BaseModel):
         label="Send notifications",
         help_text="Master switch for outbound monitoring messages (Telegram when configured).",
     )
+    deliver_all: bool = flag(
+        True,
+        label="Deliver every event",
+        help_text=(
+            "On: every event the platform emits is sent — settings changes, credential "
+            "writes, live-authorisation decisions and every failure — so nothing is "
+            "silently filtered. Off: only the events selected below are sent. The "
+            "durable event log records everything either way."
+        ),
+    )
     events: list[str] = Field(
         default_factory=lambda: [
             "bot_started",
@@ -660,9 +670,28 @@ class NotificationSettings(BaseModel):
             "mt5_account_refused",
             "mt5_sync_failure",
             "mt5_market_data_unavailable",
+            "settings_changed",
+            "settings_reset",
+            "config_rollback",
+            "account_registered",
+            "account_updated",
+            "account_retired",
+            "account_credentials_written",
+            "account_credentials_cleared",
+            "live_authorisation_granted",
+            "live_authorisation_requested",
+            "live_authorisation_revoked",
+            "kill_switch_released",
+            "quote_feed_started",
+            "quote_feed_stopped",
+            "deployment_secret_changed",
+            "mt5_transport_changed",
+            "auth_login_failed",
+            "auth_account_locked",
+            "backtest_completed",
         ],
         json_schema_extra={
-            "label": "Events",
+            "label": "Events (when every event is off)",
             "help": "Only the selected events are delivered. Trading decisions never depend on delivery.",
             "kind": "list",
             "advanced": False,

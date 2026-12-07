@@ -1,12 +1,14 @@
 /** Signals: persisted gate outcomes plus a real multi-symbol scan. */
 import { useMemo, useState } from 'react';
 import { CheckCircle2, Play, XCircle } from 'lucide-react';
-import { Badge, Button, Card, Callout, ErrorNote, Field, Loading, SectionHeader, inputClass } from '../components/ui.jsx';
+import { Badge, Button, Card, Callout, Drawer, ErrorNote, Field, Loading, SectionHeader, inputClass } from '../components/ui.jsx';
 import { endpoints } from '../lib/api.js';
 import { useApi } from '../lib/hooks.js';
 import { pct, timestamp, titleCase } from '../lib/format.js';
 
-const TIMEFRAMES = ['M15', 'M30', 'H1', 'H4', 'D1'];
+//: Fallback only — the server's ``meta.timeframes`` is the list, so a timeframe
+//: added to the backend appears here without a second edit.
+const FALLBACK_TIMEFRAMES = ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1'];
 
 function gateVariant(status) {
   if (status === 'APPROVED') return 'success';
@@ -21,7 +23,11 @@ export default function Signals({ meta, notify, focus, navigate }) {
     focus?.timeframe || meta?.default_timeframe || 'H1'
   );
   const [symbolFilter, setSymbolFilter] = useState(focus?.symbol || 'ALL');
+  const timeframes = meta?.timeframes?.length ? meta.timeframes : FALLBACK_TIMEFRAMES;
   const [selected, setSelected] = useState(null);
+  //: The full persisted record, for reconciliation. The inspector is for reading;
+  //: this is for checking the row against whatever an operator is comparing it to.
+  const [record, setRecord] = useState(null);
   const [scan, setScan] = useState(null);
   const [scanning, setScanning] = useState(false);
   const [scanError, setScanError] = useState(null);
@@ -84,7 +90,7 @@ export default function Signals({ meta, notify, focus, navigate }) {
             </Field>
             <Field label="Scan timeframe">
               <select value={timeframe} onChange={(event) => setTimeframe(event.target.value)} className={inputClass}>
-                {TIMEFRAMES.map((item) => (
+                {timeframes.map((item) => (
                   <option key={item} value={item}>{item}</option>
                 ))}
               </select>
@@ -267,6 +273,9 @@ export default function Signals({ meta, notify, focus, navigate }) {
                 >
                   Show only this pair
                 </Button>
+                <Button variant="ghost" onClick={() => setRecord(inspected)}>
+                  Full record
+                </Button>
               </div>
 
               <div className="space-y-1">
@@ -283,6 +292,93 @@ export default function Signals({ meta, notify, focus, navigate }) {
           )}
         </Card>
       </div>
+
+      {record ? (
+        <Drawer
+          open
+          title={`${record.symbol} · ${record.direction}`}
+          subtitle={`${record.timeframe} · ${titleCase(record.strategy)} · bar ${timestamp(record.bar_time)}`}
+          badge={<Badge variant={gateVariant(record.display_code)}>{record.display_code}</Badge>}
+          onClose={() => setRecord(null)}
+          footer={
+            <>
+              <Button
+                variant="secondary"
+                onClick={() =>
+                  navigate?.('intelligence', { symbol: record.symbol, timeframe: record.timeframe })
+                }
+              >
+                Inspect chart
+              </Button>
+              <Button variant="ghost" onClick={() => setRecord(null)}>
+                Close
+              </Button>
+            </>
+          }
+        >
+          <dl className="grid grid-cols-2 gap-x-4 gap-y-1.5 font-mono text-[11px]">
+            {[
+              ['Signal', record.id],
+              ['Status', record.status],
+              ['Gate code', record.display_code],
+              ['Mode', record.mode],
+              ['Execution', record.execution],
+              ['Entry', record.entry_price],
+              ['Stop', record.stop_price],
+              ['Target', record.target_price],
+              ['Reward : risk', record.reward_risk],
+              ['Lots', record.risk_lots],
+              ['Risk amount', record.risk_amount],
+              ['ATR', record.atr],
+              ['RSI', record.rsi],
+              ['ADX', record.adx],
+              ['Data source', record.data_source],
+              ['Recorded', timestamp(record.created_at)],
+            ].map(([label, value]) => (
+              <div key={label} className="flex items-baseline justify-between gap-2 border-b border-[#181C28] py-1">
+                <dt className="text-muted">{label}</dt>
+                <dd className="text-zinc-200 text-right break-words">{value ?? '—'}</dd>
+              </div>
+            ))}
+          </dl>
+
+          <div className="space-y-1.5">
+            <div className="text-[11px] uppercase tracking-wider text-zinc-400">Gate codes</div>
+            {(record.gate_codes || []).length ? (
+              (record.gate_codes || []).map((code) => (
+                <div key={code} className="p-2 rounded bg-[#0B0D12] border border-rose-500/20 font-mono text-[11px]">
+                  {code}
+                </div>
+              ))
+            ) : (
+              <div className="p-2 rounded bg-[#0B0D12] border border-emerald-500/20 text-[11px]">
+                No failing checks recorded.
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-1">
+            <div className="text-[11px] uppercase tracking-wider text-zinc-400">Reasons</div>
+            <ul className="list-disc list-inside text-[11px] text-zinc-400 space-y-0.5">
+              {(record.reasons || []).map((reason) => (
+                <li key={reason}>{reason}</li>
+              ))}
+              {!(record.reasons || []).length ? <li>None recorded.</li> : null}
+            </ul>
+          </div>
+
+          <div className="space-y-1">
+            <div className="text-[11px] uppercase tracking-wider text-zinc-400">Stored payload</div>
+            <pre className="p-2 rounded-lg bg-[#0B0D12] border border-[#1E2230] text-[10px] leading-relaxed overflow-x-auto text-zinc-400">
+              {JSON.stringify(record, null, 2)}
+            </pre>
+            <p className="text-[10px] text-muted">
+              This is the row the server persisted — the same record the engine reads. It contains no credential: a
+              signal never carries one.
+            </p>
+          </div>
+        </Drawer>
+      ) : null}
 
       {scan ? (
         <Card className="p-4">

@@ -207,6 +207,24 @@ def login(payload: LoginRequest) -> dict:
             payload.email, payload.password, device=_device(payload)
         )
     except AuthError as exc:
+        #: A refused sign-in is a security event an admin wants on their phone:
+        #: a run of them is the only warning a password-spray gives. The email is
+        #: included because it is the target being guessed; the password is not,
+        #: because it is the thing being guessed.
+        try:
+            from app.observability.notifications import notify_async
+
+            notify_async(
+                "auth_account_locked"
+                if "LOCK" in str(getattr(exc, "code", "") or "").upper()
+                else "auth_login_failed",
+                f"sign-in refused for {payload.email}: {getattr(exc, 'code', 'AUTH_FAILED')}",
+                email=payload.email,
+                code=getattr(exc, "code", ""),
+                device=(payload.device or "")[:80],
+            )
+        except Exception:  # noqa: BLE001 - never change the answer because of this
+            pass
         raise _http(exc) from exc
 
 

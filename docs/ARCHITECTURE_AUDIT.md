@@ -102,7 +102,7 @@ The shell polls `/api/status` every 15 s and derives the automation chip from
 
 | Capability | Status | Notes |
 | --- | --- | --- |
-| Market data (7 FX pairs × 6 timeframes) | Working | synthetic (labelled) or read-only cTrader |
+| Market data (8 instruments × 7 timeframes) | Working | seven FX pairs plus XAUUSD; M1–D1; synthetic (labelled) or read-only cTrader |
 | Data quality report | Working | OHLC integrity, gaps, duplicates, staleness |
 | Indicators | Working | 9 indicator families |
 | EMA/RSI/ADX strategy | Working | `EmaTrendConfig`, deterministic, tested |

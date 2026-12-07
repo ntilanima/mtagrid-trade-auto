@@ -21,6 +21,8 @@ export default function Terminal({ meta, notify, refreshStatus }) {
   const [tickResult, setTickResult] = useState(null);
   const [symbol, setSymbol] = useState(meta?.default_symbol || 'EURUSD');
   const [timeframe, setTimeframe] = useState(meta?.default_timeframe || 'H1');
+  //: The server's list, so M1 appears here the moment the API supports it.
+  const timeframes = meta?.timeframes?.length ? meta.timeframes : ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1'];
 
   const account = useApi(() => endpoints.paperAccount(), []);
   const positions = useApi(() => endpoints.paperPositions(), []);
@@ -107,7 +109,7 @@ export default function Terminal({ meta, notify, refreshStatus }) {
               ))}
             </select>
             <select value={timeframe} onChange={(e) => setTimeframe(e.target.value)} className="bg-[#0B0D12] border border-[#252A3C] rounded-lg px-2 py-1 text-xs">
-              {['M15', 'M30', 'H1', 'H4', 'D1'].map((item) => (
+              {timeframes.map((item) => (
                 <option key={item} value={item}>{item}</option>
               ))}
             </select>

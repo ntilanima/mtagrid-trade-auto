@@ -74,6 +74,28 @@ EVENTS = (
     "mt5_account_refused",
     "mt5_sync_failure",
     "mt5_market_data_unavailable",
+    # --- changes and refusals an admin must hear about ------------------------
+    #: Every one of these is emitted where the change actually happens, so the
+    #: record and the message cannot disagree. None of them can place an order.
+    "settings_changed",
+    "settings_reset",
+    "config_rollback",
+    "account_registered",
+    "account_updated",
+    "account_retired",
+    "account_credentials_written",
+    "account_credentials_cleared",
+    "live_authorisation_granted",
+    "live_authorisation_requested",
+    "live_authorisation_revoked",
+    "kill_switch_released",
+    "quote_feed_started",
+    "quote_feed_stopped",
+    "deployment_secret_changed",
+    "mt5_transport_changed",
+    "auth_login_failed",
+    "auth_account_locked",
+    "backtest_completed",
 )
 
 
@@ -99,11 +121,24 @@ class Notifier:
         self.failures = 0
 
     @property
+    def chats(self) -> list[str]:
+        """Every chat this process delivers to, in order, without duplicates.
+
+        ``TELEGRAM_CHAT_ID`` is the operator channel. ``TELEGRAM_ADMIN_CHAT_ID``
+        is the admin's own phone: when it is set, every message goes there too,
+        because "the admin hears about changes" is a routing promise, not a second
+        event catalogue. An empty admin id leaves the single-channel behaviour
+        untouched.
+        """
+
+        primary = (self.config.telegram_chat_id or "").strip()
+        admin = (self.config.telegram_admin_chat_id or "").strip()
+        targets = [chat for chat in (primary, admin) if chat]
+        return list(dict.fromkeys(targets))
+
+    @property
     def enabled(self) -> bool:
-        return bool(
-            self.config.telegram_bot_token.get_secret_value()
-            and self.config.telegram_chat_id
-        )
+        return bool(self.config.telegram_bot_token.get_secret_value() and self.chats)
 
     def _rate_limited(self) -> bool:
         now = time.monotonic()
@@ -181,26 +216,36 @@ class Notifier:
             return False
 
         text = self.render(event, message, **fields)
-        try:
-            delivered = bool(self._sender(text, self.config.telegram_chat_id))
-        except Exception as exc:  # never propagate: notifications are optional
-            self.failures += 1
-            logger.warning(
-                "Notification delivery failed",
-                extra={
-                    "event": "notification_failed",
-                    "reason": type(exc).__name__,
-                },
-            )
-            self._mark(event_id, "failed", error=type(exc).__name__)
-            return False
-        if delivered:
-            self.sent += 1
+        delivered_any = False
+        failures: list[str] = []
+        for chat in self.chats:
+            try:
+                if self._sender(text, chat):
+                    delivered_any = True
+                    self.sent += 1
+                else:
+                    failures.append(chat)
+                    self.failures += 1
+            except Exception as exc:  # never propagate: notifications are optional
+                failures.append(f"{chat}:{type(exc).__name__}")
+                self.failures += 1
+                logger.warning(
+                    "Notification delivery failed",
+                    extra={
+                        "event": "notification_failed",
+                        "reason": type(exc).__name__,
+                    },
+                )
+        if delivered_any and not failures:
             self._mark(event_id, "delivered")
+        elif delivered_any:
+            #: One channel took it and another did not. Reporting "delivered"
+            #: hides a broken admin phone; reporting "failed" hides the operator
+            #: message that did arrive. The status names both.
+            self._mark(event_id, "partial", error=", ".join(failures))
         else:
-            self.failures += 1
-            self._mark(event_id, "failed", error="channel refused")
-        return delivered
+            self._mark(event_id, "failed", error=", ".join(failures) or "channel refused")
+        return delivered_any
 
     # --- durable history ----------------------------------------------
     @staticmethod
@@ -232,6 +277,12 @@ class Notifier:
             "enabled": self.enabled,
             "channel": "telegram" if self.enabled else "none",
             "monitoring_only": True,
+            #: Counts, not chat ids: enough to answer "is the admin's phone on the
+            #: list?" without putting a phone number in an API response.
+            "recipients": len(self.chats),
+            "admin_recipient_configured": bool(
+                (self.config.telegram_admin_chat_id or "").strip()
+            ),
             "sent": self.sent,
             "suppressed": self.suppressed,
             "failures": self.failures,

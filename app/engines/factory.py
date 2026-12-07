@@ -21,7 +21,12 @@ from app.engines.service import EngineService
 from app.engines.wiring import BROKER_MODES, EXECUTION_MODES, LEDGER_MODES, normalise_mode
 from app.engines.worker import EngineWorker
 
-__all__ = ["build_worker", "scoped_settings", "supported_symbol_map"]
+__all__ = [
+    "build_execution_adapter",
+    "build_worker",
+    "scoped_settings",
+    "supported_symbol_map",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -132,8 +137,16 @@ def _default_strategy() -> str:
     return DEFAULT_STRATEGY
 
 
-def _execution_adapter(account: dict[str, Any], credentials: dict[str, str], config: Settings):
-    """Build the per-account adapter, or refuse with the reason."""
+def build_execution_adapter(
+    account: dict[str, Any], credentials: dict[str, str], config: Settings
+):
+    """Build the per-account adapter, or refuse with the reason.
+
+    The public seam for "give this registered account an adapter".  The
+    execution console (:mod:`app.execution.account_sessions`) and an account's
+    supervised engine both call it, so the two can never disagree about which
+    gates a demo or a live account passes.
+    """
 
     broker = account["broker"]
     if broker == "mt5":
@@ -161,15 +174,37 @@ def _execution_adapter(account: dict[str, Any], credentials: dict[str, str], con
                     "this account has no recorded live authorisation",
                     code="LIVE_ACCOUNT_NOT_AUTHORISED",
                 )
+        if getattr(config, "ctrader_execution_simulated", True):
+            #: A simulated session has no socket to read the broker's symbol
+            #: table from, so nothing is "discovered" here: the simulator
+            #: answers with the symbols the deployment configured, exactly as
+            #: ``SimulatedCTraderExecutionBackend`` already does.  Reading the
+            #: live table stays the real session's job.
+            return build_account_execution_adapter(account, credentials, config=config)
         # The execution adapter needs the broker's symbol ids, and the session
-        # is the documented way to learn them for this account.
-        session = CTraderAccountSession(
-            credentials, environment=account["environment"], config=config
-        )
+        # is the documented way to learn them for this account.  A failure here
+        # is reported with a stable code: a protocol error escaping as its own
+        # class name told an operator nothing about which account could not be
+        # given a session.
+        from app.broker.errors import BrokerError, BrokerNotConfigured
+
         try:
-            symbol_map = session.symbol_ids()
-        finally:
-            session.close()
+            session = CTraderAccountSession(
+                credentials, environment=account["environment"], config=config
+            )
+            try:
+                symbol_map = session.symbol_ids()
+            finally:
+                session.close()
+        except BrokerError:
+            raise
+        except Exception as exc:
+            raise BrokerNotConfigured(
+                "this account's cTrader symbol table could not be read, so its "
+                f"adapter was not built ({type(exc).__name__}). Check the stored "
+                "credentials and token for this account.",
+                code="CTRADER_SYMBOL_DISCOVERY_FAILED",
+            ) from exc
         #: Only the instruments this platform models are handed over: a broker
         #: lists stocks and CFDs beside FX, and the adapter maps application
         #: symbols only. This is the fix for the engine-start failure where
@@ -191,6 +226,11 @@ def _execution_adapter(account: dict[str, Any], credentials: dict[str, str], con
             account, credentials, config=config, symbols=supported
         )
     raise ValueError(f"no execution adapter exists for {broker!r}")  # pragma: no cover
+
+
+#: The private name the worker and the factory tests already use; it is the same
+#: function, not a second implementation.
+_execution_adapter = build_execution_adapter
 
 
 def build_worker(engine: dict, account: dict, service: EngineService) -> EngineWorker:

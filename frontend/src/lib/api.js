@@ -272,7 +272,7 @@ export const endpoints = {
   paperTick: (symbol, timeframe) => api.post('/api/paper/tick', { symbol, timeframe, limit: 400 }),
   paperReset: () => api.post('/api/paper/reset'),
   autotrader: () => api.get('/api/autotrader'),
-  autotraderConnect: () => api.post('/api/autotrader/connect'),
+  autotraderConnect: (payload) => api.post('/api/autotrader/connect', payload || {}),
   autotraderCycle: (payload) => api.post('/api/autotrader/cycle', payload || {}),
   autotraderTicket: (payload) => api.post('/api/autotrader/ticket', payload),
   autotraderClose: (payload) => api.post('/api/autotrader/close', payload),
@@ -318,6 +318,9 @@ export const endpoints = {
   // --- deployment-wide MT5 transport (admin only; restart required) ------
   mt5Transport: () => api.get('/api/deployment/mt5-transport'),
   setMt5Transport: (payload) => api.post('/api/deployment/mt5-transport', payload),
+  //: Admin-only. Read answers presence + fingerprint; write never echoes a value.
+  deploymentSecrets: () => api.get('/api/deployment/secrets'),
+  setDeploymentSecret: (payload) => api.post('/api/deployment/secrets', payload),
   testNotification: () => api.post('/api/settings/notifications/test'),
   testBroker: (broker) => api.post(`/api/settings/brokers/${broker}/test`),
 
@@ -326,6 +329,8 @@ export const endpoints = {
   telegramSave: (payload) => api.put('/api/telegram', payload),
   telegramReset: () => api.del('/api/telegram'),
   telegramTest: () => api.post('/api/telegram/test'),
+  //: Chats that have messaged the bot — read-only, used to fill the chat id.
+  telegramChats: () => api.get('/api/telegram/chats'),
 
   // --- account registry --------------------------------------------------
   accounts: () => api.get('/api/accounts'),

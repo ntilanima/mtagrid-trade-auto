@@ -115,6 +115,26 @@ This file describes *what must always remain true*.
 4. Adding an account is a data operation (API/UI), never a code change.
 5. Account entities carry an owner scope. Cross-scope access returns "not
    found", never a partial payload.
+6. **Every account must be registered.** *(AM-4)* A broker session may be
+   opened **only** for a `trading_accounts` row, with that row's own encrypted
+   credentials. The deployment environment is configuration, not an account: a
+   cTrader account id, an access token or an MT5 login in `.env` never
+   identifies the account a console or an engine trades. Consequences:
+   * the Automated Trading console and the engine default adapters resolve
+     their adapters through `app.execution.account_sessions`, which refuses with
+     `ACCOUNT_NOT_REGISTERED` when no eligible account exists and
+     `ACCOUNT_AMBIGUOUS` when several do and the caller named none — it never
+     picks one;
+   * a retired (`deleted`) row, a disabled account, a `paper`/`disabled`
+     execution mode and an account without stored credentials are reported as
+     not executable, by name, rather than silently swapped for a session built
+     from the environment;
+   * every session reports *which* registered account it holds
+     (`account_sources`), so money on screen always has a row behind it.
+   This forbids an adapter source; it does not grant an authorisation. The
+   conjunction (1.1), the production gate (1.4), the per-account live
+   authorisation (condition 8), the risk gate, the kill switch and the ledger
+   still decide at submission time.
 
 ## Article 3 — Configuration is data, not source code
 
@@ -134,6 +154,30 @@ This file describes *what must always remain true*.
 6. Hot reload is used where safe (strategy, risk, symbols, schedules). Changes
    that need a new connection or process say so ("restart required",
    "reconnect required") instead of pretending they applied.
+
+7. **(AM-3) One browser-writable exception exists, and it is narrow.** An admin
+   may rotate the deployment's *infrastructure* secrets — the notification and
+   verification bot token, the chat ids, the cTrader OAuth id and tokens — from
+   the console (`POST /api/deployment/secrets` →
+   `app/deployment/env_secrets.py`). It is safe because it inherits every rule
+   above instead of replacing one:
+
+   * the values are **write-only**: no endpoint returns one, only a SHA-256
+     fingerprint and a last-four hint;
+   * the key set is an **allowlist**; a key outside it is refused with a reason,
+     never appended;
+   * the keys that decide whether real money can move (conditions 1–7 of
+     Article 1) and the bootstrap roots that would let a session mint its own
+     authority (`API_KEY`, `AUTH_JWT_SECRET`, `CREDENTIAL_ENCRYPTION_KEY`,
+     `DATABASE_URL`) are refused **by name**, and a test asserts the file is
+     unchanged after every attempt;
+   * the write is the same atomic, timestamped-backup writer the CLI uses, it is
+     audited with actor and fingerprints, it announces itself and the answer says
+     `restart_required` — because a process setting cannot change underneath
+     itself.
+
+   This does not weaken 3.3: nothing added here can arm execution, and the
+   conjunction still decides every order.
 
 ## Article 4 — Honesty about integrations
 
@@ -197,6 +241,7 @@ This file describes *what must always remain true*.
 | Durable kill switch | `app/execution/control.py` | `tests/test_execution_control.py` |
 | Credential encryption | `app/credentials/cipher.py` | `tests/test_credentials.py` |
 | Account isolation | `app/accounts/service.py` | `tests/test_accounts.py` |
+| Every account must be registered: no session from the environment | `app/execution/account_sessions.py`, `app/execution/engine.py:build_adapters`, `app/api/routes_autotrader.py` | `tests/test_account_sessions.py`, `tests/test_autotrader_api.py` |
 | Configuration precedence | `app/config_registry/service.py` | `tests/test_config_registry.py` |
 | Per-account live authorisation | `app/accounts/service.py` | `tests/test_accounts.py` |
 | Migrations on both engines | `migrations/versions/*` | `tests/test_migrations.py`, `scripts/verify_postgres.py` |
@@ -347,4 +392,61 @@ adapter, and that a forged configuration still fails closed.
 on two hosts (`LIVE_TRADING_ENABLED` … on Ubuntu, `MT5_BRIDGE_ALLOW_LIVE` on
 Windows) before an MT5 live order can exist. That is deliberate: it is the
 residual risk that a single compromised host cannot spend money on its own.
+
+### AM-4 — Every account must be registered (2026-12-07)
+
+**Reason.** The Automated Trading console showed a funded cTrader demo account
+(balance `997.86`, masked `****6696`) that the operator had never added: the
+connect flow built `CTraderExecutionAdapter(settings)` straight from
+`CTRADER_ACCOUNT_ID` / `CTRADER_ACCESS_TOKEN` in `.env`, and
+`app/execution/engine.py:build_adapters` did the same for both brokers. The
+registry row for that account had been retired days earlier, so the panel was
+holding a session and displaying money for an account the registry said no
+longer existed. Article 2.4 ("adding an account is a data operation") and
+Article 4.3 ("a connection test is not execution authorisation") were both
+satisfied on paper while the console did the opposite in practice.
+
+**What changed (diff).**
+
+1. Article 2.6 added: a session may exist only for a registry row, with that
+   row's credentials; the environment never supplies account identity.
+2. `app/execution/account_sessions.py` (new): `resolve()`, `executability()`,
+   `registry_report()`, `build_registered_adapters()` — one implementation of
+   *whose* adapter is built, with stable refusal codes
+   (`ACCOUNT_NOT_REGISTERED`, `ACCOUNT_NOT_EXECUTABLE`, `ACCOUNT_AMBIGUOUS`,
+   `ACCOUNT_BROKER_MISMATCH`, `ACCOUNT_REGISTRY_UNAVAILABLE`).
+3. `app/engines/factory.py`: the per-account gate is now the public
+   `build_execution_adapter` (`_execution_adapter` remains as the same-object
+   alias the worker and its tests use), so the console and a supervised engine
+   cannot diverge. A simulated cTrader session no longer opens a socket to
+   "discover" symbols it already knows.
+4. `app/execution/engine.py:build_adapters` builds from the registry.
+5. `app/api/routes_autotrader.py`: `connect` accepts an optional `account_id`,
+   refuses with the registry's code instead of `BROKER_NOT_CONFIGURED`,
+   `/brokers/health` reports `no_registered_account` rather than probing a
+   phantom account, and `GET /api/autotrader` gained `registration` and
+   `account_sources`. `controls.connect` is withdrawn when no eligible account
+   exists, and `control_reasons.connect` says so.
+6. Console: an account picker for Connect, an *Account registry* card, and the
+   registered account named on each broker balance.
+7. Enforcement map: one row added.
+
+**What did not change.** The ten-condition conjunction, the production gate, the
+per-account live authorisation, the risk gate, idempotency, the durable kill
+switch, credential encryption, the absence of an HTTP order route and of any
+funding capability, and the rule that simulated money is labelled.
+
+**Tests that must still hold.** `tests/test_engine_factory.py` (the adapter gate
+for demo and live), `tests/test_execution.py` (idempotency),
+`tests/test_live_enablement.py` (the conjunction), `tests/test_safety.py`, and
+the whole suite. New coverage: `tests/test_account_sessions.py` (resolution,
+refusal codes, ambiguity, the panel report) and seven cases in
+`tests/test_autotrader_api.py` asserting that a deployment with no registered
+account cannot connect, that the session names the account it holds, and that a
+`CTRADER_ACCOUNT_ID` in `.env` is warned about and never traded.
+
+**Residual risk accepted.** An operator who wants a demo session must now
+register the account first — one extra step, and the reason the panel can no
+longer show an account that does not exist.
+
 

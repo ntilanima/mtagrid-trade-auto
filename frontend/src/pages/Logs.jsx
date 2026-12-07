@@ -11,7 +11,7 @@
  */
 import { useEffect, useMemo, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
-import { Badge, Button, Callout, Card, ErrorNote, Loading, SectionHeader, inputClass } from '../components/ui.jsx';
+import { Badge, Button, Callout, Card, Drawer, ErrorNote, Loading, SectionHeader, inputClass } from '../components/ui.jsx';
 import { endpoints } from '../lib/api.js';
 import { useApi } from '../lib/hooks.js';
 import { getEntries, subscribe } from '../lib/sessionLog.js';
@@ -42,6 +42,10 @@ export default function Logs() {
   const [tab, setTab] = useState('activity');
   const [entries, setEntries] = useState(getEntries());
   const [search, setSearch] = useState('');
+  //: The full record behind a row. Both lists below have to fit a wide table into a
+  //: narrow row, so the row carries the summary and this carries the rest — every
+  //: field the server sent, including the ones the table has no column for.
+  const [detail, setDetail] = useState(null);
 
   useEffect(() => subscribe(() => setEntries(getEntries())), []);
 
@@ -164,26 +168,36 @@ export default function Logs() {
           {activity.loading && !activity.data ? <Loading label="Reading the lifecycle log…" /> : null}
           <ul className="divide-y divide-[#181C28]">
             {lifecycle.map((row) => (
-              <li key={row.id} className="py-2 flex flex-col sm:flex-row sm:items-baseline gap-1 sm:gap-2">
-                <span className="text-[10px] font-mono text-muted shrink-0 sm:w-[9.5rem]">
-                  {timestamp(row.created_at)}
-                </span>
-                <Badge variant={OUTCOME_TONE[row.outcome] || 'neutral'} className="shrink-0">
-                  {String(row.outcome || 'info').toUpperCase()}
-                </Badge>
-                <span className="text-[11px] font-mono text-zinc-400 shrink-0">
-                  {row.stage} · {row.broker || '—'}
-                </span>
-                <span className="text-[11px] text-zinc-300 min-w-0 break-words flex-1">
-                  {row.code ? <span className="font-mono text-zinc-400">{row.code} · </span> : null}
-                  {row.message || '—'}
-                </span>
+              <li key={row.id}>
+                <button
+                  type="button"
+                  onClick={() => setDetail({ kind: 'activity', row })}
+                  className="w-full text-left py-2 flex flex-col sm:flex-row sm:items-baseline gap-1 sm:gap-2 hover:bg-[#131620] rounded-md px-1"
+                  aria-label={`Open lifecycle event ${row.event || row.stage} in full`}
+                >
+                  <span className="text-[10px] font-mono text-muted shrink-0 sm:w-[9.5rem]">
+                    {timestamp(row.created_at)}
+                  </span>
+                  <Badge variant={OUTCOME_TONE[row.outcome] || 'neutral'} className="shrink-0">
+                    {String(row.outcome || 'info').toUpperCase()}
+                  </Badge>
+                  <span className="text-[11px] font-mono text-zinc-400 shrink-0">
+                    {row.stage} · {row.broker || '—'}
+                  </span>
+                  <span className="text-[11px] text-zinc-300 min-w-0 break-words flex-1">
+                    {row.code ? <span className="font-mono text-zinc-400">{row.code} · </span> : null}
+                    {row.message || '—'}
+                  </span>
+                </button>
               </li>
             ))}
             {!lifecycle.length && activity.data ? (
               <li className="py-8 text-center text-xs text-muted">No lifecycle event recorded yet.</li>
             ) : null}
           </ul>
+          {lifecycle.length ? (
+            <p className="text-[10px] text-muted">Select a row for every field the server recorded.</p>
+          ) : null}
         </Card>
       ) : null}
 
@@ -198,21 +212,28 @@ export default function Logs() {
             {changes.map((entry) => {
               const diff = describeChange(entry);
               return (
-                <li key={entry.id} className="py-2 space-y-1">
-                  <div className="flex flex-wrap items-baseline gap-2">
-                    <span className="text-[10px] font-mono text-muted shrink-0 sm:w-[9.5rem]">
-                      {timestamp(entry.created_at)}
-                    </span>
-                    <Badge variant={entry.validation === 'ok' ? 'success' : 'danger'}>{entry.validation}</Badge>
-                    <span className="text-[11px] font-mono text-zinc-200">{entry.setting}</span>
-                    <span className="text-[10px] text-muted font-mono">
-                      {entry.actor} · {entry.source}
-                      {entry.detail ? ` · ${entry.detail}` : ''}
-                    </span>
-                  </div>
-                  <div className="text-[11px] font-mono text-zinc-400 pl-0 sm:pl-[9.5rem] break-words">
-                    {diff.length ? diff.join(' · ') : 'no field differs — the request was a no-op or was rejected'}
-                  </div>
+                <li key={entry.id}>
+                  <button
+                    type="button"
+                    onClick={() => setDetail({ kind: 'audit', row: entry })}
+                    className="w-full text-left py-2 space-y-1 hover:bg-[#131620] rounded-md px-1"
+                    aria-label={`Open the audit record for ${entry.setting} in full`}
+                  >
+                    <div className="flex flex-wrap items-baseline gap-2">
+                      <span className="text-[10px] font-mono text-muted shrink-0 sm:w-[9.5rem]">
+                        {timestamp(entry.created_at)}
+                      </span>
+                      <Badge variant={entry.validation === 'ok' ? 'success' : 'danger'}>{entry.validation}</Badge>
+                      <span className="text-[11px] font-mono text-zinc-200">{entry.setting}</span>
+                      <span className="text-[10px] text-muted font-mono">
+                        {entry.actor} · {entry.source}
+                        {entry.detail ? ` · ${entry.detail}` : ''}
+                      </span>
+                    </div>
+                    <div className="text-[11px] font-mono text-zinc-400 pl-0 sm:pl-[9.5rem] break-words">
+                      {diff.length ? diff.join(' · ') : 'no field differs — the request was a no-op or was rejected'}
+                    </div>
+                  </button>
                 </li>
               );
             })}
@@ -241,6 +262,117 @@ export default function Logs() {
             ) : null}
           </ul>
         </Card>
+      ) : null}
+
+      {detail ? (
+        <Drawer
+          open
+          title={detail.kind === 'activity' ? String(detail.row.event || detail.row.stage || 'Event') : detail.row.setting}
+          subtitle={timestamp(detail.row.created_at)}
+          badge={
+            <Badge
+              variant={
+                detail.kind === 'activity'
+                  ? OUTCOME_TONE[detail.row.outcome] || 'neutral'
+                  : detail.row.validation === 'ok'
+                    ? 'success'
+                    : 'danger'
+              }
+            >
+              {detail.kind === 'activity'
+                ? String(detail.row.outcome || 'info').toUpperCase()
+                : detail.row.validation}
+            </Badge>
+          }
+          onClose={() => setDetail(null)}
+          footer={
+            <Button variant="ghost" onClick={() => setDetail(null)}>
+              Close
+            </Button>
+          }
+        >
+          {detail.kind === 'activity' ? (
+            <>
+              <dl className="grid grid-cols-2 gap-x-4 gap-y-1.5 font-mono text-[11px]">
+                {[
+                  ['Stage', detail.row.stage],
+                  ['Outcome', detail.row.outcome],
+                  ['Code', detail.row.code],
+                  ['Broker', detail.row.broker],
+                  ['Symbol', detail.row.symbol],
+                  ['Side', detail.row.side],
+                  ['Attempt', detail.row.attempt],
+                  ['Order', detail.row.client_order_id],
+                  ['Account', detail.row.account_id],
+                  ['Engine', detail.row.engine_id],
+                ].map(([label, value]) => (
+                  <div key={label} className="flex items-baseline justify-between gap-2 border-b border-[#181C28] py-1">
+                    <dt className="text-muted">{label}</dt>
+                    <dd className="text-zinc-200 text-right break-all">{value ?? '—'}</dd>
+                  </div>
+                ))}
+              </dl>
+              <p className="text-[11px] text-zinc-300">{detail.row.message || '—'}</p>
+              <div className="space-y-1">
+                <div className="text-[11px] uppercase tracking-wider text-zinc-400">Recorded fields</div>
+                <pre className="p-2 rounded-lg bg-[#0B0D12] border border-[#1E2230] text-[10px] leading-relaxed overflow-x-auto text-zinc-400">
+                  {JSON.stringify(detail.row, null, 2)}
+                </pre>
+                <p className="text-[10px] text-muted">
+                  Append-only: this is what the engine wrote. The console cannot edit or delete an entry.
+                </p>
+              </div>
+            </>
+          ) : (
+            <>
+              <dl className="grid grid-cols-2 gap-x-4 gap-y-1.5 font-mono text-[11px]">
+                {[
+                  ['Setting', detail.row.setting],
+                  ['Actor', detail.row.actor],
+                  ['Source', detail.row.source],
+                  ['Validation', detail.row.validation],
+                  ['Detail', detail.row.detail],
+                  ['Recorded', timestamp(detail.row.created_at)],
+                ].map(([label, value]) => (
+                  <div key={label} className="flex items-baseline justify-between gap-2 border-b border-[#181C28] py-1">
+                    <dt className="text-muted">{label}</dt>
+                    <dd className="text-zinc-200 text-right break-words">{value ?? '—'}</dd>
+                  </div>
+                ))}
+              </dl>
+              <div className="space-y-1">
+                <div className="text-[11px] uppercase tracking-wider text-zinc-400">What changed</div>
+                {describeChange(detail.row).length ? (
+                  <ul className="list-disc list-inside font-mono text-[11px] text-zinc-300 space-y-0.5">
+                    {describeChange(detail.row).map((line) => (
+                      <li key={line}>{line}</li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="text-[11px] text-muted">
+                    No field differs — the request was a no-op or was rejected.
+                  </p>
+                )}
+              </div>
+              <div className="grid grid-cols-1 gap-2">
+                {[
+                  ['Before', detail.row.old_value],
+                  ['After', detail.row.new_value],
+                ].map(([label, value]) => (
+                  <div key={label} className="space-y-1">
+                    <div className="text-[11px] uppercase tracking-wider text-zinc-400">{label}</div>
+                    <pre className="p-2 rounded-lg bg-[#0B0D12] border border-[#1E2230] text-[10px] leading-relaxed overflow-x-auto text-zinc-400">
+                      {JSON.stringify(value ?? {}, null, 2)}
+                    </pre>
+                  </div>
+                ))}
+              </div>
+              <p className="text-[10px] text-muted">
+                Values are redacted by field name before they reach this page, so a secret can never appear here.
+              </p>
+            </>
+          )}
+        </Drawer>
       ) : null}
     </div>
   );

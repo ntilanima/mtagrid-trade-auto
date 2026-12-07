@@ -25,6 +25,11 @@ class EngineRuntime:
         self.engine: ExecutionEngine | None = None
         self.store = DatabaseExecutionStore()
         self.connected_at: datetime | None = None
+        #: Which *registered* account each connected adapter belongs to
+        #: (``app.execution.account_sessions.RegistrySession.describe``). A
+        #: session is never anonymous: the console can point at the registry
+        #: row whose money it is holding.
+        self.account_sources: dict[str, dict] = {}
 
 
 RUNTIME = EngineRuntime()
@@ -37,8 +42,10 @@ def reset_runtime() -> None:
         engine = RUNTIME.engine
         RUNTIME.engine = None
         RUNTIME.connected_at = None
+        RUNTIME.account_sources = {}
     if engine is not None:
         engine.disconnect_all()
+
 
 
 def engine_state() -> dict[str, Any]:

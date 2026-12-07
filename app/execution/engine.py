@@ -103,23 +103,26 @@ _IDEMPOTENT_CODES = frozenset(
 
 
 def build_adapters(config: Settings | None = None) -> dict[str, BrokerAdapter]:
-    """Create the adapters the configured routing needs.
+    """Create the adapters the configured routing needs — from the registry.
 
-    The import of the cTrader execution adapter is local so that a research
-    process that never trades never imports the order path.
+    A deployment's ``.env`` is not an account.  This used to build
+    ``MT5Adapter(config)`` / ``CTraderExecutionAdapter(config)`` straight from
+    the environment, so an engine (and the console) could hold a session for an
+    account that no ``trading_accounts`` row described.  Now each routed broker
+    must resolve to a registered account with its own credentials
+    (:func:`app.execution.account_sessions.resolve`), and a broker with none is
+    simply absent from the mapping — the caller reports the refusal instead of
+    trading something the operator never registered.
+
+    The import is local so that a research process that never trades never
+    imports the order path.
     """
 
-    cfg = config or settings
-    adapters: dict[str, BrokerAdapter] = {}
-    if cfg.broker_routing in ("mt5_only", "hybrid"):
-        from app.broker.mt5 import MT5Adapter
+    from app.execution.account_sessions import build_registered_adapters
 
-        adapters["mt5"] = MT5Adapter(cfg)
-    if cfg.broker_routing in ("ctrader_only", "hybrid"):
-        from app.broker.ctrader_execution import CTraderExecutionAdapter
-
-        adapters["ctrader"] = CTraderExecutionAdapter(cfg)
+    adapters, _provenance = build_registered_adapters(config or settings)
     return adapters
+
 
 
 def _side(direction: str) -> OrderSide:

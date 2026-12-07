@@ -8,7 +8,7 @@
  * and account-verification channel only.
  */
 import { useEffect, useState } from 'react';
-import { MessageCircle, RefreshCw, Send, ShieldCheck, Trash2 } from 'lucide-react';
+import { MessageCircle, RefreshCw, Search, Send, ShieldCheck, Trash2 } from 'lucide-react';
 import { Badge, Button, Callout, Card, ErrorNote, Field, inputClass, Loading, StatTile } from '../../components/ui.jsx';
 import { endpoints } from '../../lib/api.js';
 import { useApi } from '../../lib/hooks.js';
@@ -23,6 +23,8 @@ export default function TelegramPanel({ notify }) {
   const [verificationEnabled, setVerificationEnabled] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [detecting, setDetecting] = useState(false);
+  const [foundChats, setFoundChats] = useState([]);
   const [testResult, setTestResult] = useState(null);
   const [error, setError] = useState(null);
 
@@ -37,11 +39,14 @@ export default function TelegramPanel({ notify }) {
   const save = async () => {
     setSaving(true);
     setError(null);
-    //: Only send a token the operator actually typed: an empty box means "keep
-    //: the stored token", not "erase it". Erasing is the explicit Clear button.
-    const payload = { chat_id: chatId.trim(), verification_enabled: verificationEnabled };
+    //: Only send a field the operator actually changed. An empty *token* box means
+    //: "keep the stored token"; for the chat id the same rule has to hold, or a
+    //: save that only changed the verification toggle silently erases the chat and
+    //: every later test answers "not configured". Erasing is the Clear button.
+    const payload = { verification_enabled: verificationEnabled };
     if (botToken.trim()) payload.bot_token = botToken.trim();
     if (verificationToken.trim()) payload.verification_token = verificationToken.trim();
+    if (chatId.trim() !== (data?.chat_id || '')) payload.chat_id = chatId.trim();
     try {
       await endpoints.telegramSave(payload);
       setBotToken('');
@@ -56,6 +61,33 @@ export default function TelegramPanel({ notify }) {
     }
   };
 
+  /**
+   * Ask Telegram which chats have actually messaged this bot.
+   *
+   * A bot cannot open a conversation: until the operator presses **Start** in the
+   * bot, `sendMessage` answers `chat not found`, which is indistinguishable from a
+   * typo in the id. This reads the ids Telegram already knows, so the number is
+   * copied rather than guessed.
+   */
+  const detectChat = async () => {
+    setDetecting(true);
+    setError(null);
+    setFoundChats([]);
+    try {
+      const result = await endpoints.telegramChats();
+      setFoundChats(result.chats || []);
+      if (result.chats?.length === 1) setChatId(result.chats[0].id);
+      if (!result.chats?.length) {
+        notify(result.message || 'No chat has messaged the bot yet — press Start in it first', 'warning');
+      }
+    } catch (err) {
+      setError(err);
+      notify(err.message || 'Could not read the bot’s chats', 'error');
+    } finally {
+      setDetecting(false);
+    }
+  };
+
   const sendTest = async () => {
     setTesting(true);
     setError(null);
@@ -63,7 +95,9 @@ export default function TelegramPanel({ notify }) {
       const result = await endpoints.telegramTest();
       setTestResult(result);
       notify(
-        result.delivered ? 'Test message delivered' : `Test not delivered: ${result.code}`,
+        result.delivered
+          ? 'Test message delivered'
+          : `Not delivered: ${result.message || result.code}`,
         result.delivered ? 'info' : 'warning'
       );
     } catch (err) {
@@ -131,15 +165,47 @@ export default function TelegramPanel({ notify }) {
           />
         </Field>
 
-        <Field label="Notification chat id" hint="Numeric id the message bot sends to. Press Start on the message bot first; read the id with @userinfobot.">
+        <Field
+          label="Notification chat id"
+          hint="Numeric id this bot may message. A bot cannot start a conversation: press Start in @mtaagridautobot from the phone that should receive alerts, then use Detect chat id — Telegram's own answer beats a guessed number."
+        >
           <input
             className={inputClass}
             inputMode="numeric"
             value={chatId}
             onChange={(event) => setChatId(event.target.value)}
-            placeholder="123456789"
+            placeholder="123456789, or -100… for a group"
           />
         </Field>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button variant="secondary" onClick={detectChat} disabled={detecting}>
+            <Search className="w-3.5 h-3.5" /> {detecting ? 'Asking Telegram…' : 'Detect chat id'}
+          </Button>
+          {foundChats.length ? (
+            <span className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted">
+              found:
+              {foundChats.map((chat) => (
+                <button
+                  key={`${chat.id}-${chat.type}`}
+                  type="button"
+                  onClick={() => setChatId(String(chat.id))}
+                  className="px-1.5 py-0.5 rounded border border-[#2A2F42] bg-[#12151E] font-mono text-[11px] text-zinc-200 hover:border-violet-500/60"
+                  title={`${chat.type}${chat.name ? ` · ${chat.name}` : ''}`}
+                >
+                  {chat.id}
+                </button>
+              ))}
+            </span>
+          ) : null}
+        </div>
+        {!foundChats.length && !detecting ? (
+          <p className="text-[11px] text-muted">
+            Nothing found means the bot has <span className="text-zinc-300">never been started</span>:
+            open @mtaagridautobot, press <span className="font-mono">Start</span> (or send{' '}
+            <span className="font-mono">/start</span>), then press Detect again. Telegram answers a
+            bot that messages first with <span className="font-mono">chat not found</span>.
+          </p>
+        ) : null}
 
         <Field label="Auth bot token" hint="The bot that sends account verification codes. Optional; leave blank to reuse the message bot.">
           <input
@@ -192,6 +258,16 @@ export default function TelegramPanel({ notify }) {
             className={`p-2.5 rounded border text-[11px] font-mono ${testResult.delivered ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200' : 'border-amber-500/30 bg-amber-500/10 text-amber-200'}`}
           >
             delivered {String(testResult.delivered)} · code {testResult.code || '—'} · orders sent {testResult.orders_sent}
+            {testResult.message ? (
+              <span className="block mt-1 font-sans text-[11px] opacity-90">
+                Telegram says: {testResult.message}
+              </span>
+            ) : null}
+            {testResult.hint ? (
+              <span className="block mt-1 font-sans text-[11px] font-medium">
+                Fix: {testResult.hint}
+              </span>
+            ) : null}
           </div>
         ) : null}
 

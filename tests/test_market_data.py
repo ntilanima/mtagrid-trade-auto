@@ -39,6 +39,25 @@ def test_synthetic_covers_every_symbol_and_timeframe():
             assert validate_ohlc(frame) == []
 
 
+def test_one_minute_frames_are_bounded_and_reproducible():
+    """M1 is generated over a bounded recent window, not from the 2024 anchor.
+
+    A 1-minute series from the anchor is over a million bars; materialising it on
+    every request would be a megabyte-scale allocation for history nobody keeps.
+    The bound is why a one-minute bar is stable per (end, limit) window rather
+    than per bar, and both halves of that trade are pinned here.
+    """
+
+    frame = generate_synthetic_candles("XAUUSD", "M1", 300, end=END)
+    assert len(frame) == 300
+    assert validate_ohlc(frame) == []
+    assert frame["source"].unique().tolist() == ["synthetic"]
+    # Gold, not a yen pair: two decimals at a plausible metal price.
+    assert frame["close"].between(1_000, 10_000).all()
+    again = generate_synthetic_candles("XAUUSD", "M1", 300, end=END)
+    pd.testing.assert_frame_equal(frame, again)
+
+
 def test_synthetic_candles_follow_the_fx_week():
     """No bars outside the FX session, and no phantom gaps because of it."""
 

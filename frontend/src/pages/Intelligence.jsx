@@ -18,6 +18,7 @@ import MarketVerdict from '../components/MarketVerdict.jsx';
 import { Badge, Button, Callout, Card, ErrorNote, Field, Loading, SectionHeader, StatTile, inputClass } from '../components/ui.jsx';
 import { endpoints } from '../lib/api.js';
 import { useApi } from '../lib/hooks.js';
+import { instrumentOf } from '../lib/instruments.js';
 import { pct, price, relativeAge, timestamp, titleCase } from '../lib/format.js';
 
 const WINDOW_OPTIONS = [40, 80, 120, 200];
@@ -173,7 +174,9 @@ export default function Intelligence({ meta, notify, navigate, focus }) {
   const freshness = dataset?.freshness || {};
   const levels = dataset?.levels || {};
   const warnings = dataset?.warnings || [];
-  const digits = symbol.includes('JPY') ? 3 : 5;
+  //: Decimals from the instrument table the server publishes: gold is two
+  //: decimals, so a "contains JPY" test would print 5 and misprice the axis.
+  const digits = instrumentOf(meta, symbol).digits;
 
   const badge = provenanceBadge(provenance);
   //: An account read proves the session answered, not that the deployment's

@@ -13,7 +13,7 @@ incremental updates and reproducible backtests possible.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pandas as pd
@@ -36,6 +36,9 @@ _BASE_PRICE = {
     "AUDUSD": 0.6600,
     "USDCAD": 1.3600,
     "NZDUSD": 0.6100,
+    #: Gold. Synthetic like every other row here, and labelled as such: the value
+    #: is a plausible level, not a quote from anyone.
+    "XAUUSD": 3950.00,
 }
 
 # Per-hour volatility as a fraction of price.
@@ -47,9 +50,18 @@ _HOURLY_VOL = {
     "AUDUSD": 0.00065,
     "USDCAD": 0.00055,
     "NZDUSD": 0.00070,
+    "XAUUSD": 0.00180,
 }
 
 _CRYPTO_STYLE_VOL_MULTIPLIER = 1.0
+
+#: Bars a sub-five-minute frame may generate. A 1-minute series from the 2024
+#: anchor would be over a million bars — a megabyte-scale allocation on every
+#: request for history nobody asked to keep — so those frames start from a
+#: bounded recent window instead. Five-minute and slower series are unchanged,
+#: so their values still depend only on the anchor and a bar keeps the same price
+#: forever. A one-minute bar is instead stable for a given (end, limit) window.
+_MAX_FAST_BARS = 6000
 
 
 def _timeline(timeframe: str, end: datetime) -> pd.DatetimeIndex:
@@ -61,7 +73,11 @@ def _timeline(timeframe: str, end: datetime) -> pd.DatetimeIndex:
         total = end.hour * 60 + end.minute
         floored = total - (total % minutes)
         end = end.replace(hour=floored // 60, minute=floored % 60)
-    index = pd.date_range(ANCHOR, end, freq=f"{minutes}min", tz="UTC", inclusive="left")
+    start = ANCHOR
+    if minutes < 5:
+        start = max(ANCHOR, end - timedelta(minutes=minutes * _MAX_FAST_BARS))
+        start = start.replace(second=0, microsecond=0)
+    index = pd.date_range(start, end, freq=f"{minutes}min", tz="UTC", inclusive="left")
     #: The same FX-week window the quality report uses: bars exist from Sunday
     #: evening to Friday evening and nowhere else. A plain weekday filter would
     #: invent Friday-night bars and omit the Sunday open, which then showed up

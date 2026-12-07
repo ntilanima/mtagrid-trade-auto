@@ -172,4 +172,19 @@ def rollback_revision(
                 "message": "that revision belongs to a different scope or section",
             },
         )
+    #: A rollback writes a new revision; it rewrites nothing. The admin hears it
+    #: because a silent revert of a risk or routing value is exactly the change
+    #: nobody expects to find by reading the audit log later.
+    try:
+        from app.observability.notifications import notify_async
+
+        notify_async(
+            "config_rollback",
+            f"{section} rolled back to revision {revision_id} by {_actor(request)}",
+            scope=f"{scope_type}:{scope_id}",
+            section=section,
+            revision=revision_id,
+        )
+    except Exception:  # noqa: BLE001 - observability must not fail the rollback
+        pass
     return result

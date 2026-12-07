@@ -19,8 +19,12 @@ from __future__ import annotations
 
 import pytest
 
+from app.accounts import AccountService
 from app.api import routes_autotrader
+from app.broker.ctrader_execution import CTraderExecutionAdapter
+from app.broker.mt5 import MT5Adapter
 from app.config import settings
+from app.engines import factory
 from app.safety import FORBIDDEN_REQUEST_PATTERN
 
 PANEL_PATHS = (
@@ -33,6 +37,71 @@ PANEL_PATHS = (
     "/api/autotrader/reconcile",
     "/api/autotrader/cycle",
 )
+
+#: Obviously-fake credentials.  They are stored encrypted and never returned;
+#: what matters here is that a session needs *a registered account with stored
+#: credentials*, not a token in the deployment environment.
+CREDS = {
+    "login": "1000001",
+    "password": "not-a-real-password",
+    "server": "demo-server",
+}
+
+CTRADER_CREDS = {
+    "access_token": "not-a-real-token",
+    "refresh_token": "not-a-real-refresh",
+    "account_id": "99000123",
+    "client_id": "not-a-real-client",
+    "client_secret": "not-a-real-secret",
+}
+
+
+def _register_demo_account(
+    broker: str = "mt5",
+    *,
+    name: str | None = None,
+    execution_mode: str = "demo",
+    environment: str = "demo",
+    credentials: dict | None = None,
+) -> dict:
+    """Register a demo account the way the console does — through the service."""
+
+    service = AccountService()
+    account = service.create_account(
+        {
+            "name": name or f"TEST {broker.upper()} {environment.upper()}",
+            "broker": broker,
+            "environment": environment,
+            "execution_mode": execution_mode,
+            "currency": "USD",
+            "symbols": ["EURUSD"],
+            "timeframes": ["H1"],
+            "account_number": "1000001" if broker == "mt5" else "99000123",
+        },
+        actor="tests",
+    )
+    service.set_credentials(
+        account["id"],
+        credentials or (CREDS if broker == "mt5" else CTRADER_CREDS),
+        actor="tests",
+    )
+    return account
+
+
+def _stub_adapter_build(monkeypatch) -> None:
+    """Build the simulator the suite already knows, for the registered account.
+
+    The registry gate is what these tests exercise — *whose* adapter is built.
+    A simulated adapter keeps the rest of the panel's contract (balances,
+    positions, cycles) unchanged and touches no network.
+    """
+
+    def build(account, credentials, config):
+        if account["broker"] == "mt5":
+            return MT5Adapter(config)
+        return CTraderExecutionAdapter(config)
+
+    monkeypatch.setattr(factory, "build_execution_adapter", build)
 
 
 @pytest.fixture(autouse=True)
@@ -48,6 +117,11 @@ def enabled(monkeypatch):
     monkeypatch.setattr(settings, "execution_environment", "demo")
     monkeypatch.setattr(settings, "broker_routing", "mt5_only")
     monkeypatch.setattr(settings, "mt5_simulated", True)
+    #: Every account must be registered: an armed layer with an empty registry
+    #: offers no Connect at all, so the fixture registers the demo account the
+    #: panel is allowed to trade and stubs the adapter for it.
+    _register_demo_account("mt5")
+    _stub_adapter_build(monkeypatch)
     yield
 
 
@@ -240,8 +314,12 @@ def test_a_live_phrase_is_still_required_for_live_mode(client, monkeypatch):
     status = client.get("/api/autotrader").json()
     assert status["authorisation"]["live_allowed"] is True
     assert status["mode"] == "live"
-    # Even in live mode the adapters stay demo-gated.
-    assert client.post("/api/autotrader/connect").status_code in (200, 503)
+    # Even in live mode a session needs a registered account: with an empty
+    # registry the refusal is the registry's, not a token's.
+    connect = client.post("/api/autotrader/connect")
+    assert connect.status_code in (200, 409, 503)
+    if connect.status_code == 409:
+        assert connect.json()["detail"]["code"] == "ACCOUNT_NOT_REGISTERED"
 
 
 def test_the_panel_never_accepts_a_trade_request(client, enabled):
@@ -261,7 +339,7 @@ def test_a_live_phrase_is_still_required_for_live_mode2(client, monkeypatch):
     status = client.get("/api/autotrader").json()
     assert status["authorisation"]["live_allowed"] is True
     assert status["mode"] == "live"
-    assert client.post("/api/autotrader/connect").status_code in (200, 503)
+    assert client.post("/api/autotrader/connect").status_code in (200, 409, 503)
 
 
 
@@ -512,6 +590,14 @@ def _demo_cycle_ready(monkeypatch, routing="mt5_only"):
     monkeypatch.setattr(settings, "execution_environment", "demo")
     monkeypatch.setattr(settings, "mt5_simulated", True)
     monkeypatch.setattr(settings, "broker_routing", routing)
+    #: One registered account per routed broker: a session is never built from
+    #: the environment, so a route with no registered account has none.
+    brokers = ["mt5"] if routing == "mt5_only" else (
+        ["ctrader"] if routing == "ctrader_only" else ["mt5", "ctrader"]
+    )
+    for broker in brokers:
+        _register_demo_account(broker)
+    _stub_adapter_build(monkeypatch)
 
 
 def test_a_cycle_target_names_the_broker_it_evaluated(client, monkeypatch):
@@ -618,3 +704,129 @@ def _permit_live(monkeypatch):
     monkeypatch.setattr(
         SettingsClass, "live_trading_permitted", property(lambda self: True)
     )
+
+
+# --- every account must be registered -------------------------------------
+#
+# The console used to build its session from CTRADER_ACCOUNT_ID / CTRADER_ACCESS_TOKEN
+# in the deployment environment, so it could show a funded demo account nobody had
+# added to the registry — a balance with no row behind it. Sessions now come from
+# `trading_accounts` only (CONSTITUTION Article 2.6), and a deployment with no
+# eligible account says so by name.
+
+
+def test_connect_is_refused_when_no_account_is_registered(client, monkeypatch):
+    monkeypatch.setattr(settings, "execution_layer_enabled", True)
+    monkeypatch.setattr(settings, "execution_environment", "demo")
+    monkeypatch.setattr(settings, "broker_routing", "mt5_only")
+
+    body = client.get("/api/autotrader").json()
+
+    assert body["controls"]["connect"] is False
+    assert "Account registry" in body["control_reasons"]["connect"]
+    assert body["registration"]["available"] is False
+    assert body["registration"]["reason"] == "ACCOUNT_NOT_REGISTERED"
+
+    refused = client.post("/api/autotrader/connect", json={})
+
+    assert refused.status_code == 409
+    detail = refused.json()["detail"]
+    assert detail["code"] == "ACCOUNT_NOT_REGISTERED"
+    assert detail["problems"][0]["broker"] == "mt5"
+    assert "Account registry" in detail["problems"][0]["message"]
+
+
+def test_the_session_names_the_registered_account_it_holds(client, enabled):
+    registered = AccountService().list_accounts()
+    assert len(registered) == 1
+
+    connected = client.post("/api/autotrader/connect").json()
+
+    source = connected["account_sources"]["mt5"]
+    assert source["source"] == "registry"
+    assert source["account_id"] == registered[0]["id"]
+    assert source["name"] == registered[0]["name"]
+    assert source["account"] == registered[0]["account"]
+
+    body = client.get("/api/autotrader").json()
+    assert body["account_sources"]["mt5"]["account_id"] == registered[0]["id"]
+    assert body["registration"]["brokers"]["mt5"]["eligible"] == [registered[0]["id"]]
+    assert body["brokers"][0]["source"]["account_id"] == registered[0]["id"]
+
+
+def test_disconnect_forgets_which_account_was_held(client, enabled):
+    client.post("/api/autotrader/connect")
+    assert client.get("/api/autotrader").json()["account_sources"]
+
+    client.post("/api/autotrader/disconnect")
+
+    assert client.get("/api/autotrader").json()["account_sources"] == {}
+
+
+def test_two_registered_accounts_need_a_choice(client, monkeypatch):
+    _demo_cycle_ready(monkeypatch)
+    second = _register_demo_account("mt5", name="TEST MT5 SECOND")
+
+    assert client.get("/api/autotrader").json()["controls"]["connect"] is True
+
+    refused = client.post("/api/autotrader/connect", json={})
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["code"] == "ACCOUNT_AMBIGUOUS"
+    assert "never guesses" in refused.json()["detail"]["problems"][0]["message"]
+
+    picked = client.post("/api/autotrader/connect", json={"account_id": second["id"]})
+
+    assert picked.status_code == 200
+    assert picked.json()["account_sources"]["mt5"]["account_id"] == second["id"]
+
+
+def test_a_paper_account_is_not_a_broker_session(client, monkeypatch):
+    monkeypatch.setattr(settings, "execution_layer_enabled", True)
+    monkeypatch.setattr(settings, "execution_environment", "demo")
+    monkeypatch.setattr(settings, "broker_routing", "mt5_only")
+    _stub_adapter_build(monkeypatch)
+    _register_demo_account("mt5", execution_mode="paper")
+
+    body = client.get("/api/autotrader").json()
+    assert body["controls"]["connect"] is False
+    assert body["registration"]["accounts"][0]["reason"] == "EXECUTION_MODE_PAPER"
+
+    refused = client.post("/api/autotrader/connect", json={})
+    assert refused.status_code == 409
+    assert "execution mode paper" in refused.json()["detail"]["problems"][0]["message"]
+
+
+def test_the_deployment_environment_cannot_supply_an_account(client, monkeypatch):
+    """The bug this closes: a token in .env used to be enough to hold a session."""
+
+    monkeypatch.setattr(settings, "execution_layer_enabled", True)
+    monkeypatch.setattr(settings, "execution_environment", "demo")
+    monkeypatch.setattr(settings, "broker_routing", "ctrader_only")
+    monkeypatch.setattr(settings, "ctrader_execution_enabled", True)
+    monkeypatch.setattr(settings, "ctrader_api_approved", True)
+    monkeypatch.setattr(settings, "ctrader_is_demo", True)
+    monkeypatch.setattr(settings, "ctrader_account_id", "49786696")
+
+    body = client.get("/api/autotrader").json()
+
+    assert body["accounts"] == {}
+    assert any(
+        "CTRADER_ACCOUNT_ID" in note and "Account registry" in note
+        for note in body["warnings"]
+    ), body["warnings"]
+
+    refused = client.post("/api/autotrader/connect", json={})
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["code"] == "ACCOUNT_NOT_REGISTERED"
+
+
+def test_broker_health_never_reports_a_phantom_account(client, monkeypatch):
+    monkeypatch.setattr(settings, "execution_layer_enabled", True)
+    monkeypatch.setattr(settings, "broker_routing", "mt5_only")
+
+    body = client.get("/api/autotrader/brokers/health").json()
+
+    assert body["brokers"]["mt5"]["state"] == "no_registered_account"
+    assert body["brokers"]["mt5"]["code"] == "ACCOUNT_NOT_REGISTERED"
+    assert body["brokers"]["mt5"]["connected"] is False
+
