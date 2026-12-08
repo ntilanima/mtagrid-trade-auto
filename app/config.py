@@ -136,6 +136,12 @@ class Settings(BaseSettings):
     rate_limit_enabled: bool = True
     rate_limit_requests: int = 240
     rate_limit_window_seconds: int = 60
+    #: Optional Redis URL for cross-worker rate limiting (SEC-2).  When set,
+    #: the rate limiter uses Redis; otherwise it falls back to process-local.
+    rate_limit_redis_url: str = ""
+    #: Rate-limit backend: "auto" picks Redis when redis_url is set, otherwise
+    #: process-local.  "redis" requires redis_url.  "local" forces process-local.
+    rate_limit_backend: Literal["auto", "redis", "local"] = "auto"
     #: Requests larger than this are refused before the body is parsed.
     max_request_bytes: int = 1_048_576
     security_headers_enabled: bool = True

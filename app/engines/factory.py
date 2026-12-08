@@ -94,11 +94,20 @@ def scoped_settings(
                 "max_data_age_multiple", overlay.max_data_age_multiple
             )
         )
-    except Exception:  # noqa: BLE001 - a settings outage must not stop a start
-        logger.warning(
-            "Scoped configuration could not be resolved; deployment values are used",
-            extra={"event": "engine_scoped_settings_failed", "account": account_id},
+    except Exception as exc:  # noqa: BLE001 - a settings outage must not stop a start
+        # SEC-1: a settings outage that silently falls back to deployment values
+        # is a security gap. Log at ERROR so an operator sees it, and record the
+        # failure in the resolved dict so the engine's status reflects it.
+        logger.error(
+            "Scoped configuration could not be resolved; deployment values are used "
+            "(SEC-1: this is a fallback, not a success)",
+            extra={
+                "event": "engine_scoped_settings_failed",
+                "account": account_id,
+                "error": f"{type(exc).__name__}: {exc}",
+            },
         )
+        resolved["_error"] = f"{type(exc).__name__}: {exc}"
     return overlay, resolved
 
 

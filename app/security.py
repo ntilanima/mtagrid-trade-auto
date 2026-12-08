@@ -270,14 +270,47 @@ def _role_permits(method: str, role: str) -> bool:
 class RateLimitMiddleware(BaseHTTPMiddleware):
     """Fixed-window rate limit per client, with a smaller budget for writes.
 
-    The limiter is process-local, which is the right trade-off for a single
-    VPS instance.  A multi-instance deployment must move the counter to Redis;
-    that requirement is recorded in ``docs/DEPLOYMENT_GUIDE.md``.
+    By default the limiter is process-local.  When ``rate_limit_redis_url`` is set
+    (or ``rate_limit_backend=redis``), the counter is stored in Redis so that
+    multiple worker processes enforce a single shared limit (SEC-2).
     """
 
     def __init__(self, app) -> None:  # noqa: ANN001
         super().__init__(app)
         self._buckets: dict[tuple[str, str], deque[float]] = {}
+        self._redis = None
+        self._redis_available = False
+
+    def _get_redis(self):
+        """Lazily connect to Redis.  Returns None if unavailable."""
+        if self._redis is not None:
+            return self._redis if self._redis_available else None
+
+        backend = getattr(settings, "rate_limit_backend", "auto")
+        redis_url = getattr(settings, "rate_limit_redis_url", "")
+
+        if backend == "local":
+            self._redis_available = False
+            return None
+        if backend == "redis" and not redis_url:
+            self._redis_available = False
+            return None
+        if backend == "auto" and not redis_url:
+            self._redis_available = False
+            return None
+
+        try:
+            import redis as redis_lib
+
+            client = redis_lib.from_url(redis_url, decode_responses=True)
+            client.ping()
+            self._redis = client
+            self._redis_available = True
+            return self._redis
+        except Exception:  # noqa: BLE001 - Redis outage must not stop the app
+            self._redis_available = False
+            self._redis = None
+            return None
 
     async def dispatch(self, request: Request, call_next):  # noqa: ANN001
         config = settings
@@ -293,8 +326,35 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             # A write costs more: control actions are not bulk operations.
             budget = max(1, budget // 4)
         window = max(1, config.rate_limit_window_seconds)
-        key = (_client_host(request, config), "write" if write else "read")
-        bucket = self._buckets.setdefault(key, deque())
+        host = _client_host(request, config)
+        key = f"ratelimit:{host}:{'write' if write else 'read'}"
+
+        # Try Redis first (cross-worker enforcement, SEC-2)
+        redis_client = self._get_redis()
+        if redis_client is not None:
+            try:
+                current = redis_client.incr(key)
+                if current == 1:
+                    redis_client.expire(key, window)
+                if current > budget:
+                    ttl = redis_client.ttl(key)
+                    retry_after = max(1, ttl if ttl > 0 else window)
+                    return JSONResponse(
+                        status_code=429,
+                        content={
+                            "detail": "Too many requests. Slow down and retry.",
+                            "code": "RATE_LIMITED",
+                        },
+                        headers={"Retry-After": str(retry_after)},
+                    )
+                return await call_next(request)
+            except Exception:  # noqa: BLE001 - Redis failure falls back to local
+                self._redis_available = False
+                self._redis = None
+
+        # Process-local fallback
+        bucket_key = (host, "write" if write else "read")
+        bucket = self._buckets.setdefault(bucket_key, deque())
         now = time.monotonic()
         cutoff = now - window
         while bucket and bucket[0] <= cutoff:
