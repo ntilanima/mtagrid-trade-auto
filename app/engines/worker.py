@@ -39,12 +39,19 @@ logger = logging.getLogger(__name__)
 FrameBuilder = Callable[[list[dict[str, Any]]], pd.DataFrame]
 
 
-def frame_from_rows(rows: Any) -> pd.DataFrame:
-    """Normalise broker candles into the frame the strategy expects."""
+def frame_from_rows(
+    rows: Any, symbol: str | None = None, timeframe: str | None = None
+) -> pd.DataFrame:
+    """Normalise broker candles into the frame the strategy expects.
+
+    ``symbol`` and ``timeframe`` are attached as columns when provided, because
+    strategies such as ``ema_trend_rsi_adx`` read them from the prepared frame
+    (``FRAME_COLUMNS`` lists them as standard frame columns).
+    """
 
     frame = pd.DataFrame(list(rows or []))
     if frame.empty:
-        return pd.DataFrame(columns=CANDLE_COLUMNS)
+        return pd.DataFrame(columns=CANDLE_COLUMNS + ["symbol", "timeframe"])
     for column in CANDLE_COLUMNS:
         if column not in frame.columns:
             frame[column] = 0.0 if column != "timestamp" else pd.Timestamp.utcnow()
@@ -52,6 +59,10 @@ def frame_from_rows(rows: Any) -> pd.DataFrame:
     for column in ("open", "high", "low", "close", "volume"):
         frame[column] = pd.to_numeric(frame[column], errors="coerce").astype(float)
     frame = frame.dropna(subset=["open", "high", "low", "close"])
+    if symbol is not None:
+        frame["symbol"] = symbol
+    if timeframe is not None:
+        frame["timeframe"] = timeframe
     return frame.sort_values("timestamp").reset_index(drop=True)
 
 
@@ -278,6 +289,10 @@ class EngineWorker:
         summary = TickSummary(engine_id=self.engine_id)
         if not self.started:
             self.startup()
+        # Position management is not the scheduler's job: an engine process must
+        # protect, trail and time out its own book even when no global cycle runs.
+        self._maintain(summary)
+
         if not self.symbols or not self.timeframes:
             summary.notes.append("NO_INSTRUMENTS: the engine has no symbol/timeframe")
             self.service.heartbeat(self.engine_id, tick=True)
@@ -303,6 +318,82 @@ class EngineWorker:
                 self.account_id, action.code, action.message
             )
         return summary.to_dict()
+
+    def _persist_signal(self, signal: TradeSignal) -> None:
+        """Record the signal independently of whether it becomes an order.
+
+        The ledger answers "what was sent"; this answers "what was seen".  A
+        failed write is logged and contained: signal history is evidence, not a
+        precondition for protecting the account.
+        """
+
+        try:
+            from app.db.database import SessionLocal
+            from app.execution.signals import persist_signal
+
+            with SessionLocal() as session:
+                persist_signal(
+                    session,
+                    signal=signal,
+                    config=self.config,
+                    source=str(
+                        getattr(self.config, "market_data_provider", "unknown")
+                    ),
+                    execution="ENGINE",
+                )
+                session.commit()
+        except Exception as exc:  # noqa: BLE001 - history must not stop trading
+            logger.warning(
+                "Signal could not be persisted",
+                extra={
+                    "event": "signal_persist_failed",
+                    "engine": self.engine_id,
+                    "reason": type(exc).__name__,
+                },
+            )
+
+    def _maintain(self, summary: TickSummary) -> None:
+        """Manage and reconcile this account's open positions.
+
+        Runs before every evaluation pass and is contained: a broker timeout in
+        maintenance must not stop the engine from ticking, and it must not block the
+        protective policies.  The result is recorded on the engine row so a console
+        reads maintenance from the record rather than from the log.
+        """
+
+        if self.execution is None or self.adapter is None:
+            return
+        if not self.adapter.is_connected:
+            return
+        try:
+            actions = self.execution.manage()
+            report = self.execution.reconcile()
+        except Exception as exc:  # noqa: BLE001 - maintenance must not stop the loop
+            message = f"maintenance failed: {type(exc).__name__}"
+            summary.notes.append(message)
+            self.service.heartbeat(self.engine_id, tick=False, error=message)
+            logger.warning(
+                "Engine position maintenance failed",
+                extra={
+                    "event": "engine_maintenance_failed",
+                    "engine": self.engine_id,
+                    "reason": type(exc).__name__,
+                },
+            )
+            return
+        if actions:
+            summary.notes.append(
+                "maintenance: " + ", ".join(f"{item.action}" for item in actions)
+            )
+        if report["closed_ledger_rows"]:
+            summary.notes.append(
+                f"reconciled {len(report['closed_ledger_rows'])} closed ledger row(s)"
+            )
+        status = (
+            f"reconciled: {report['open_positions']} open position(s), "
+            f"{len(report['unprotected'])} unprotected"
+        )
+        self.service.record_reconcile(self.engine_id, status)
 
     # --- policies ------------------------------------------------------
     def _policy_check(self) -> PolicyAction | None:
@@ -365,7 +456,7 @@ class EngineWorker:
             )
             return
         self.data_failures = 0
-        frame = frame_from_rows(rows)
+        frame = frame_from_rows(rows, symbol=symbol, timeframe=timeframe)
         if len(frame) < getattr(self.strategy, "required_history", 1):
             summary.notes.append(f"{symbol} {timeframe}: NOT_ENOUGH_HISTORY")
             return
@@ -401,6 +492,12 @@ class EngineWorker:
         summary.ticks += 1
         if signal is None:
             return
+        from app.execution.signals import enrich_signal
+
+        signal = enrich_signal(
+            signal, account_id=self.account_id, timeframe=timeframe
+        )
+        self._persist_signal(signal)
         summary.signals += 1
         summary.outcomes.append(self._act(signal, symbol, timeframe, summary))
 
@@ -643,9 +740,14 @@ class EngineWorker:
             "stop_price": float(signal.stop_price),
             "target_price": float(signal.target_price),
             "strategy": self.execution.strategy,
-            #: The strategy does not publish a confidence; a neutral value is recorded
-            #: rather than an invented one. SKEPTIC's overconfidence check ignores it.
-            "confidence": 0.5,
+            #: A strategy's own confidence when it publishes one; otherwise a neutral
+            #: value is recorded rather than an invented one. SKEPTIC's overconfidence
+            #: check ignores the neutral case.
+            "confidence": (
+                float(signal.confidence)
+                if getattr(signal, "confidence", None) is not None
+                else 0.5
+            ),
             "reasons": list(getattr(signal, "reasons", ()) or ()),
             "invalidations": [],
             "evidence": [ref.model_dump(mode="json") for ref in evidence],

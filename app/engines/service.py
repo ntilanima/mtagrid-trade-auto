@@ -227,7 +227,8 @@ class EngineService:
                 # pass a lower one explicitly rather than editing the record.
                 row.interval_seconds = max(int(min_interval), int(interval_seconds))
             session.commit()
-            return self._public(row)
+            account = session.get(TradingAccount, row.account_id)
+            return self._public(row, account)
         finally:
             session.close()
 
