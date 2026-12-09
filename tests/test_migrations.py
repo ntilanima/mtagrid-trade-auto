@@ -24,6 +24,13 @@ M1_TABLES = (
     "auth_sessions",
     # 0016: monitoring history, so an undelivered event is still visible.
     "notification_events",
+    # 0022: durable incidents and their append-only recovery actions.
+    "incidents",
+    "recovery_actions",
+    # 0023: durable agent-run history for Intelligence Desk.
+    "agent_runs",
+    # 0024: durable hash-linked audit chain.
+    "audit_chain",
 )
 
 
@@ -110,6 +117,104 @@ def test_alembic_upgrade_head_creates_the_m1_tables(tmp_path, monkeypatch):
             if col["name"] == "scope"
         )
         assert scope["type"].length >= 64
+        # 0022: incidents are durable, and recovery actions are append-only records.
+        incident_columns = {
+            col["name"] for col in inspect(engine).get_columns("incidents")
+        }
+        assert {
+            "id",
+            "category",
+            "severity",
+            "component",
+            "status",
+            "recovery_status",
+            "first_occurrence",
+            "last_occurrence",
+            "root_cause",
+            "evidence_reference",
+        } <= incident_columns
+        action_columns = {
+            col["name"] for col in inspect(engine).get_columns("recovery_actions")
+        }
+        assert {
+            "id",
+            "incident_id",
+            "action",
+            "actor",
+            "result",
+            "note",
+            "changes_trading_state",
+            "created_at",
+        } <= action_columns
+        assert "ix_recovery_action_created" in {
+            index["name"] for index in inspect(engine).get_indexes("recovery_actions")
+        }
+        # 0023: an agent run is durable, with its full contract payload.
+        run_columns = {
+            col["name"] for col in inspect(engine).get_columns("agent_runs")
+        }
+        assert {
+            "agent",
+            "cycle_id",
+            "status",
+            "started_at",
+            "ended_at",
+            "duration_ms",
+            "error",
+            "timed_out",
+            "model",
+            "deterministic",
+            "payload",
+        } <= run_columns
+        assert "ix_agent_run_cycle" in {
+            index["name"] for index in inspect(engine).get_indexes("agent_runs")
+        }
+        # 0024: the chain stores the canonical body and both digests per link.
+        chain_columns = {
+            col["name"] for col in inspect(engine).get_columns("audit_chain")
+        }
+        assert {
+            "stream",
+            "seq",
+            "payload",
+            "prev_sha256",
+            "record_sha256",
+            "recorded_at",
+        } <= chain_columns
+        assert "uq_audit_chain_stream_seq" in {
+            key["name"] for key in inspect(engine).get_unique_constraints("audit_chain")
+        }
+    finally:
+        engine.dispose()
+
+
+def test_audit_chain_migration_is_reversible(tmp_path, monkeypatch):
+    """0024 must drop only its own table and re-apply cleanly."""
+
+    from app.config import settings
+
+    database = tmp_path / "reversible.db"
+    url = f"sqlite:///{database}"
+    monkeypatch.setattr(settings, "database_url", url)
+    config = Config(str(ROOT / "alembic.ini"))
+    config.set_main_option("script_location", str(ROOT / "migrations"))
+    config.set_main_option("sqlalchemy.url", url)
+
+    command.upgrade(config, "head")
+    engine = create_engine(url)
+    try:
+        assert "audit_chain" in inspect(engine).get_table_names()
+        command.downgrade(config, "0023")
+        tables = set(inspect(engine).get_table_names())
+        assert "audit_chain" not in tables
+        # The downgrade is scoped: the operational records are untouched.
+        assert {"incidents", "recovery_actions", "agent_runs"} <= tables
+        command.upgrade(config, "head")
+        assert "audit_chain" in inspect(engine).get_table_names()
+        with engine.connect() as connection:
+            assert connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one() == "0024"
     finally:
         engine.dispose()
 

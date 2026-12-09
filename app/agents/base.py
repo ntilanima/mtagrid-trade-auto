@@ -22,7 +22,7 @@ from __future__ import annotations
 import logging
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol, runtime_checkable
 
 from app.agents.contracts import AgentContext, AgentRun
@@ -31,6 +31,9 @@ __all__ = [
     "Agent",
     "AgentOutputError",
     "InMemoryAgentRunStore",
+    "PersistentAgentRunStore",
+    "load_agent_runs",
+    "prune_agent_runs",
     "run_agent",
 ]
 
@@ -73,6 +76,155 @@ class InMemoryAgentRunStore:
 
     def latest(self, limit: int = 20) -> list[AgentRun]:
         return self.runs[-limit:]
+
+
+def _load_agent_runs(limit: int) -> tuple[list[AgentRun], bool]:
+    """Recent durable runs plus whether the history store was readable."""
+
+    from sqlalchemy import select
+
+    from app.agents.contracts import AgentRun
+    from app.db.database import SessionLocal
+    from app.db.models import AgentRunRecord
+
+    try:
+        with SessionLocal() as db:
+            rows = (
+                db.execute(
+                    select(AgentRunRecord)
+                    .order_by(AgentRunRecord.id.desc())
+                    .limit(max(1, limit))
+                )
+                .scalars()
+                .all()
+            )
+    except Exception:  # noqa: BLE001 - an unmigrated database is a state, not a crash
+        logger.warning(
+            "agent run history could not be read",
+            extra={"event": "agent_run_history_failed"},
+        )
+        return [], False
+    runs: list[AgentRun] = []
+    for row in reversed(rows):
+        try:
+            runs.append(AgentRun.model_validate(dict(row.payload or {})))
+        except Exception:  # noqa: BLE001 - a corrupt row is skipped, not guessed at
+            logger.error(
+                "agent run row failed its contract",
+                extra={"event": "agent_run_row_invalid", "run_id": row.id},
+            )
+    return runs, True
+
+
+def load_agent_runs(limit: int = 200) -> list[AgentRun]:
+    """Recent durable runs, oldest first. A read failure returns ``[]``."""
+
+    return _load_agent_runs(limit)[0]
+
+
+def prune_agent_runs(days: int | None = None) -> int:
+    """Delete agent-run rows older than the retention window. Never raises.
+
+    Retention is about the history view, not about hiding a decision: the execution
+    ledger and incident tables are separate. ``0`` disables pruning. A missing table
+    or a failed delete is logged and leaves the rows in place.
+    """
+
+    from sqlalchemy import delete
+
+    from app.config import settings
+    from app.db.database import SessionLocal
+    from app.db.models import AgentRunRecord
+
+    window = settings.agent_runs_retention_days if days is None else int(days)
+    if window <= 0:
+        return 0
+    cutoff = _utcnow() - timedelta(days=window)
+    try:
+        with SessionLocal() as db:
+            deleted = db.execute(
+                delete(AgentRunRecord).where(AgentRunRecord.created_at < cutoff)
+            ).rowcount
+            db.commit()
+    except Exception:  # noqa: BLE001 - retention must not break a run
+        logger.warning(
+            "agent run retention could not be applied",
+            extra={"event": "agent_run_prune_failed"},
+        )
+        return 0
+    if deleted:
+        logger.info(
+            "Pruned old agent runs",
+            extra={"event": "agent_runs_pruned", "count": int(deleted or 0)},
+        )
+    return int(deleted or 0)
+
+
+@dataclass
+class PersistentAgentRunStore(InMemoryAgentRunStore):
+    """Run records kept in memory *and* written through to ``agent_runs``.
+
+    Memory is the live view the desk reads every few seconds; the table is history.
+    A failed write is logged and does not fail the cycle: an agent's verdict is a
+    decision already made, and losing its audit row must not turn an approval into a
+    silent error.
+    """
+
+    persisted: bool = field(default=True)
+
+    def add(self, run: AgentRun) -> AgentRun:
+        super().add(run)
+        self.persisted = self._persist(run)
+        return run
+
+    @staticmethod
+    def _persist(run: AgentRun) -> bool:
+        from app.db.database import SessionLocal
+        from app.db.models import AgentRunRecord
+
+        try:
+            with SessionLocal() as db:
+                db.add(
+                    AgentRunRecord(
+                        agent=run.agent,
+                        cycle_id=run.cycle_id,
+                        status=run.status,
+                        code=run.code,
+                        message=run.message,
+                        started_at=run.started_at,
+                        ended_at=run.ended_at,
+                        duration_ms=float(run.duration_ms or 0.0),
+                        error=run.error,
+                        timed_out=run.timed_out,
+                        model=run.model,
+                        prompt_hash=run.prompt_hash,
+                        deterministic=run.deterministic,
+                        payload=run.to_dict(),
+                    )
+                )
+                db.commit()
+            #: Best-effort retention; a failure is logged and the run is still stored.
+            prune_agent_runs()
+            return True
+        except Exception:  # noqa: BLE001 - persistence must not break a decision
+            logger.warning(
+                "agent run could not be persisted",
+                extra={"event": "agent_run_persist_failed", "agent": run.agent},
+            )
+            return False
+
+    def latest_with_history(self, limit: int = 200) -> tuple[list[AgentRun], bool]:
+        """This process's runs plus durable history from before it started."""
+
+        history, durable = _load_agent_runs(limit)
+        live = self.runs[-limit:]
+        #: Live runs are also in the table; prefer the in-memory objects (same content)
+        #: and keep durable rows the process has not seen, e.g. after a restart.
+        seen = {(run.agent, run.cycle_id, run.started_at, run.status) for run in live}
+        merged = [run for run in history if (run.agent, run.cycle_id, run.started_at, run.status) not in seen]
+        merged.extend(live)
+        merged.sort(key=lambda run: run.ended_at)
+        return merged[-max(1, limit):], durable
 
 
 def _utcnow() -> datetime:
@@ -172,8 +324,8 @@ def run_agent(
         )
 
     veto = payload.get("veto") is True
-    codes = payload.get("codes") or []
-    reasons = payload.get("reasons") or []
+    codes = tuple(str(item) for item in (payload.get("codes") or []) if item)
+    reasons = payload.get("reasons") or payload.get("notes") or []
     return _record(
         _run(
             agent,
@@ -182,6 +334,9 @@ def run_agent(
             status="BLOCKED" if veto else "OK",
             code=str(codes[0]) if veto and codes else "",
             message=str(reasons[0]) if veto and reasons else "",
+            #: An advisory code (a SCOUT observation, a SKEPTIC warning) is not a
+            #: refusal, so it travels as an observation and never as a block code.
+            observations=() if veto else codes,
             output=payload,
             evidence=evidence,
             model=model,
@@ -201,6 +356,7 @@ def _run(
     message: str = "",
     output: dict | None = None,
     evidence: Any = (),
+    observations: tuple[str, ...] = (),
     error: str = "",
     timed_out: bool = False,
     model: str | None = None,
@@ -215,6 +371,7 @@ def _run(
         message=message[:600],
         input_refs=tuple(context.evidence),
         evidence=tuple(evidence),
+        observations=observations,
         output=output,
         started_at=started,
         ended_at=ended,

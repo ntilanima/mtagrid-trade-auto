@@ -9,6 +9,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "smoke": "node scripts/smoke.mjs",
+    "test:live": "node --test scripts/live.test.mjs",
     "tabs": "node scripts/tabs.mjs"
   },
   "dependencies": {

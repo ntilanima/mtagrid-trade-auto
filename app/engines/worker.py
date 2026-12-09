@@ -105,6 +105,7 @@ class EngineWorker:
         state_service: AccountDailyStateService | None = None,
         interval_seconds: int = 60,
         cycle_supervisor: Any | None = None,
+        agent_reviewer: Any | None = None,
     ) -> None:
 
         self.engine = dict(engine)
@@ -128,6 +129,9 @@ class EngineWorker:
         #: direct path, so this is a switch rather than a silent rewrite of every
         #: running engine.
         self.cycle_supervisor = cycle_supervisor
+        #: M6: when present, the supervised cycle also runs SCOUT, ANALYST and
+        #: SKEPTIC before the risk gate. ``None`` keeps the six-stage cycle.
+        self.agent_reviewer = agent_reviewer
         #: M5: one adjudicator for this instrument's data. The verdict is stored on the
         #: worker so the supervised cycle's data stage can report it, rather than the
         #: stage inventing a second opinion.
@@ -575,12 +579,19 @@ class EngineWorker:
                 outcome.message or f"the execution stage returned {outcome.status}",
             )
 
+        agent_stages: dict[str, Any] = {}
+        if self.agent_reviewer is not None:
+            agent_stages = self._agent_stages(signal, symbol, timeframe, context, request)
+
         cycle = self.cycle_supervisor.run(
             request,
             data=data_stage,
             proposal=lambda _req: signal,
             risk=lambda _proposal: decision,
             execute=execution_stage,
+            scout=agent_stages.get("scout"),
+            analyst=agent_stages.get("analyst"),
+            skeptic=agent_stages.get("skeptic"),
         )
         detail = {"cycle": cycle.to_dict(), "decision": decision.to_dict()}
         if cycle.status != "executed":
@@ -596,5 +607,70 @@ class EngineWorker:
         if outcome is None:  # pragma: no cover - the stage always sets it on success
             return {**cycle.to_dict(), **detail}
         return {**outcome.to_dict(), **detail}
+
+    def _agent_stages(
+        self,
+        signal: TradeSignal,
+        symbol: str,
+        timeframe: str,
+        context,
+        request: Any,
+    ) -> dict[str, Any]:
+        """Build the three agent stages from facts this tick already measured.
+
+        The proposal is the strategy's own plan, not something an agent invents; the
+        observations are the quote and risk context the worker has in hand. If any of
+        it is missing, the agent stage still runs and its contract refuses — the
+        supervisor stops the cycle rather than treating silence as approval.
+        """
+
+        from app.agents.contracts import EvidenceRef
+        from app.intelligence.review import AgentReviewer
+
+        reviewer = self.agent_reviewer
+        if not isinstance(reviewer, AgentReviewer):  # pragma: no cover - defensive
+            return {}
+
+        bar_time = getattr(signal, "bar_time", None)
+        evidence = (
+            EvidenceRef(source="strategy", ref=f"{symbol}:{timeframe}", as_of=bar_time),
+        )
+        proposal = {
+            "instrument": symbol,
+            "timeframe": timeframe,
+            "direction": signal.direction,
+            "entry_price": float(signal.entry_price),
+            "stop_price": float(signal.stop_price),
+            "target_price": float(signal.target_price),
+            "strategy": self.execution.strategy,
+            #: The strategy does not publish a confidence; a neutral value is recorded
+            #: rather than an invented one. SKEPTIC's overconfidence check ignores it.
+            "confidence": 0.5,
+            "reasons": list(getattr(signal, "reasons", ()) or ()),
+            "invalidations": [],
+            "evidence": [ref.model_dump(mode="json") for ref in evidence],
+        }
+        observations = {
+            "spread_pips": float(getattr(context, "spread_pips", 0.0) or 0.0),
+            "max_spread_pips": getattr(self.config, "max_spread_pips", None),
+            "atr": float(getattr(signal, "atr", 0.0) or 0.0),
+            "history_bars": int(self.history_limit),
+            "session_open": getattr(context, "session_ok", None),
+            "quote_age_minutes": getattr(context, "quote_age_minutes", None),
+            "account_id": self.account_id,
+            "engine_id": self.engine_id,
+        }
+        return reviewer.stages(
+            cycle_id=str(request.evidence.get("cycle_id") or request.client_order_id),
+            account_id=self.account_id,
+            broker=request.broker,
+            environment=request.environment,
+            instrument=symbol,
+            timeframe=timeframe,
+            observations=observations,
+            proposal=proposal,
+            evidence=evidence,
+            generated_at=bar_time,
+        )
 
 

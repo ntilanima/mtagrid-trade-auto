@@ -1,91 +1,48 @@
 """ANALYST — strategy evaluation.
 
-ANALYST evaluates opportunities using market data, strategy rules and evidence.
-It **cannot** approve its own recommendation or execute trades. Its output is a
-validated Proposal that the SKEPTIC will challenge.
+ANALYST evaluates opportunities using market data, strategy rules and evidence. It
+**cannot** approve its own recommendation or execute trades.
+
+The strategy layer has already produced a plan by the time a cycle runs; ANALYST's job
+is to turn that plan into a validated :class:`~app.agents.contracts.Proposal` that the
+SKEPTIC can challenge. It deliberately does **not** invent prices: with no proposal in
+the context it returns ``None`` (recorded as ``SKIPPED``), because a fabricated entry is
+worse than no opinion.
 
 Design invariants (enforced by the package, not convention):
 - ANALYST never imports broker, execution, or risk modules.
-- ANALYST output must pass the :class:`Proposal` contract (stop on correct side of
-  entry, target pays for risk, at least one evidence reference).
+- ANALYST output must pass the :class:`Proposal` contract (stop on the correct side of
+  the entry, target pays for risk, at least one evidence reference).
 - AI is optional and must be labelled; a deterministic agent reports
   ``deterministic=True`` and ``model=None``.
-- An agent that returns ``None`` produces ``SKIPPED``, never ``OK``.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from app.agents.base import Agent
-from app.agents.contracts import AgentContext, EvidenceRef, Proposal, RUN_STATUSES
-from app.agents.base import run_agent
-
-
-_AnalystOutput = dict[str, Any] | None
-
-
-def _build_proposal(ctx: AgentContext, **overrides: object) -> dict:
-    """Build a validated Proposal dict."""
-    direction: str = overrides.get("direction", "BUY")
-    entry: float = float(overrides.get("entry_price", 1.1000))
-    stop: float = float(overrides.get("stop_price", 1.0950))
-    target: float = float(overrides.get("target_price", 1.1100))
-
-    evidence: tuple[EvidenceRef, ...] = overrides.get(
-        "evidence",
-        (EvidenceRef(source="indicators", ref="ema20@2026-12-07T10:00Z"),),
-    )
-
-    return {
-        "instrument": ctx.instrument,
-        "timeframe": ctx.timeframe,
-        "direction": direction,
-        "entry_price": entry,
-        "stop_price": stop,
-        "target_price": target,
-        "strategy": overrides.get("strategy", "ema_trend_rsi_adx"),
-        "confidence": float(overrides.get("confidence", 0.7)),
-        "reasons": overrides.get("reasons", ("pullback reclaimed",)),
-        "invalidations": overrides.get("invalidations", ()),
-        "evidence": evidence,
-    }
+from app.agents.contracts import AgentContext, Proposal
 
 
 class Analyst:
-    """ANALYST — evaluates opportunities using market data, strategy rules and evidence.
-
-    Responsibilities:
-    - Apply configured strategies to the bar series.
-    - Evaluate indicators and price action / structure.
-    - Construct an entry, stop and target.
-    - Cite evidence references for every claim.
-    - Include invalidation conditions.
-    - Include reward/risk calculation.
-    - **Cannot** approve its own trade or execute orders.
-
-    Output: a :class:`Proposal`-validated dict, or ``None`` (the runner records
-    this as ``SKIPPED``).
-    """
+    """ANALYST — validates the strategy's plan and forwards it as a proposal."""
 
     role = "ANALYST"
 
     def __init__(self, value: Any | None = None) -> None:
         self.value = value
 
-    def evaluate(self, context: AgentContext) -> _AnalystOutput:
+    def evaluate(self, context: AgentContext) -> Proposal | dict | None:
         if self.value is not None:
             return self.value
 
-        # Normal path: produce a coherent plan from available evidence.
-        evidence = context.evidence if context.evidence else (
-            EvidenceRef(source="indicators", ref="ema20@2026-12-07T10:00Z"),
-        )
+        proposal = getattr(context, "proposal", None)
+        if proposal is None:
+            return None
 
-        proposal_dict = _build_proposal(
-            context,
-            evidence=evidence,
-            reasons=("pullback reclaimed", "EMA20 support"),
-            invalidations=("close below EMA50", "RSI breakdown"),
-        )
-        return proposal_dict
+        #: Validation, not construction. A plan whose stop is on the wrong side of its
+        #: entry is a bug in the producer, and it is refused here rather than passed on
+        #: as an opinion.
+        if isinstance(proposal, Proposal):
+            return proposal
+        return Proposal.model_validate(proposal)

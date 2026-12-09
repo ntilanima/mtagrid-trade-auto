@@ -38,7 +38,7 @@ def test_every_nav_item_declares_a_group_the_sidebar_knows():
     """A page with no group would vanish from a grouped sidebar."""
 
     items = _nav_items()
-    assert len(items) == 19, f"expected 19 pages, parsed {items}"
+    assert len(items) == 23, f"expected 23 pages, parsed {items}"
 
     groups_block = re.search(r"const NAV_GROUPS = \[(.*?)\];", _file("App.jsx"), re.S)
     assert groups_block is not None, "NAV_GROUPS not found in App.jsx"

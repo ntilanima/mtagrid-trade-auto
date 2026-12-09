@@ -1,6 +1,11 @@
 /** Small data-fetching hooks. No caching library, no hidden retries. */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AuthRequiredError } from './api.js';
+import {
+  getOperationsStatus,
+  onOperationsStatus,
+  subscribeOperations,
+} from './live.js';
 
 export function useApi(loader, deps = [], { pollMs = 0, enabled = true } = {}) {
   const [data, setData] = useState(null);
@@ -49,6 +54,28 @@ export function useApi(loader, deps = [], { pollMs = 0, enabled = true } = {}) {
   }, [pollMs, enabled, run]);
 
   return { data, error, loading, authRequired, refresh: run, setData };
+}
+
+export function useOperationsLive(
+  topic,
+  loader,
+  { pollMs = 30000, filters = null, enabled = true } = {},
+) {
+  const filterKey = JSON.stringify(filters ?? null);
+  const query = useApi(loader, [filterKey], { pollMs, enabled });
+  const [live, setLive] = useState(getOperationsStatus);
+
+  useEffect(() => onOperationsStatus(setLive), []);
+
+  useEffect(() => {
+    if (!enabled) return undefined;
+    return subscribeOperations(topic, (data) => query.setData(data), { filters });
+    //: ``filterKey`` resubscribes when the server-side filter changes; the loader
+    //: itself is refreshed by useApi and must not open a second socket.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [topic, filterKey, enabled]);
+
+  return { ...query, live };
 }
 
 export function useLocalState(key, initial) {

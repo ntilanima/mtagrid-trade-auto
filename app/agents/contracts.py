@@ -32,6 +32,7 @@ __all__ = [
     "AgentContext",
     "AgentRun",
     "Challenge",
+    "Discovery",
     "EvidenceRef",
     "Proposal",
     "RUN_STATUSES",
@@ -84,11 +85,48 @@ class AgentContext(BaseModel):
     timeframe: str = Field(min_length=1, max_length=8)
     generated_at: datetime = Field(default_factory=_utcnow)
     evidence: tuple[EvidenceRef, ...] = ()
+    #: Measured market facts the agents may reason about (spread, volatility, session,
+    #: quote age, economic events). Passed in by the caller; an agent must not invent
+    #: a reading it was not given.
+    observations: dict[str, Any] = Field(default_factory=dict)
+    #: The strategy's plan, already produced. ANALYST validates and forwards it; it
+    #: does not fabricate entry, stop or target prices of its own.
+    proposal: dict[str, Any] | None = None
 
     @field_validator("instrument")
     @classmethod
     def _upper(cls, value: str) -> str:
         return value.strip().upper()
+
+
+class Discovery(BaseModel):
+    """SCOUT's output: what it observed, never a trade it wants to place.
+
+    A discovery carries codes and evidence, not prices. There is deliberately no
+    entry/stop/target on this model: the object that finds an opportunity is not the
+    object that may describe an order.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    instrument: str = Field(min_length=3, max_length=16)
+    timeframe: str = Field(min_length=1, max_length=8)
+    codes: tuple[str, ...] = Field(min_length=1)
+    notes: tuple[str, ...] = ()
+    candidate: bool = False
+    direction: Direction | None = None
+    evidence: tuple[EvidenceRef, ...] = ()
+
+    @field_validator("instrument")
+    @classmethod
+    def _upper(cls, value: str) -> str:
+        return value.strip().upper()
+
+    @model_validator(mode="after")
+    def _a_discovery_cites_evidence(self) -> "Discovery":
+        if not self.evidence:
+            raise ValueError("a discovery must cite at least one evidence reference")
+        return self
 
 
 class Proposal(BaseModel):
@@ -222,6 +260,8 @@ class AgentRun(BaseModel):
     message: str = Field(default="", max_length=600)
     input_refs: tuple[EvidenceRef, ...] = ()
     evidence: tuple[EvidenceRef, ...] = ()
+    #: Non-veto agent codes (e.g. SCOUT observations) that are not refusal reasons.
+    observations: tuple[str, ...] = ()
     #: The agent's structured output, already validated by its own contract.
     output: dict[str, Any] | None = None
     started_at: datetime = Field(default_factory=_utcnow)

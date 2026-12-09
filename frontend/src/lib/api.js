@@ -234,6 +234,27 @@ export const endpoints = {
   meta: () => api.get('/api/meta'),
   status: () => api.get('/api/status'),
   health: () => api.get('/health'),
+  // --- intelligence & operations (read models; no trading authority) ---
+  operationsIntelligence: () => api.get('/api/operations/intelligence'),
+  operationsPipeline: (params = {}) => {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value !== null && value !== undefined && value !== '') query.set(key, String(value));
+    }
+    const suffix = query.toString();
+    return api.get(`/api/operations/pipeline${suffix ? `?${suffix}` : ''}`);
+  },
+  operationsHealth: () => api.get('/api/operations/health'),
+  operationsIncidents: (limit = 50) => api.get(`/api/operations/incidents?limit=${limit}`),
+  operationsIncident: (incidentId, { page = 1, limit = 50, action = '', actor = '' } = {}) => {
+    const params = new URLSearchParams({ page: String(page), limit: String(limit) });
+    if (action) params.set('action', action);
+    if (actor) params.set('actor', actor);
+    return api.get(`/api/operations/incidents/${encodeURIComponent(incidentId)}?${params}`);
+  },
+  acknowledgeIncident: (incidentId, payload) =>
+    api.post(`/api/operations/incidents/${encodeURIComponent(incidentId)}/acknowledge`, payload),
+  requestRecovery: (payload) => api.post('/api/operations/recovery-requests', payload),
   ready: () => api.get('/ready'),
   metrics: () => api.get('/metrics'),
   // --- strategy registry ------------------------------------------------

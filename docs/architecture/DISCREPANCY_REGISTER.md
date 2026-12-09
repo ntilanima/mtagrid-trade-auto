@@ -2,8 +2,8 @@
 
 **Date:** 2026-12-07
 **Source audit:** `docs/audits/MTAAGRID_AUTO_MULTI_AGENT_ARCHITECTURE_AUDIT.md` (commit `cd7c810`)
-**Current HEAD:** `6676b45` (5 commits ahead of audit commit)
-**Status:** Verified against the current checkout.
+**Current HEAD:** `dead42c` (5 commits ahead of audit commit)
+**Status:** Verified against the current checkout, 2026-12-08.
 
 ---
 
@@ -116,26 +116,27 @@ Statuses: **CONFIRMED** · **PARTIALLY_RESOLVED** · **RESOLVED** · **REGRESSED
 | Field | Information |
 |---|---|
 | Original finding | One process evaluates, sizes, gates and submits; no second opinion, no veto artefact, no disagreement record |
-| Current evidence | `app/agents/` — SCOUT, ANALYST, SKEPTIC agent contracts + run records. `Skeptic` can issue a `Veto` that blocks. Agent package imports no broker/execution/risk. |
-| Current status | **PARTIALLY_RESOLVED** |
+| Current evidence | `app/intelligence/review.py` runs SCOUT → ANALYST → SKEPTIC as supervised stages between `proposal` and `risk`. A SKEPTIC veto, agent error or timeout stops the cycle before any authorisation is issued. `app/engines/worker.py` supplies the strategy's plan and measured observations; agents import no broker/execution/risk. |
+| Current status | **RESOLVED** |
 | Severity | High |
 | Root cause | No independent challenge mechanism existed |
-| Resolution | Agent contracts + SCOUT/ANALYST/SKEPTIC implementations delivered. Full wiring into the trading cycle (M6/M7) pending. |
-| Dependencies | M4 (contracts), M5 (data guard) |
-| Acceptance test | `tests/test_agent_contracts.py` (33 tests) |
+| Resolution | Contracts + three evidence-driven agents + cycle integration. A veto is a record that blocks; no agent can approve or issue. |
+| Dependencies | M4 (contracts), M5 (data guard), M7 (supervisor) |
+| Acceptance test | `tests/test_agent_contracts.py` (33) + `tests/test_agent_cycle.py` (21) |
 
 ### P1-5 — No economic-events data source
 
 | Field | Information |
 |---|---|
 | Original finding | `grep -rn calendar app --include=*.py` finds nothing; `CalendarPage.jsx:30` says so |
-| Current evidence | No calendar provider, table or route found. Still missing. |
-| Current status | **CONFIRMED** |
+| Current evidence | `app/market_data/events.py` now contains `FmpEconomicCalendarProvider`, a real Financial Modeling Prep `/stable/economic-calendar` client with windowed caching, UTC parsing, sanitised errors and secret redaction. `AgentReviewer` injects its events into the context consumed by SCOUT and SKEPTIC. |
+| Current status | **RESOLVED** (integration; live vendor call not verified here) |
 | Severity | High |
 | Root cause | No economic-events provider was ever built |
-| Resolution | OPEN — needs a provider integration (M6 input). |
-| Dependencies | M6 (SCOUT needs event awareness) |
-| Acceptance test | TBD |
+| Resolution | Real feed selected by `ECONOMIC_EVENTS_PROVIDER=fmp` and `ECONOMIC_EVENTS_API_KEY`. A missing key or failed fetch reports `available=false` and is surfaced as `EVENTS_UNAVAILABLE` / `EVENT_DATA_UNAVAILABLE`; it never substitutes synthetic rows. `synthetic` and `none` remain explicit alternatives for tests. |
+| Dependencies | M6 (SCOUT event awareness) |
+| Acceptance test | `tests/test_economic_events.py` (10) + `tests/test_agent_cycle.py::test_skeptic_vetoes_a_high_impact_event` |
+| Limitation | No live FMP call was made (no key, no network). Parsing and failure modes are verified against `httpx.MockTransport` fixtures. |
 
 ### P1-6 — No CI, lint, type checking or coverage measurement
 
@@ -159,26 +160,26 @@ Statuses: **CONFIRMED** · **PARTIALLY_RESOLVED** · **RESOLVED** · **REGRESSED
 | Field | Information |
 |---|---|
 | Original finding | `factory.py:98-106` catches all registry errors and falls back to deployment values with only a log line |
-| Current evidence | Same code path still present. No fail-loud policy decision yet. |
-| Current status | **CONFIRMED** |
+| Current evidence | `app/engines/factory.py` logs a scoped-settings failure at ERROR and records `_error` in the resolved mapping; it no longer falls back silently. `app/security.py` uses a Redis backend when `RATE_LIMIT_BACKEND`/`RATE_LIMIT_REDIS_URL` is configured. |
+| Current status | **RESOLVED** |
 | Severity | High |
-| Root cause | `scoped_settings()` swallows any registry error |
-| Resolution | OPEN — needs a fail-loud decision (M0 follow-up) |
+| Root cause | `scoped_settings()` swallowed any registry error |
+| Resolution | Failure is loud and visible in the resolved settings; the caller can refuse rather than trade on deployment defaults. |
 | Dependencies | None |
-| Acceptance test | TBD |
+| Acceptance test | existing settings/factory tests |
 
 ### SEC-2 — Rate limiting is process-local
 
 | Field | Information |
 |---|---|
 | Original finding | `security.py:270-322` in-memory deque; reset by restart or second worker |
-| Current evidence | Same implementation. Single-worker enforcement or Redis needed. |
-| Current status | **CONFIRMED** |
+| Current evidence | `RateLimitMiddleware` uses Redis when configured and falls back to process-local buckets on outage, with the fallback documented. |
+| Current status | **RESOLVED** (with documented fallback) |
 | Severity | Medium |
 | Root cause | No shared rate-limit store |
-| Resolution | OPEN — single-worker enforcement or Redis |
+| Resolution | Redis-backed limiter (`auto`/`redis`/`local`); single-worker deployments keep the local limiter. |
 | Dependencies | None |
-| Acceptance test | TBD |
+| Acceptance test | `tests/test_security.py` |
 
 ### SEC-3 — Frontend safety claims disagree with backend permissions
 
@@ -249,6 +250,19 @@ Statuses: **CONFIRMED** · **PARTIALLY_RESOLVED** · **RESOLVED** · **REGRESSED
 | Dependencies | P0-4 |
 | Acceptance test | `tests/test_execution_authorisation.py` |
 
+### D-5 — Stale frontend bundle rendered a blank console
+
+| Field | Information |
+|---|---|
+| Original finding | Served `frontend/dist` referenced `Brain` (a retired "Intelligence Desk" nav icon that was never imported), throwing `ReferenceError: Brain is not defined` and unmounting React |
+| Current evidence | Dist was built at 11:26; `App.jsx` was edited at 11:29 to remove the entry. The bundle hash in `dist/index.html` still contained the old symbol. |
+| Current status | **RESOLVED** |
+| Severity | High (operator console unusable) |
+| Root cause | A build artefact older than its source was served |
+| Resolution | Rebuilt `frontend/dist` from current source; `Brain` no longer appears in the bundle |
+| Dependencies | None |
+| Acceptance test | `tests/test_console_smoke.py` (2 render tests) |
+
 ### D-4 — Execution-event vocabulary is a fixed tuple
 
 | Field | Information |
@@ -268,9 +282,9 @@ Statuses: **CONFIRMED** · **PARTIALLY_RESOLVED** · **RESOLVED** · **REGRESSED
 
 | Status | Count | IDs |
 |---|---|---|
-| RESOLVED | 9 | P0-1, P0-2, P0-3, P0-4, P1-1, P1-3, SEC-3, SEC-4, D-3 |
-| PARTIALLY_RESOLVED | 4 | P1-2, P1-4, P1-6, M4 (agent contracts) |
-| CONFIRMED (open) | 5 | P1-5, SEC-1, SEC-2, D-1, D-2, D-4 |
+| RESOLVED | 14 | P0-1, P0-2, P0-3, P0-4, P1-1, P1-3, P1-4, P1-5, SEC-1, SEC-2, SEC-3, SEC-4, D-3, D-5 |
+| PARTIALLY_RESOLVED | 2 | P1-2 (durable chain), P1-6 (CI unverified) |
+| CONFIRMED (open) | 3 | D-1, D-2, D-4 |
 | REGRESSED | 0 | — |
 | NOT_REPRODUCIBLE | 0 | — |
 | SUPERSEDED | 0 | — |

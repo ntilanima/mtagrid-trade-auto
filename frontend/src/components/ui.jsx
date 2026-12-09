@@ -34,6 +34,25 @@ export function Badge({ children, variant = 'neutral', className = '', ...rest }
   );
 }
 
+const LIVE_STYLES = {
+  live: { variant: 'success', label: 'LIVE' },
+  connecting: { variant: 'warning', label: 'CONNECTING' },
+  offline: { variant: 'warning', label: 'POLLING' },
+  'auth-required': { variant: 'danger', label: 'SIGN IN' },
+  refused: { variant: 'danger', label: 'BLOCKED' },
+  idle: { variant: 'neutral', label: 'IDLE' },
+};
+
+/** Connection state for the read-only live operations socket. */
+export function LiveBadge({ state }) {
+  const style = LIVE_STYLES[state] || LIVE_STYLES.idle;
+  return (
+    <Badge variant={style.variant} title="Live operations channel">
+      {style.label}
+    </Badge>
+  );
+}
+
 export function SectionHeader({ title, subtitle, right, badge }) {
   return (
     <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3 pb-4 border-b border-[#1E2230]">

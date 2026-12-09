@@ -38,12 +38,14 @@ import logging
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from threading import Lock
 from typing import Any, Mapping, Protocol, Sequence
 
 __all__ = [
     "AuditIntegrityError",
     "AuditRecord",
     "ChainVerification",
+    "DurableAuditChain",
     "ExecutionAuditChain",
     "GENESIS_DIGEST",
     "InMemoryAuditChain",
@@ -63,6 +65,14 @@ class AuditIntegrityError(RuntimeError):
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _aware(value: datetime | None) -> datetime:
+    """SQLite returns naive timestamps; the chain is UTC by construction."""
+
+    if value is None:
+        return _utcnow()
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
 def _digest(seq: int, stream: str, prev_sha256: str, payload: Mapping[str, Any]) -> str:
@@ -133,7 +143,7 @@ class AuditChain(Protocol):
 
 
 class InMemoryAuditChain:
-    """A chain in process memory: tests, and a deployment without the table yet.
+    """A chain in process memory, for tests and reproducible fixtures.
 
     It has the same guarantees as a durable chain *within one process*, which is enough
     to prove the linking logic and to exercise the executor's failure path. A restart
@@ -170,6 +180,104 @@ class InMemoryAuditChain:
         return rows[-1] if rows else None
 
 
+class DurableAuditChain:
+    """A hash-linked chain stored in ``audit_chain``, one sequence per stream.
+
+    A process lock protects this worker; the ``(stream, seq)`` unique constraint is the
+    authority across workers. A lost insert race is retried against the new head rather
+    than reusing the stale sequence. A missing or unreadable table raises, and the
+    caller's policy decides what an unavailable trail means — this class never silently
+    falls back to memory.
+    """
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+
+    def append(self, stream: str, payload: Mapping[str, Any]) -> AuditRecord:
+        from sqlalchemy import select
+        from sqlalchemy.exc import IntegrityError
+
+        from app.db.database import SessionLocal
+        from app.db.models import AuditChainRecord
+
+        name = (stream or "default").strip().lower()
+        body = json.loads(json.dumps(dict(payload or {}), default=str))
+        with self._lock:
+            for _attempt in range(5):
+                with SessionLocal() as db:
+                    head = db.execute(
+                        select(AuditChainRecord)
+                        .where(AuditChainRecord.stream == name)
+                        .order_by(AuditChainRecord.seq.desc())
+                        .limit(1)
+                    ).scalar_one_or_none()
+                    seq = (head.seq + 1) if head is not None else 1
+                    prev = head.record_sha256 if head is not None else GENESIS_DIGEST
+                    record = AuditRecord(
+                        seq=seq,
+                        stream=name,
+                        payload=body,
+                        prev_sha256=prev,
+                        record_sha256=_digest(seq, name, prev, body),
+                    )
+                    db.add(
+                        AuditChainRecord(
+                            stream=name,
+                            seq=seq,
+                            payload=body,
+                            prev_sha256=record.prev_sha256,
+                            record_sha256=record.record_sha256,
+                            recorded_at=record.recorded_at,
+                        )
+                    )
+                    try:
+                        db.commit()
+                    except IntegrityError:
+                        #: Another worker took this sequence; read the new head and retry.
+                        continue
+                    return record
+        raise AuditIntegrityError(
+            "audit chain append lost the sequence race repeatedly for stream "
+            f"{name!r}"
+        )
+
+    def records(self, stream: str, *, since: int = 0) -> list[AuditRecord]:
+        from sqlalchemy import select
+
+        from app.db.database import SessionLocal
+        from app.db.models import AuditChainRecord
+
+        name = (stream or "default").strip().lower()
+        with SessionLocal() as db:
+            rows = (
+                db.execute(
+                    select(AuditChainRecord)
+                    .where(
+                        AuditChainRecord.stream == name,
+                        AuditChainRecord.seq > int(since),
+                    )
+                    .order_by(AuditChainRecord.seq)
+                )
+                .scalars()
+                .all()
+            )
+        return [
+            AuditRecord(
+                seq=row.seq,
+                stream=row.stream,
+                payload=dict(row.payload or {}),
+                prev_sha256=row.prev_sha256,
+                record_sha256=row.record_sha256,
+                recorded_at=_aware(row.recorded_at),
+            )
+            for row in rows
+        ]
+
+    def head(self, stream: str) -> AuditRecord | None:
+        rows = self.records(stream)
+        return rows[-1] if rows else None
+
+
 class ExecutionAuditChain:
     """The process-wide chain the execution path reports into.
 
@@ -179,7 +287,7 @@ class ExecutionAuditChain:
     """
 
     def __init__(self, chain: AuditChain | None = None) -> None:
-        self._chain: AuditChain = chain or InMemoryAuditChain()
+        self._chain: AuditChain = chain or DurableAuditChain()
 
     def record(self, stage: str, outcome: str, **fields: Any) -> AuditRecord | None:
         """Append one lifecycle fact. Never raises: the caller decides the policy."""

@@ -28,6 +28,8 @@ from app.api import (
     routes_market,
     routes_quotes,
     routes_mt5,
+    routes_operations,
+    routes_operations_ws,
     routes_paper,
     routes_research,
     routes_strategies,
@@ -153,6 +155,38 @@ def create_app() -> FastAPI:
             live_trading="disabled",
         )
         metrics.increment("startups")
+        #: M2/P1-2: the hash-linked trail is durable, so a restart can recompute it.
+        #: A broken chain is loud but not fatal: trading policy belongs to the executor,
+        #: which refuses new entries while the trail is unavailable.
+        try:
+            from app.observability.chain import audit_chain
+
+            verification = audit_chain.verify()
+            if verification.ok:
+                logger.info(
+                    "Audit chain verified after restart",
+                    extra={
+                        "event": "audit_chain_verified",
+                        "length": verification.length,
+                    },
+                )
+            else:
+                logger.error(
+                    "Audit chain failed verification after restart",
+                    extra={
+                        "event": "audit_chain_broken",
+                        "broken_seq": verification.broken_seq,
+                        "reason": verification.reason,
+                    },
+                )
+        except Exception as exc:  # noqa: BLE001 - a missing table is reported, not fatal
+            logger.error(
+                "Audit chain could not be verified after restart",
+                extra={
+                    "event": "audit_chain_verify_failed",
+                    "reason": type(exc).__name__,
+                },
+            )
         # The autotrade loop is off unless explicitly enabled, and it re-checks
         # readiness every tick: enabling it never bypasses the kill switch, the
         # opt-in or the risk gate.
@@ -261,6 +295,8 @@ def create_app() -> FastAPI:
     application.include_router(routes_engines.router)
     application.include_router(routes_risk.router)
     application.include_router(routes_command_centre.router)
+    application.include_router(routes_operations.router)
+    application.include_router(routes_operations_ws.router)
     application.include_router(routes_mt5.router)
     application.include_router(routes_deployment.router)
 

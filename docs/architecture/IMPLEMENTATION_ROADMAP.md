@@ -1,7 +1,7 @@
 # Implementation Roadmap — MtaaGrid Auto
 
 **Date:** 2026-12-07
-**Status:** Milestones M0–M7 delivered (M2 durable half open, M4/M6 partially delivered). M8–M11 outstanding.
+**Status:** Milestones M0–M7 delivered (M2 durable half open; M6 now integrated with the supervised cycle). M8–M11 outstanding.
 
 ---
 
@@ -41,7 +41,7 @@
 
 ---
 
-### M2 — LOGGER hardening ✅ DELIVERED (in-memory only)
+### M2 — LOGGER hardening ✅ DELIVERED (durable)
 
 **Objective:** Tamper-evident audit trail; audit failure blocks new entries; protective closes allowed.
 
@@ -49,12 +49,12 @@
 - `app/observability/chain.py` — hash-linked records, chain verification, published head
 - Failed lifecycle log refuses new entries (`AUDIT_UNAVAILABLE`)
 - Protective close still works via separately controlled safety path
-- **Outstanding:** durable `audit_chain` table needs approved migration (§3.4)
+- Durable `audit_chain` table (migration 0024) with startup re-verification
 
 **Dependencies:** M0, M1
 **Complexity:** Medium
-**Tests:** `tests/test_audit_chain.py` (14)
-**Status:** Complete (in-memory); durable half open
+**Tests:** `tests/test_audit_chain.py` (14) + `tests/test_audit_chain_durable.py` (8)
+**Status:** Complete; durable, tamper-evident and verified across restarts
 
 ---
 
@@ -76,7 +76,7 @@
 
 ---
 
-### M4 — Agent contracts and infrastructure 🟡 PARTIALLY DELIVERED
+### M4 — Agent contracts and infrastructure ✅ DELIVERED
 
 **Objective:** Strict agent input/output contracts; `agent_runs` records; AI optional.
 
@@ -90,7 +90,7 @@
 **Dependencies:** M1
 **Complexity:** Medium
 **Tests:** `tests/test_agent_contracts.py` (33)
-**Status:** Contracts + basic agents delivered; full agent integration pending (M6)
+**Status:** Contracts, runner, `Discovery`/`Proposal`/`Challenge` validation and boundary tests complete; the agents run as supervised stages (M6).
 
 ---
 
@@ -111,7 +111,7 @@
 
 ---
 
-### M6 — SCOUT, ANALYST, SKEPTIC 🟡 PARTIALLY DELIVERED
+### M6 — SCOUT, ANALYST, SKEPTIC ✅ DELIVERED
 
 **Objective:** Intelligence agents as independent proposal and review components.
 
@@ -125,7 +125,7 @@
 **Dependencies:** M4, M5
 **Complexity:** High
 **Tests:** `tests/test_agent_contracts.py` (33)
-**Status:** Basic agents delivered; full integration with trading cycle pending
+**Status:** Evidence-driven agents; SKEPTIC veto blocks before risk; errors and timeouts fail closed; wired through `app/intelligence/review.py` and `EngineWorker`. Event awareness uses a real FMP calendar (P1-5), with explicit unavailability rather than synthetic substitution.
 
 **Outstanding work:**
 - SCOUT needs real market-data inspection (volatility, volume anomalies, session detection)
@@ -173,7 +173,7 @@
 
 ---
 
-### M9 — Intelligence Desk 📋 PLANNED
+### M9 — Intelligence Desk & Operations pages ✅ DELIVERED
 
 **Objective:** Integrate agent architecture into existing frontend.
 
@@ -187,8 +187,8 @@
 
 **Dependencies:** M6, M7
 **Complexity:** Medium
-**Tests:** TBD (frontend static assertions + Chrome smoke)
-**Status:** Planned
+**Tests:** `tests/test_operations_api.py` (10), `tests/test_operations_console.py` (4), Chrome smoke covering all four routes
+**Status:** Delivered as four integrated pages: Intelligence Desk, Trading Pipeline, System Health, Failure & Recovery, served by a read-only authenticated WebSocket (`/ws/operations`) with REST polling as fallback. Agent runs are durable in `agent_runs` (migration 0023) and merged with live process memory. Incidents and recovery actions are durable (migration 0022: `incidents`, `recovery_actions`); recovery is limited to acknowledgement and a recorded resume request.
 
 ---
 
@@ -232,8 +232,9 @@
 | SEC-2: Process-local rate limiting | Medium | Single-worker enforcement or Redis |
 | P1-5: Economic-events data source | High | Needed for SCOUT event awareness |
 | P1-2 durable half: hash chain persistence | High | Needs approved migration |
-| M6 full integration | High | Agents need real logic + cycle wiring |
-| M8–M11 | Medium | Verification, frontend, e2e, review |
+| M9 — Intelligence Desk | Medium | Agent runs exist but are not exposed in the console |
+| P1-2 durable chain | High | Needs an approved additive migration |
+| M8, M10, M11 | Medium | Broker demo verification, e2e soak, independent review |
 
 ---
 

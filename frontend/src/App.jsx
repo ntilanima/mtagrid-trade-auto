@@ -8,8 +8,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  AlertOctagon,
   Bell,
   Bot,
+  Brain,
   Cable,
   Calendar,
   CandlestickChart,
@@ -17,6 +19,8 @@ import {
   ChevronRight,
   Cpu,
   FlaskConical,
+  GitBranch,
+  HeartPulse,
   LayoutDashboard,
   LineChart,
   ListChecks,
@@ -75,6 +79,10 @@ import CalendarPage from './pages/CalendarPage.jsx';
 import Notifications from './pages/Notifications.jsx';
 import Logs from './pages/Logs.jsx';
 import Settings from './pages/Settings.jsx';
+import IntelligenceDesk from './pages/IntelligenceDesk.jsx';
+import TradingPipeline from './pages/TradingPipeline.jsx';
+import SystemHealth from './pages/SystemHealth.jsx';
+import FailureRecovery from './pages/FailureRecovery.jsx';
 
 const AUTOMATION_CHIP = {
   ready: { label: 'AUTOMATION READY', variant: 'success' },
@@ -130,6 +138,8 @@ const NAV_ITEMS = [
   //: come from here, so a page cannot exist in one and be missing from another.
   { id: 'overview', label: 'Overview', icon: LayoutDashboard, group: 'CORE' },
   { id: 'command-centre', label: 'Command Centre', icon: Radar, group: 'CORE' },
+  { id: 'intelligence-desk', label: 'Intelligence Desk', icon: Brain, group: 'INTELLIGENCE' },
+  { id: 'trading-pipeline', label: 'Trading Pipeline', icon: GitBranch, group: 'INTELLIGENCE' },
   { id: 'engines', label: 'Engine Fleet', icon: Server, group: 'CORE' },
   { id: 'intelligence', label: 'Market Intelligence', icon: LineChart, group: 'MARKET' },
   { id: 'live-market', label: 'Live Market', icon: Activity, group: 'MARKET' },
@@ -144,6 +154,8 @@ const NAV_ITEMS = [
   { id: 'risk', label: 'Risk Management', icon: ShieldAlert, group: 'CONTROL' },
   { id: 'backtesting', label: 'Backtesting', icon: FlaskConical, group: 'ANALYTICS' },
   { id: 'analytics', label: 'Portfolio Analytics', icon: PieChart, group: 'ANALYTICS' },
+  { id: 'system-health', label: 'System Health', icon: HeartPulse, group: 'SYSTEM' },
+  { id: 'failure-recovery', label: 'Failure & Recovery', icon: AlertOctagon, group: 'SYSTEM' },
   { id: 'notifications', label: 'Notifications', icon: Bell, group: 'SYSTEM' },
   { id: 'logs', label: 'Activity & Audit Logs', icon: ScrollText, group: 'SYSTEM' },
   { id: 'settings', label: 'Settings', icon: SettingsIcon, group: 'SYSTEM' },
@@ -154,6 +166,7 @@ const NAV_ITEMS = [
 //: somebody remembers to add a label.
 const NAV_GROUPS = [
   'CORE',
+  'INTELLIGENCE',
   'MARKET',
   'STRATEGY',
   'EXECUTION',
@@ -524,6 +537,14 @@ export default function App() {
     switch (page) {
       case 'command-centre':
         return <CommandCentre {...pageProps} />;
+      case 'intelligence-desk':
+        return <IntelligenceDesk {...pageProps} />;
+      case 'trading-pipeline':
+        return <TradingPipeline {...pageProps} />;
+      case 'system-health':
+        return <SystemHealth {...pageProps} />;
+      case 'failure-recovery':
+        return <FailureRecovery {...pageProps} />;
       case 'engines':
         return <Engines {...pageProps} />;
       case 'overview':

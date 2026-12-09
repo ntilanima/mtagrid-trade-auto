@@ -14,8 +14,13 @@ only worth something if exactly one component can mint it. This is that componen
 Stage order (fixed, and a stage that refuses stops the cycle):
 
 ```
-data → proposal → risk → portfolio → authorisation → execution
+data → proposal → [scout → analyst → skeptic] → risk → portfolio → authorisation → execution
 ```
+
+The agent stages are optional: they run only when the caller supplies them, so a
+deployment with agents disabled keeps the original six-stage cycle. When they are
+supplied, a SKEPTIC veto, an agent error or an agent timeout stops the cycle **before**
+the risk gate and before any token is minted.
 
 Each stage returns a value or raises; each is bounded by ``stage_timeout_seconds`` and
 a timeout is a refusal, never an approval. The stages are **injected callables** so
@@ -39,6 +44,7 @@ from app.execution.authorisation_token import (
 )
 
 __all__ = [
+    "AGENT_STAGES",
     "CYCLE_STAGES",
     "CycleOutcome",
     "CycleRequest",
@@ -58,6 +64,10 @@ CYCLE_STAGES: tuple[str, ...] = (
     "authorisation",
     "execution",
 )
+
+#: The optional intelligence stages, inserted between ``proposal`` and ``risk`` when
+#: the caller supplies them. They are never able to approve: they can only refuse.
+AGENT_STAGES: tuple[str, ...] = ("scout", "analyst", "skeptic")
 
 STATUS_EXECUTED = "executed"
 STATUS_BLOCKED = "blocked"
@@ -249,6 +259,9 @@ class TradingCycleSupervisor:
         proposal: Callable[[CycleRequest], Any] | None = None,
         risk: Callable[[Any], Any] | None = None,
         execute: Callable[[Any, ExecutionAuthorisationToken], Any] | None = None,
+        scout: Callable[[CycleRequest], Any] | None = None,
+        analyst: Callable[[CycleRequest], Any] | None = None,
+        skeptic: Callable[[CycleRequest], Any] | None = None,
     ) -> CycleOutcome:
         """Run one cycle. Never raises for a stage refusal, timeout or error."""
 
@@ -273,6 +286,21 @@ class TradingCycleSupervisor:
             stages.append(verdict)
             if not verdict.ok:
                 return self._stop(verdict, stages)
+
+            #: Agent review runs after the strategy has proposed and before the risk
+            #: gate. A veto, failure or timeout stops the cycle here: no risk decision
+            #: is consulted and no authorisation exists to submit.
+            for name, agent_stage in (
+                ("scout", scout),
+                ("analyst", analyst),
+                ("skeptic", skeptic),
+            ):
+                if agent_stage is None:
+                    continue
+                verdict, _agent_value = self._stage(name, agent_stage, request)
+                stages.append(verdict)
+                if not verdict.ok:
+                    return self._stop(verdict, stages)
 
             verdict, _risk = self._stage("risk", risk, proposal_value)
             stages.append(verdict)

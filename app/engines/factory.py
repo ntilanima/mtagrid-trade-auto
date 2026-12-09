@@ -347,6 +347,18 @@ def build_worker(engine: dict, account: dict, service: EngineService) -> EngineW
                 getattr(config, "cycle_stage_timeout_seconds", 5.0) or 5.0
             ),
         )
+
+    #: M6: build the intelligence reviewer only when both switches are on. Agents have
+    #: no stage without a supervisor, and enabling them is a deliberate act: a veto,
+    #: error or timeout refuses the cycle before the risk gate.
+    agent_reviewer = None
+    if cycle_supervisor is not None and bool(getattr(config, "agents_enabled", False)):
+        from app.intelligence.review import AgentReviewer
+        from app.market_data.events import build_events_provider
+
+        agent_reviewer = AgentReviewer(
+            config, events_provider=build_events_provider(config)
+        )
     return EngineWorker(
         engine=engine,
         account=account,
@@ -361,5 +373,6 @@ def build_worker(engine: dict, account: dict, service: EngineService) -> EngineW
         session_check=_session_check(resolved),
         interval_seconds=int(engine.get("interval_seconds") or 60),
         cycle_supervisor=cycle_supervisor,
+        agent_reviewer=agent_reviewer,
     )
 

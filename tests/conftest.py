@@ -136,6 +136,17 @@ def app_client():
         yield client
 
 
+@pytest.fixture(autouse=True)
+def _isolate_agent_runs():
+    """The agent run store is process-wide; a test must not inherit another's runs."""
+
+    from app.intelligence.review import AGENT_RUN_STORE
+
+    AGENT_RUN_STORE.runs.clear()
+    yield
+    AGENT_RUN_STORE.runs.clear()
+
+
 @pytest.fixture()
 def clean_db():
     from app.db.database import Base, engine
@@ -143,6 +154,44 @@ def clean_db():
     Base.metadata.drop_all(bind=engine)
     Base.metadata.create_all(bind=engine)
     yield
+
+
+@pytest.fixture()
+def durable_audit_db():
+    """Create just the ``audit_chain`` table and empty it around the test."""
+
+    from app.db.database import Base, engine
+    from app.db.models import AuditChainRecord
+
+    table = AuditChainRecord.__table__
+    Base.metadata.create_all(bind=engine, tables=[table])
+    with engine.begin() as connection:
+        connection.execute(table.delete())
+    try:
+        yield table
+    finally:
+        Base.metadata.drop_all(bind=engine, tables=[table])
+
+
+@pytest.fixture()
+def durable_agent_db():
+    """Create just the ``agent_runs`` table, and drop it afterwards.
+
+    Scoped narrow on purpose: the rest of the suite must keep running on a schema
+    without the table, so a missing migration stays a covered state.
+    """
+
+    from app.db.database import Base, engine
+    from app.db.models import AgentRunRecord
+
+    table = AgentRunRecord.__table__
+    Base.metadata.create_all(bind=engine, tables=[table])
+    with engine.begin() as connection:
+        connection.execute(table.delete())
+    try:
+        yield table
+    finally:
+        Base.metadata.drop_all(bind=engine, tables=[table])
 
 
 @pytest.fixture()

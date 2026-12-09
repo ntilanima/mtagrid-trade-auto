@@ -1075,3 +1075,156 @@ class NotificationEvent(Base):
     )
     #: The engine or account that emitted it, when that is not the account itself.
     source: Mapped[str] = mapped_column(String(32), default="server")
+
+
+# ---------------------------------------------------------------------------
+# Operational incidents and recovery actions
+#
+# Incidents are derived from durable facts (alerts, execution events, engine
+# state, feed status), but they become first-class rows here: a resolved
+# incident survives the pruning of the notification that first raised it, and an
+# acknowledgement is a record with an actor and a timestamp rather than a flag.
+# ---------------------------------------------------------------------------
+
+
+class IncidentRecord(Base):
+    """One persisted operational incident.
+
+    ``id`` is the stable derived identity (``notification:<id>``,
+    ``execution:<id>``, ``engine:<id>``, ``calendar:<name>``). Re-deriving the
+    same fact updates this row instead of creating a second one, so an incident
+    has one history and one acknowledgement state.
+    """
+
+    __tablename__ = "incidents"
+    __table_args__ = (
+        Index("ix_incident_status", "status", "severity"),
+        Index("ix_incident_occurred", "last_occurrence"),
+    )
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    #: MARKET_DATA_FAILURE | BROKER_DISCONNECTION | EXECUTION_FAILURE | ...
+    category: Mapped[str] = mapped_column(String(48), index=True)
+    #: INFO | LOW | MEDIUM | HIGH | CRITICAL
+    severity: Mapped[str] = mapped_column(String(12), index=True, default="MEDIUM")
+    component: Mapped[str] = mapped_column(String(96), default="")
+    engine_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    account_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    #: DETECTED | INVESTIGATING | CONTAINED | RECOVERY_PENDING | RECOVERING |
+    #: RESOLVED | FAILED
+    status: Mapped[str] = mapped_column(String(24), default="DETECTED", index=True)
+    recovery_status: Mapped[str] = mapped_column(String(24), default="PENDING")
+    description: Mapped[str] = mapped_column(Text, default="")
+    detection_source: Mapped[str] = mapped_column(String(120), default="")
+    suspected_cause: Mapped[str] = mapped_column(String(240), default="")
+    #: ``None`` until an operator establishes one; never inferred.
+    root_cause: Mapped[str | None] = mapped_column(String(240), nullable=True)
+    first_occurrence: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_occurrence: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    evidence_reference: Mapped[str] = mapped_column(String(160), default="")
+    related_cycles: Mapped[list] = mapped_column(JSON, default=list)
+    meta: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, onupdate=_utc_now
+    )
+
+
+class RecoveryActionRecord(Base):
+    """Append-only record of one acknowledgement or recovery request.
+
+    ``changes_trading_state`` is written explicitly so an audit reader can tell a
+    request to resume automation from an actual change. This application never
+    writes ``True`` from this table's endpoints.
+    """
+
+    __tablename__ = "recovery_actions"
+    __table_args__ = (
+        Index("ix_recovery_action_incident", "incident_id", "created_at"),
+        Index("ix_recovery_action_created", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    incident_id: Mapped[str | None] = mapped_column(
+        ForeignKey("incidents.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    #: acknowledge | health_recheck | request_resume
+    action: Mapped[str] = mapped_column(String(32), index=True)
+    actor: Mapped[str] = mapped_column(String(64), default="operator")
+    #: investigated | contained | resolved | requested | recorded
+    result: Mapped[str] = mapped_column(String(24), default="recorded")
+    note: Mapped[str] = mapped_column(Text, default="")
+    changes_trading_state: Mapped[bool] = mapped_column(Boolean, default=False)
+    detail: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, index=True
+    )
+
+
+class AgentRunRecord(Base):
+    """One intelligence-agent execution, durable across restarts.
+
+    The first-class columns are the ones the desk filters and counts by. ``payload``
+    holds the complete validated :class:`~app.agents.contracts.AgentRun`, so evidence,
+    observations and structured output survive with the run and are revalidated when
+    read back rather than being trusted as loosely-typed JSON.
+    """
+
+    __tablename__ = "agent_runs"
+    __table_args__ = (
+        Index("ix_agent_run_cycle", "cycle_id", "started_at"),
+        Index("ix_agent_run_agent_started", "agent", "started_at"),
+        Index("ix_agent_run_status", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    agent: Mapped[str] = mapped_column(String(16), index=True)
+    cycle_id: Mapped[str] = mapped_column(String(64), index=True)
+    status: Mapped[str] = mapped_column(String(16), index=True)
+    code: Mapped[str] = mapped_column(String(64), default="")
+    message: Mapped[str] = mapped_column(Text, default="")
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    ended_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    duration_ms: Mapped[float] = mapped_column(Float, default=0.0)
+    error: Mapped[str] = mapped_column(Text, default="")
+    timed_out: Mapped[bool] = mapped_column(Boolean, default=False)
+    model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    prompt_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    deterministic: Mapped[bool] = mapped_column(Boolean, default=True)
+    #: The full ``AgentRun.to_dict()``; revalidated through the contract on read.
+    payload: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, index=True
+    )
+
+
+class AuditChainRecord(Base):
+    """One link in a hash-linked audit stream.
+
+    ``seq`` is per stream and unique with ``stream``. ``payload`` is the exact
+    canonical body used to compute ``record_sha256``, so verification is a pure
+    recomputation and does not depend on another table.
+    """
+
+    __tablename__ = "audit_chain"
+    __table_args__ = (
+        UniqueConstraint("stream", "seq", name="uq_audit_chain_stream_seq"),
+        Index("ix_audit_chain_stream_seq", "stream", "seq"),
+        Index("ix_audit_chain_recorded", "recorded_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    stream: Mapped[str] = mapped_column(String(32), index=True)
+    seq: Mapped[int] = mapped_column(Integer)
+    payload: Mapped[dict] = mapped_column(JSON, default=dict)
+    prev_sha256: Mapped[str] = mapped_column(String(64))
+    record_sha256: Mapped[str] = mapped_column(String(64), index=True)
+    recorded_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, index=True
+    )

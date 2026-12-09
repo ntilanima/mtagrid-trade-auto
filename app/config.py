@@ -273,6 +273,20 @@ class Settings(BaseSettings):
     backtest_spread_pips: float = 1.0
     backtest_commission_per_lot: float = 3.5
 
+    # --- economic calendar (SCOUT / SKEPTIC event awareness) -----------
+    #: ``fmp`` is the real feed (Financial Modeling Prep). ``synthetic`` is deterministic
+    #: demo data, labelled as such. ``none`` disables event awareness without
+    #: pretending the calendar was checked and found clear. A real provider with no key
+    #: reports ``available=false``; it never substitutes synthetic rows.
+    economic_events_provider: Literal["fmp", "synthetic", "none"] = "fmp"
+    economic_events_api_key: SecretStr = SecretStr("")
+    economic_events_base_url: str = (
+        "https://financialmodelingprep.com/stable/economic-calendar"
+    )
+    economic_events_timeout_seconds: float = 8.0
+    #: How long a fetched window is trusted. Also bounds retries during an outage.
+    economic_events_cache_seconds: int = 900
+
     # --- cTrader (read-only data + a separately approved orders scope) --
     #: ``demo`` or ``live`` (AM-2). A live declaration needs a live host and the
     #: AM-1 conjunction; the host and the declaration must agree in both
@@ -338,6 +352,17 @@ class Settings(BaseSettings):
     #: default because it needs a reference clock, and enabling it on a feed whose
     #: bars are legitimately old (a backfill, a replay) would refuse every cycle.
     data_guard_staleness_enabled: bool = False
+    #: M6: when true, supervised cycles also consult SCOUT, ANALYST and SKEPTIC. A
+    #: SKEPTIC veto, agent error or agent timeout refuses the cycle before the risk
+    #: gate, and a missing opinion is a refusal. Off by default so enabling it is a
+    #: deliberate act; without a supervisor the agents have no stage to run on.
+    agents_enabled: bool = False
+    #: M6: the deadline for one agent run. A missed deadline is a refusal.
+    agent_timeout_seconds: float = 5.0
+    #: How long durable agent-run history is kept. Pruning is best-effort and never
+    #: deletes a run that is still needed to explain a current decision; it only
+    #: removes rows older than this window. Set to 0 to disable pruning.
+    agent_runs_retention_days: int = 30
 
 
 
