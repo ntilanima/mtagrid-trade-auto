@@ -61,7 +61,7 @@ services:
     # Migrate, then refuse to start unless the preflight report is clean.
     command: ["sh", "-c", "alembic upgrade head && python scripts/preflight.py && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1"]
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=4).status == 200 else 1)"]
+      test: ["CMD", "python", "-c", "import urllib.request,sys; req=urllib.request.Request('http://127.0.0.1:8000/ready',headers={'Host':'auto.mtaagrid.com'}); sys.exit(0 if urllib.request.urlopen(req,timeout=4).status == 200 else 1)"]
       interval: 30s
       timeout: 5s
       start_period: 30s
