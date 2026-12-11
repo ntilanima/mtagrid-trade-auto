@@ -75,6 +75,101 @@ function engineRow(engine) {
   };
 }
 
+/** The live market-universe scan for one engine (AUTOMATIC mode only). */
+function UniversePanel({ engines }) {
+  const target = engines.find((row) => row.alive) || engines[0] || null;
+  const universeApi = useApi(
+    () => (target ? endpoints.engineUniverse(target.id) : Promise.resolve({ available: false })),
+    [target?.id],
+    { pollMs: 15000, enabled: Boolean(target) },
+  );
+  if (!target) {
+    return (
+      <Card className="p-4">
+        <div className="flex items-center justify-between">
+          <h2 className="text-sm font-semibold">Market universe</h2>
+          <Badge variant="neutral">NO ENGINE</Badge>
+        </div>
+        <p className="text-[11px] text-muted mt-1">
+          Register and start an engine to see automatic market discovery here. Configure
+          selection in Settings → Market universe.
+        </p>
+      </Card>
+    );
+  }
+  const data = universeApi.data;
+  const universe = data?.universe;
+  if (universeApi.loading && !data) {
+    return (
+      <Card className="p-4">
+        <Loading label="Reading the market universe…" />
+      </Card>
+    );
+  }
+  return (
+    <Card className="p-4 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-sm font-semibold">Market universe</h2>
+        <Badge variant={universe ? 'success' : 'neutral'}>
+          {universe ? `${universe.counts.monitored} MONITORED` : 'NO SCAN'}
+        </Badge>
+      </div>
+      <p className="text-[11px] text-muted">
+        {target.name} · automatic discovery of the broker&apos;s own instruments. Configure selection in
+        Settings → Market universe.
+      </p>
+      {universe ? (
+        <>
+          <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-2 text-xs">
+            {[
+              ['Available', universe.counts.available, 'neutral'],
+              ['Eligible', universe.counts.eligible, 'success'],
+              ['Monitored', universe.counts.monitored, 'purple'],
+              ['Opportunities', universe.counts.opportunity, 'warning'],
+              ['Blocked', universe.counts.blocked, 'danger'],
+              ['In position', universe.counts.active_position, 'success'],
+            ].map(([label, value, tone]) => (
+              <div key={label} className="p-2.5 rounded-lg bg-[#0D0F15] border border-[#1B1F2C]">
+                <div className="text-[10px] uppercase tracking-wider text-muted">{label}</div>
+                <div className="mt-1">
+                  <Badge variant={tone}>{value}</Badge>
+                </div>
+              </div>
+            ))}
+          </div>
+          <div className="text-[11px] font-mono flex flex-wrap gap-1.5">
+            {(universe.monitored || []).length ? (
+              universe.monitored.map((symbol) => (
+                <span
+                  key={symbol}
+                  className="px-2 py-0.5 rounded border border-violet-500/30 bg-violet-500/10 text-violet-200"
+                >
+                  {symbol}
+                </span>
+              ))
+            ) : (
+              <span className="text-muted">nothing eligible to monitor right now</span>
+            )}
+          </div>
+          {Object.keys(universe.blocked || {}).length ? (
+            <div className="text-[11px] text-muted space-y-0.5">
+              {Object.entries(universe.blocked).map(([symbol, reasons]) => (
+                <div key={symbol} className="font-mono">
+                  <span className="text-zinc-300">{symbol}</span> — {(reasons || []).join('; ')}
+                </div>
+              ))}
+            </div>
+          ) : null}
+        </>
+      ) : (
+        <p className="text-[11px] text-amber-200">
+          {data?.note || 'The engine has not produced an automatic scan yet.'}
+        </p>
+      )}
+    </Card>
+  );
+}
+
 export default function Engines({ notify, navigate }) {
   const enginesApi = useApi(() => endpoints.engineStatus(), [], { pollMs: 5000 });
   const accountsApi = useApi(() => endpoints.accounts(), [], { pollMs: 30000 });
@@ -321,6 +416,8 @@ export default function Engines({ notify, navigate }) {
       </Card>
 
 
+
+      <UniversePanel engines={engines} />
 
       <Card className="overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-[#1E2230]">

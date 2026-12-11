@@ -127,12 +127,19 @@ FEED_STATE = CTraderFeedState()
 
 
 class CTraderMockProvider(MarketDataProvider):
-    """Simulated feed used while Spotware/broker approval is pending."""
+    """Explicit **test double** for the cTrader feed.
+
+    No production code path constructs this: :func:`app.market_data.factory.build_provider`
+    returns the real :class:`CTraderReadOnlyProvider` for ``MARKET_DATA_PROVIDER=ctrader``
+    (which is verified in ``tests/test_market_data_provider_factory.py``).  It is
+    kept only so unit tests can exercise the rest of the platform without a socket.
+    """
 
     name = "ctrader-mock"
     is_synthetic = True
     description = (
-        "SIMULATED cTrader feed. No broker connection is made and no account data is read."
+        "SIMULATED cTrader feed (test double). No broker connection is made and "
+        "no account data is read."
     )
 
     def __init__(self, config: Settings | None = None) -> None:

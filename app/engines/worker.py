@@ -117,6 +117,8 @@ class EngineWorker:
         interval_seconds: int = 60,
         cycle_supervisor: Any | None = None,
         agent_reviewer: Any | None = None,
+        universe: Any | None = None,
+        universe_source: Any | None = None,
     ) -> None:
 
         self.engine = dict(engine)
@@ -143,6 +145,13 @@ class EngineWorker:
         #: M6: when present, the supervised cycle also runs SCOUT, ANALYST and
         #: SKEPTIC before the risk gate. ``None`` keeps the six-stage cycle.
         self.agent_reviewer = agent_reviewer
+        #: Autonomous market-universe selection (AUTOMATIC mode). ``None`` keeps
+        #: the fixed symbol list, so a manual account behaves exactly as before.
+        self.universe = universe
+        self.universe_source = universe_source
+        self.last_universe_report: Any | None = None
+        self._universe_selected: list[str] = []
+        self._universe_at = None
         #: M5: one adjudicator for this instrument's data. The verdict is stored on the
         #: worker so the supervised cycle's data stage can report it, rather than the
         #: stage inventing a second opinion.
@@ -293,12 +302,25 @@ class EngineWorker:
         # protect, trail and time out its own book even when no global cycle runs.
         self._maintain(summary)
 
-        if not self.symbols or not self.timeframes:
-            summary.notes.append("NO_INSTRUMENTS: the engine has no symbol/timeframe")
+        if not self.timeframes:
+            summary.notes.append("NO_TIMEFRAMES: the engine has no timeframe")
             self.service.heartbeat(self.engine_id, tick=True)
             return summary.to_dict()
 
-        for symbol in self.symbols:
+        active_symbols = self._active_symbols()
+        if not active_symbols:
+            automatic = self.universe is not None and getattr(
+                getattr(self.universe, "config", None), "automatic", False
+            )
+            summary.notes.append(
+                "UNIVERSE_EMPTY: no eligible instrument to evaluate"
+                if automatic
+                else "NO_INSTRUMENTS: the engine has no symbol/timeframe"
+            )
+            self.service.heartbeat(self.engine_id, tick=True)
+            return summary.to_dict()
+
+        for symbol in active_symbols:
             for timeframe in self.timeframes:
                 self._evaluate(symbol, timeframe, summary)
 
@@ -318,6 +340,67 @@ class EngineWorker:
                 self.account_id, action.code, action.message
             )
         return summary.to_dict()
+
+    def _active_symbols(self) -> list[str]:
+        """The instruments to evaluate this tick.
+
+        MANUAL mode (or no scanner) returns the engine's configured symbols
+        unchanged.  AUTOMATIC mode asks the universe scanner to discover, score
+        and rank the broker's instruments, then selects the best within the
+        monitored cap — re-scanned at most every ``reassess_seconds`` so a full
+        discovery does not run on every tick.  A scan failure falls back to the
+        configured symbols rather than wedging the engine.
+        """
+
+        scanner = self.universe
+        source = self.universe_source
+        if scanner is None or source is None or not getattr(
+            getattr(scanner, "config", None), "automatic", False
+        ):
+            return list(self.symbols)
+
+        now = datetime.now(timezone.utc)
+        ttl = float(getattr(scanner.config, "reassess_seconds", 300) or 300)
+        if (
+            self._universe_at is not None
+            and (now - self._universe_at).total_seconds() < ttl
+        ):
+            return list(self._universe_selected)
+
+        try:
+            report = scanner.scan(source, now=now)
+            selected = scanner.select(
+                report, max_monitored=scanner.config.max_monitored
+            )
+        except Exception as exc:  # noqa: BLE001 - a scan failure must not stop the engine
+            self.service.heartbeat(
+                self.engine_id,
+                tick=False,
+                error=f"universe scan failed: {type(exc).__name__}",
+            )
+            logger.warning(
+                "Market-universe scan failed; using configured symbols",
+                extra={
+                    "event": "universe_scan_failed",
+                    "engine": self.engine_id,
+                    "reason": type(exc).__name__,
+                },
+            )
+            return list(self.symbols)
+
+        self.last_universe_report = report
+        self._universe_selected = list(selected)
+        self._universe_at = now
+        logger.info(
+            "Market universe scanned",
+            extra={
+                "event": "universe_scanned",
+                "engine": self.engine_id,
+                "monitored": len(selected),
+                "eligible": sum(1 for c in report.candidates if c.eligible),
+            },
+        )
+        return list(selected)
 
     def _persist_signal(self, signal: TradeSignal) -> None:
         """Record the signal independently of whether it becomes an order.

@@ -101,6 +101,7 @@ def test_settings_document_is_typed_and_complete(client):
         "risk",
         "strategy",
         "market_data",
+        "market_universe",
         "sessions",
         "routing",
         "notifications",

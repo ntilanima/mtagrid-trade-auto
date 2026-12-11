@@ -16,6 +16,7 @@ from app.api import (
     routes_accounts,
     routes_ai,
     routes_auth,
+    routes_autonomous,
     routes_autotrader,
     routes_config_registry,
     routes_connections,
@@ -42,6 +43,7 @@ from app.config import settings
 from app.db.bootstrap import prepare_database
 from app.db.database import SessionLocal, engine
 from app.market_data.service import MarketDataService
+from app.autonomous.service import autonomous_service
 from app.observability import configure_logging, metrics
 from app.observability.notifications import notify
 from app.safety import validate_safety
@@ -196,6 +198,10 @@ def create_app() -> FastAPI:
         # marked stopped -- a restart never silently re-arms trading.
         from app.engines.supervisor import supervisor as engine_supervisor
 
+        #: The autonomous service owns the decision to re-arm an enabled account
+        #: after recovery.  Bind it to this process's supervisor.
+        autonomous_service.bind_supervisor(engine_supervisor)
+
         recovered = engine_supervisor.service.recover()
         if recovered:
             logger.warning(
@@ -218,9 +224,11 @@ def create_app() -> FastAPI:
                 },
             )
         await autotrade_scheduler.start()
+        await autonomous_service.start()
         try:
             yield
         finally:
+            await autonomous_service.stop()
             engine_supervisor.shutdown()
             await autotrade_scheduler.stop()
             notify(
@@ -304,6 +312,7 @@ def create_app() -> FastAPI:
     application.include_router(routes_paper.router)
     application.include_router(routes_ai.router)
     application.include_router(routes_autotrader.router)
+    application.include_router(routes_autonomous.router)
     application.include_router(routes_ctrader.router)
     application.include_router(routes_ctrader_oauth.router)
     application.include_router(routes_engines.router)
@@ -337,7 +346,22 @@ def create_app() -> FastAPI:
 
         db = SessionLocal()
         try:
-            provider = MarketDataService(db, settings).health()
+            try:
+                provider = MarketDataService(db, settings).health()
+            except Exception as exc:  # noqa: BLE001 - report, never 500 the probe
+                # A real-provider refusal (missing approval/credentials/transport)
+                # is reported here rather than crashing the health probe.  There is
+                # no synthetic fallback any more, so this is the honest signal.
+                provider = {
+                    "healthy": False,
+                    "simulated": False,
+                    "verified": False,
+                    "configured_provider": settings.market_data_provider,
+                    "detail": (
+                        "market data provider unavailable: "
+                        f"{type(exc).__name__}: {str(exc)[:200]}"
+                    ),
+                }
         finally:
             db.close()
         return {

@@ -378,6 +378,7 @@ export const endpoints = {
   // --- engine supervision (M4) -------------------------------------------
   engineStatus: () => api.get('/api/engines'),
   engine: (engineId) => api.get(`/api/engines/${engineId}`),
+  engineUniverse: (engineId) => api.get(`/api/engines/${engineId}/universe`),
   startEngine: (engineId) => api.post(`/api/engines/${engineId}/start`, {}),
   pauseEngine: (engineId) => api.post(`/api/engines/${engineId}/pause`, {}),
   resumeEngine: (engineId) => api.post(`/api/engines/${engineId}/resume`, {}),
@@ -395,6 +396,16 @@ export const endpoints = {
     }),
   emergencyStopEngines: (reason) =>
     api.post('/api/engines/emergency-stop', { reason: reason || 'operator emergency stop' }),
+
+  // --- autonomous trading service -----------------------------------------
+  //: The persistent service that keeps enabled accounts trading. `enable` sets
+  //: desired_state=RUNNING and starts the worker; it persists across restarts.
+  autonomousStatus: () => api.get('/api/autonomous'),
+  autonomousReconcile: () => api.post('/api/autonomous/reconcile', {}),
+  autonomousEnable: (accountId) =>
+    api.post(`/api/autonomous/accounts/${accountId}/enable`, {}),
+  autonomousDisable: (accountId) =>
+    api.post(`/api/autonomous/accounts/${accountId}/disable`, {}),
 
   // --- account risk and exposure (M5) ------------------------------------
   // --- MT5 connector ------------------------------------------------------

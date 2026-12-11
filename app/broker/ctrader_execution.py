@@ -100,11 +100,15 @@ class CTraderExecutionBackend(Protocol):
 
 
 class SimulatedCTraderExecutionBackend:
-    """Deterministic execution backend for tests and paper rehearsal.
+    """Deterministic execution backend — an explicit **test double**.
 
     It answers with the documented ``ProtoOAExecutionEvent`` shape so the
     decoding path is the same one a real session uses, and it never opens a
-    socket.
+    socket.  In the running application this backend is only reached when a test
+    injects it (``build_account_execution_adapter(..., backend=...)``) or when a
+    sandbox deliberately sets ``CTRADER_EXECUTION_SIMULATED=true``.  A production
+    deployment sets ``CTRADER_EXECUTION_SIMULATED=false`` and the adapter builds
+    the real :class:`~app.broker.ctrader_execution_transport.CTraderWebSocketExecutionBackend`.
 
     Every payload it emits carries the account id from configuration
     (:meth:`account_id`), so a simulated fill is attributed to the account that

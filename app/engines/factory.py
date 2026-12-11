@@ -77,6 +77,7 @@ def scoped_settings(
         "strategy": {},
         "sessions": {},
         "market_data": {},
+        "market_universe": {},
     }
     try:
         from app.config_registry import registry
@@ -242,6 +243,57 @@ def build_execution_adapter(
 _execution_adapter = build_execution_adapter
 
 
+class _WorkerUniverseSource:
+    """Binds the universe scanner to this worker's broker adapter and feed.
+
+    AUTOMATIC discovery uses the adapter's instrument table — the broker's real
+    symbols, already restricted to the supported set — so the platform never
+    assumes a broker symbol is tradable. MANUAL mode offers the account's
+    configured symbols so a universe report can still be rendered. Every read is
+    honest: no quote, candle or position is invented.
+    """
+
+    def __init__(
+        self,
+        *,
+        adapter: Any,
+        market_data: Any,
+        configured_symbols: list[str],
+        automatic: bool,
+    ) -> None:
+        self._adapter = adapter
+        self._market_data = market_data
+        self._configured = [str(s).upper() for s in configured_symbols]
+        self._automatic = automatic
+
+    def available_symbols(self) -> list[str]:
+        if self._automatic and self._adapter is not None:
+            try:
+                return list(self._adapter.instruments().keys())
+            except Exception:  # noqa: BLE001 - a spec read failure is "nothing"
+                return list(self._configured)
+        return list(self._configured)
+
+    def quote(self, symbol: str) -> Any:
+        if self._adapter is None:
+            return None
+        try:
+            return self._adapter.quote(symbol)
+        except Exception:  # noqa: BLE001 - no quote is not a crash
+            return None
+
+    def candles(self, symbol: str, timeframe: str, limit: int) -> Any:
+        return self._market_data(symbol, timeframe, limit)
+
+    def open_symbols(self) -> list[str]:
+        if self._adapter is None:
+            return []
+        try:
+            return [str(position.symbol) for position in self._adapter.positions()]
+        except Exception:  # noqa: BLE001 - no positions is a safe default
+            return []
+
+
 def build_worker(engine: dict, account: dict, service: EngineService) -> EngineWorker:
     """Construct the worker the supervisor will drive.
 
@@ -331,6 +383,22 @@ def build_worker(engine: dict, account: dict, service: EngineService) -> EngineW
         )
 
     history_limit = int(resolved.get("market_data", {}).get("history_bars", 400))
+    #: Autonomous market-universe selection. The scanner is always built so the
+    #: console can render the universe; the worker only *uses* it in AUTOMATIC
+    #: mode, so a MANUAL account keeps its exact previous behaviour.
+    from app.market_universe import MarketUniverseScanner, UniverseConfig
+
+    universe_config = UniverseConfig.from_values(resolved.get("market_universe"))
+    session_check = _session_check(resolved)
+    universe_scanner = MarketUniverseScanner(
+        universe_config, session_check=session_check
+    )
+    universe_source = _WorkerUniverseSource(
+        adapter=adapter,
+        market_data=market_data,
+        configured_symbols=[str(item).upper() for item in (engine.get("symbols") or [])],
+        automatic=universe_config.automatic,
+    )
     #: M7: build the cycle supervisor when the deployment asks for supervised cycles.
     #: It shares the execution engine's own portfolio guard (when one is set) so the
     #: reduction is applied once, before the authorisation is issued.
@@ -372,9 +440,11 @@ def build_worker(engine: dict, account: dict, service: EngineService) -> EngineW
         snapshot=snapshot,
         config=config,
         history_limit=history_limit,
-        session_check=_session_check(resolved),
+        session_check=session_check,
         interval_seconds=int(engine.get("interval_seconds") or 60),
         cycle_supervisor=cycle_supervisor,
         agent_reviewer=agent_reviewer,
+        universe=universe_scanner,
+        universe_source=universe_source,
     )
 

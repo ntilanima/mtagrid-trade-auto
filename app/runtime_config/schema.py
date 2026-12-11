@@ -514,6 +514,126 @@ class MarketDataSettings(BaseModel):
     )
 
 
+class MarketUniverseSettings(BaseModel):
+    """Autonomous market discovery: which instruments an engine may evaluate.
+
+    In ``automatic`` mode the engine discovers the broker's symbols and ranks
+    eligible instruments; in ``manual`` mode it evaluates only the account's
+    configured symbols. Every value here is a *selection* policy — it can never
+    widen a risk limit, which the risk gate still enforces on every order.
+    """
+
+    mode: Literal["automatic", "manual"] = text(
+        "manual",
+        label="Selection mode",
+        help_text=(
+            "automatic discovers and ranks every eligible instrument the broker "
+            "offers; manual evaluates only the account's configured symbols."
+        ),
+        options=("automatic", "manual"),
+    )
+    asset_classes: list[str] = Field(
+        default_factory=lambda: ["fx", "metal"],
+        json_schema_extra={
+            "label": "Permitted asset classes",
+            "help": "Only these classes are eligible in automatic mode.",
+            "kind": "list",
+            "advanced": False,
+            "requires_restart": False,
+            "requires_reconnect": False,
+            "options": ["fx", "metal"],
+        },
+    )
+    preferred_instruments: list[str] = Field(
+        default_factory=list,
+        json_schema_extra={
+            "label": "Preferred instruments",
+            "help": "These rank higher in automatic mode (a small score bonus).",
+            "kind": "list",
+            "advanced": False,
+            "requires_restart": False,
+            "requires_reconnect": False,
+        },
+    )
+    excluded_instruments: list[str] = Field(
+        default_factory=list,
+        json_schema_extra={
+            "label": "Excluded instruments",
+            "help": "Never monitored or traded, even in automatic mode.",
+            "kind": "list",
+            "advanced": False,
+            "requires_restart": False,
+            "requires_reconnect": False,
+        },
+    )
+    max_monitored: int = num(
+        8,
+        label="Maximum monitored instruments",
+        help_text="Cap on how many instruments are evaluated each cycle.",
+        minimum=1,
+        maximum=50,
+    )
+    min_suitability_score: float = num(
+        0.0,
+        label="Minimum suitability score",
+        help_text="0–1. Eligible instruments scoring below this are not monitored.",
+        minimum=0.0,
+        maximum=1.0,
+        step=0.05,
+    )
+    max_spread_pips: float = num(
+        2.0,
+        label="Maximum spread (scan)",
+        help_text="Instruments whose spread is wider than this are blocked while scanning.",
+        minimum=0.1,
+        maximum=20.0,
+        step=0.1,
+        unit="pips",
+    )
+    min_volatility_atr_pct: float = num(
+        0.0,
+        label="Minimum volatility (ATR %)",
+        help_text="ATR as a percentage of price; below this an instrument is too quiet to monitor.",
+        minimum=0.0,
+        maximum=10.0,
+        step=0.01,
+        unit="%",
+    )
+    assessment_timeframe: str = text(
+        "H1",
+        label="Assessment timeframe",
+        help_text="Timeframe used to assess volatility, activity and data quality.",
+        options=("M5", "M15", "M30", "H1", "H4", "D1"),
+    )
+    reassess_seconds: int = num(
+        300,
+        label="Reassess interval",
+        help_text="How often the universe is re-scanned and re-ranked.",
+        minimum=10,
+        maximum=3600,
+        step=10,
+        unit="s",
+    )
+
+    @field_validator("asset_classes")
+    @classmethod
+    def _valid_asset_classes(cls, value: list[str]) -> list[str]:
+        allowed = ("fx", "metal")
+        cleaned = [str(item).strip().lower() for item in value if str(item).strip()]
+        unknown = [item for item in cleaned if item not in allowed]
+        if unknown:
+            raise ValueError(f"unknown asset class(es): {', '.join(unknown)}")
+        if not cleaned:
+            raise ValueError("at least one asset class is required")
+        return sorted(set(cleaned))
+
+    @field_validator("preferred_instruments", "excluded_instruments")
+    @classmethod
+    def _normalise_symbols(cls, value: list[str]) -> list[str]:
+        cleaned = [item.strip().upper() for item in value if item and item.strip()]
+        return sorted(set(cleaned))
+
+
 class SessionSettings(BaseModel):
     """Optional trading-session filter. Ships disabled, so behaviour is unchanged."""
 
@@ -722,6 +842,7 @@ class RuntimeSettings(BaseModel):
     risk: RiskSettings = Field(default_factory=RiskSettings)
     strategy: StrategySettings = Field(default_factory=StrategySettings)
     market_data: MarketDataSettings = Field(default_factory=MarketDataSettings)
+    market_universe: MarketUniverseSettings = Field(default_factory=MarketUniverseSettings)
     sessions: SessionSettings = Field(default_factory=SessionSettings)
     routing: RoutingSettings = Field(default_factory=RoutingSettings)
     notifications: NotificationSettings = Field(default_factory=NotificationSettings)
@@ -735,6 +856,7 @@ SECTION_MODELS: dict[str, type[BaseModel]] = {
     "risk": RiskSettings,
     "strategy": StrategySettings,
     "market_data": MarketDataSettings,
+    "market_universe": MarketUniverseSettings,
     "sessions": SessionSettings,
     "routing": RoutingSettings,
     "notifications": NotificationSettings,
@@ -746,6 +868,7 @@ SECTION_LABELS = {
     "risk": "Risk management",
     "strategy": "Strategy configuration",
     "market_data": "Market data",
+    "market_universe": "Market universe",
     "sessions": "Trading sessions",
     "routing": "Broker routing",
     "notifications": "Notifications",

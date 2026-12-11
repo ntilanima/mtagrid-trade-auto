@@ -148,6 +148,36 @@ def reconcile_engine(engine_id: str, request: Request) -> dict[str, Any]:
         raise _http(exc) from exc
 
 
+@router.get("/{engine_id}/universe")
+def engine_universe(engine_id: str) -> dict[str, Any]:
+    """The engine's latest market-universe scan (AUTOMATIC mode).
+
+    Returns the live scan the running engine last produced: which instruments are
+    available, eligible, monitored, holding opportunities, blocked, and holding
+    positions. In MANUAL mode, or when the engine is not running here, there is
+    no automatic universe to report and ``available`` is false with a reason.
+    """
+
+    try:
+        EngineService().get(engine_id)
+    except EngineStateError as exc:
+        raise _http(exc) from exc
+    report = supervisor.universe_report(engine_id)
+    return {
+        "engine_id": engine_id,
+        "available": report is not None,
+        "universe": report,
+        "note": (
+            None
+            if report is not None
+            else (
+                "No automatic universe: the engine is stopped, or its market "
+                "selection mode is MANUAL."
+            )
+        ),
+    }
+
+
 @router.post("/emergency-stop")
 def emergency_stop(payload: EmergencyStopRequest | None = None) -> dict[str, Any]:
     """Halt the durable kill switch and stop every engine."""

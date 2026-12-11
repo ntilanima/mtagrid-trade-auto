@@ -400,7 +400,12 @@ class EngineService:
                     continue
                 previous = row.state
                 row.state = EngineState.STOPPED
-                row.desired_state = EngineState.STOPPED
+                #: ``desired_state`` is the operator's intent and is deliberately
+                #: preserved here.  The worker (``state``) is not running after a
+                #: restart, but the wish to trade survives it; the autonomous
+                #: service (or an explicit operator start) re-arms eligible
+                #: engines after validating readiness.  Clearing intent here
+                #: would make a restart indistinguishable from a deliberate stop.
                 row.owner = ""
                 row.stopped_at = _utc_now()
                 row.last_error = (

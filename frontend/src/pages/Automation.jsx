@@ -183,6 +183,117 @@ function AutomationLoop({ automation }) {
   );
 }
 
+/**
+ * The persistent autonomous trading service: the control that turns a
+ * registered, enabled account into a live engine that starts on boot, recovers
+ * after a failure or restart, and keeps monitoring. This is the one place the
+ * operator enables autonomous trading; after that the backend owns the loop.
+ */
+function AutonomousServiceCard({ notify, refreshStatus }) {
+  const service = useApi(() => endpoints.autonomousStatus(), [], { pollMs: 15000 });
+  const [busy, setBusy] = useState(null);
+  const data = service.data;
+  const rows = data?.engines || [];
+
+  const act = async (label, fn, ok) => {
+    setBusy(label);
+    try {
+      await fn();
+      await service.refresh();
+      refreshStatus?.();
+      notify?.(ok || `${label} completed`);
+    } catch (err) {
+      notify?.(err.message || `${label} failed`, 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <Card className="p-4 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-sm font-semibold">Autonomous trading service</h2>
+        <Badge variant={data?.running ? 'success' : data ? 'warning' : 'neutral'}>
+          {data?.running ? 'RUNNING' : data ? 'IDLE' : 'NO DATA'}
+        </Badge>
+      </div>
+      <p className="text-[11px] text-muted">
+        The service starts every enabled account&apos;s engine on boot, keeps it running, and recovers it
+        after a failure or restart. Enabling an account persists its intent across restarts — configure
+        once, then the backend owns the loop.
+      </p>
+      {rows.length ? (
+        <div className="space-y-1.5 text-xs">
+          {rows.map((row) => {
+            const live = Boolean(row.live);
+            const desired = row.desired_state || 'STOPPED';
+            const tone =
+              row.state === 'ERROR'
+                ? 'danger'
+                : live
+                  ? 'success'
+                  : desired === 'RUNNING'
+                    ? 'warning'
+                    : 'neutral';
+            return (
+              <div
+                key={row.engine_id}
+                className="flex flex-wrap items-center justify-between gap-2 p-2 rounded bg-[#0B0D12] border border-[#1E2230]"
+              >
+                <div className="min-w-0">
+                  <div className="font-semibold truncate">{row.account || row.engine_id}</div>
+                  <div className="font-mono text-[10px] text-muted">
+                    {row.state} · desired {desired} · {live ? 'live' : 'not live'}
+                    {row.last_error ? ` · ${row.last_error}` : ''}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Badge variant={tone}>{live ? 'RUNNING' : row.state}</Badge>
+                  <Button
+                    variant="success"
+                    disabled={busy !== null || desired === 'RUNNING'}
+                    onClick={() =>
+                      act('Enable', () => endpoints.autonomousEnable(row.account_id), 'Autonomous trading enabled')
+                    }
+                  >
+                    Enable
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    disabled={busy !== null || desired !== 'RUNNING'}
+                    onClick={() =>
+                      act('Disable', () => endpoints.autonomousDisable(row.account_id), 'Autonomous trading disabled')
+                    }
+                  >
+                    Disable
+                  </Button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        <p className="text-xs text-muted">
+          No engine is registered yet. Add an account and strategy in Settings → Account registry first.
+        </p>
+      )}
+      <div className="flex items-center gap-2">
+        <Button
+          variant="secondary"
+          disabled={busy !== null}
+          onClick={() => act('Reconcile', endpoints.autonomousReconcile, 'Reconciled')}
+        >
+          <RefreshCw className="w-3.5 h-3.5" /> Reconcile now
+        </Button>
+        <span className="text-[10px] text-muted">
+          Starts any enabled account whose engine is not running.
+        </span>
+      </div>
+    </Card>
+  );
+}
+
+
 export default function Automation({ status, refreshStatus, notify }) {
   const autotrader = useApi(() => endpoints.autotrader(), [], { pollMs: 20000 });
   const [busy, setBusy] = useState(null);
@@ -366,6 +477,7 @@ export default function Automation({ status, refreshStatus, notify }) {
 
       <ErrorNote error={status ? null : 'status is unavailable, so the automation loop below is not shown'} />
       <AutomationLoop automation={automation} />
+      <AutonomousServiceCard notify={notify} refreshStatus={refreshStatus} />
 
       {data ? (
         <>

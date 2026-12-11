@@ -1,5 +1,5 @@
 /**
- * Settings centre — 16 tabs.
+ * Settings centre — 17 tabs.
  *
  * Seven tabs are generated from the backend schema; the rest report state the
  * deployment owns (brokers, accounts, the account registry, the MT5 transport
@@ -38,6 +38,7 @@ const TABS = [
   { id: 'risk', label: 'Risk management', kind: 'section', section: 'risk' },
   { id: 'strategy', label: 'Strategy configuration', kind: 'section', section: 'strategy' },
   { id: 'market-data', label: 'Market data', kind: 'section', section: 'market_data' },
+  { id: 'market-universe', label: 'Market universe', kind: 'section', section: 'market_universe' },
   { id: 'sessions', label: 'Trading sessions', kind: 'section', section: 'sessions' },
   { id: 'execution', label: 'Execution permissions', kind: 'section', section: 'restrictions' },
   { id: 'notifications', label: 'Notifications', kind: 'section', section: 'notifications' },

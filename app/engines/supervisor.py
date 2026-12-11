@@ -206,7 +206,9 @@ class EngineSupervisor:
             self.service.transition(
                 engine_id,
                 EngineState.ERROR,
-                desired=EngineState.STOPPED,
+                #: Preserve the operator's intent (desired_state) so the autonomous
+                #: service can retry a transient failure.  ``state`` is ERROR; the
+                #: wish to run is unchanged.  Bounded retries live in the service.
                 error=f"startup failed: {type(exc).__name__}: {exc}",
                 release_owner=True,
             )
@@ -409,6 +411,18 @@ class EngineSupervisor:
                 stopped.append(engine["engine_id"])
         return {"halted": halted, "stopped": sorted(set(stopped)), "reason": reason}
 
+    def universe_report(self, engine_id: str) -> dict[str, Any] | None:
+        """The engine's most recent market-universe scan, if it has run one.
+
+        ``None`` when the engine is not running here or is in MANUAL mode (no
+        scan). This reads the worker's own last report rather than re-scanning,
+        so the answer is exactly what the engine last decided.
+        """
+
+        worker = self._worker_for(engine_id)
+        report = getattr(worker, "last_universe_report", None) if worker else None
+        return None if report is None else report.to_dict()
+
     def reconcile_engine(self, engine_id: str) -> dict[str, Any]:
         """Re-reconcile the book without restarting the loop."""
 
@@ -451,7 +465,7 @@ class EngineSupervisor:
             self.service.transition(
                 engine_id,
                 EngineState.ERROR,
-                desired=EngineState.STOPPED,
+                #: Preserve intent; the autonomous service retries bounded times.
                 error=f"tick failed: {type(exc).__name__}: {exc}",
             )
             self._stop_thread(engine_id)
@@ -507,7 +521,7 @@ class EngineSupervisor:
                 self.service.transition(
                     engine_id,
                     EngineState.ERROR,
-                    desired=EngineState.STOPPED,
+                    #: Preserve intent; the autonomous service retries bounded times.
                     error=f"tick failed: {type(exc).__name__}: {exc}",
                 )
                 notifications.notify_async(
@@ -587,7 +601,7 @@ class EngineSupervisor:
             self.service.transition(
                 engine_id,
                 EngineState.ERROR,
-                desired=EngineState.STOPPED,
+                #: Preserve intent; the autonomous service retries bounded times.
                 error=f"could not start the engine process: {type(exc).__name__}: {exc}",
                 release_owner=True,
             )
@@ -648,7 +662,7 @@ class EngineSupervisor:
             self.service.transition(
                 engine_id,
                 EngineState.ERROR,
-                desired=EngineState.STOPPED,
+                #: Preserve intent; the autonomous service retries bounded times.
                 error=f"engine process exited unexpectedly (code {code})",
                 release_owner=True,
             )
