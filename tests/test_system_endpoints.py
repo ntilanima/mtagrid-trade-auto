@@ -13,7 +13,10 @@ def test_readiness_reports_every_check(client):
         "market_data",
         "kill_switch",
         "execution_authorisation",
+        "automation",
     }
+    assert body["checks"]["automation"]["ok"] in (True, False)
+    assert body["automation"]["state"] in ("ready", "idle", "halted")
     assert body["checks"]["database"]["ok"] is True
     assert body["authorisation"]["real_money_authorised"] is False
     assert body["kill_switch"]["halted"] is False

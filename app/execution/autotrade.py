@@ -18,6 +18,7 @@ refusal returns a reason instead of raising, so the caller can show it.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from datetime import datetime, timezone
 
@@ -44,6 +45,153 @@ def _refusal(reason: str, detail: str, **extra) -> dict:
         "detail": detail,
         **extra,
     }
+
+
+def _agent_gate(
+    cfg: Settings,
+    engine: ExecutionEngine,
+    *,
+    broker: str,
+    symbol: str,
+    timeframe: str,
+    signal: TradeSignal,
+    bars: int,
+) -> dict | None:
+    """Run the intelligence agents before the scheduler's order.
+
+    The scheduler submits through the shared engine, which has no supervisor,
+    so ``AGENTS_ENABLED`` used to have no effect on cycles it drove. The same
+    three stages the supervised worker runs are applied here; a veto, error or
+    timeout refuses the cycle and nothing reaches the broker.
+
+    ``None`` means the review passed or was not enabled.
+    """
+
+    if not (
+        bool(getattr(cfg, "agents_enabled", False))
+        and bool(getattr(cfg, "supervised_cycles_enabled", False))
+    ):
+        return None
+
+    from app.agents.contracts import EvidenceRef
+    from app.intelligence.review import AgentReviewer
+    from app.market_data.events import build_events_provider
+
+    reviewer = AgentReviewer(cfg, events_provider=build_events_provider(cfg))
+    quote = engine.quotes(symbol).get(broker)
+    quote_age_minutes: float | None = None
+    spread_pips: float | None = None
+    if quote is not None:
+        quote_age_minutes = max(
+            0.0, (datetime.now(timezone.utc) - quote.time).total_seconds() / 60.0
+        )
+        try:
+            spread_pips = quote.spread_pips(
+                engine.adapters[broker].instrument(symbol)
+            )
+        except Exception:  # pragma: no cover - an unknown symbol has no spec
+            spread_pips = None
+
+    bar_time = getattr(signal, "bar_time", None)
+    evidence = (
+        EvidenceRef(source="strategy", ref=f"{symbol}:{timeframe}", as_of=bar_time),
+    )
+    proposal = {
+        "instrument": symbol,
+        "timeframe": timeframe,
+        "direction": signal.direction,
+        "entry_price": float(signal.entry_price),
+        "stop_price": float(signal.stop_price),
+        "target_price": float(signal.target_price),
+        "strategy": signal.strategy,
+        #: The strategy publishes no confidence; a neutral value is recorded
+        #: rather than an invented one.
+        "confidence": 0.5,
+        "reasons": list(getattr(signal, "reasons", ()) or ()),
+        "invalidations": [],
+        "evidence": [ref.model_dump(mode="json") for ref in evidence],
+    }
+    observations = {
+        "spread_pips": spread_pips,
+        "max_spread_pips": getattr(cfg, "max_spread_pips", None),
+        "atr": float(getattr(signal, "atr", 0.0) or 0.0),
+        "history_bars": int(bars),
+        "session_open": None,
+        "quote_age_minutes": quote_age_minutes,
+        "account_id": str(getattr(engine, "account_id", "") or ""),
+    }
+    #: The agent context caps ``cycle_id`` at 64 characters, so this is a
+    #: stable digest rather than a concatenation of the whole description.
+    cycle_key = (
+        f"autotrade|{signal.strategy}|{symbol}|{timeframe}|"
+        f"{bar_time.isoformat() if bar_time else ''}"
+    )
+    stages = reviewer.stages(
+        cycle_id="autotrade:" + hashlib.sha256(cycle_key.encode()).hexdigest()[:16],
+        account_id=observations["account_id"],
+        broker=broker,
+        environment=engine.mode.value,
+        instrument=symbol,
+        timeframe=timeframe,
+        observations=observations,
+        proposal=proposal,
+        evidence=evidence,
+        generated_at=bar_time,
+    )
+    for name in ("scout", "analyst", "skeptic"):
+        try:
+            outcome = stages[name]()
+        except Exception as exc:  # noqa: BLE001 - an agent fault is a refusal
+            return {
+                "stage": name,
+                "ok": False,
+                "code": f"{name.upper()}_ERROR",
+                "message": f"the {name} stage failed: {type(exc).__name__}",
+            }
+        if isinstance(outcome, dict) and outcome.get("ok") is False:
+            return {"stage": name, **outcome}
+    return None
+
+
+def _persist_signal(
+    session,
+    *,
+    signal: TradeSignal,
+    cfg: Settings,
+    broker: str,
+    source: str,
+) -> None:
+    """Record the signal the cycle acted on.
+
+    The execution ledger answers "what was sent"; this table answers "what was
+    seen". It used to stay empty for scheduler cycles because only research
+    paths wrote it. A duplicate bar is expected (the same closed bar is
+    evaluated every tick) and is not an error.
+    """
+
+    if session is None:
+        return
+
+    try:
+        from app.execution.signals import persist_signal
+
+        persist_signal(
+            session,
+            signal=signal,
+            config=cfg,
+            source=source,
+            execution="AUTOTRADE",
+        )
+        session.commit()
+    except Exception as exc:  # noqa: BLE001 - the trade does not depend on this
+        try:
+            session.rollback()
+        except Exception:  # noqa: BLE001 - a broken session must not fail the trade
+            pass
+        logger.warning(
+            "Signal could not be persisted",
+            extra={"event": "signal_persist_failed", "reason": type(exc).__name__},
+        )
 
 
 def run_cycle(
@@ -124,11 +272,41 @@ def run_cycle(
         )
 
     age = bundle.quality.get("last_bar_age_minutes")
+    allowed = cfg.max_bar_age_minutes(timeframe)
+    if age is not None and float(age) > allowed:
+        #: ``get_candles`` only syncs when the stored series is more than two
+        #: bars old, so a series between the trading limit and that threshold
+        #: was served stale and the cycle refused. Ask for a refresh once, then
+        #: judge the refreshed age; a failed refresh is still a refusal below.
+        try:
+            market.sync(symbol, timeframe, limit=int(limit or 400))
+            bundle = market.get_candles(
+                symbol, timeframe, limit=int(limit or 400), auto_sync=False
+            )
+            frame = bundle.frame
+            age = bundle.quality.get("last_bar_age_minutes")
+        except Exception as exc:  # noqa: BLE001 - the stale gate below decides
+            logger.warning(
+                "Market data refresh failed before the cycle",
+                extra={
+                    "event": "autotrade_refresh_failed",
+                    "symbol": symbol,
+                    "timeframe": timeframe,
+                    "reason": type(exc).__name__,
+                },
+            )
+    if bundle.is_synthetic:
+        return _refusal(
+            "SYNTHETIC_DATA",
+            f"the {bundle.source} feed is simulated; a broker order needs "
+            "genuine market data",
+            broker=broker,
+            provider=bundle.source,
+        )
     if age is None:
         return _refusal(
             "STALE_DATA", "the newest closed bar has no measurable age", broker=broker
         )
-    allowed = cfg.max_bar_age_minutes(timeframe)
     if float(age) > allowed:
         return _refusal(
             "STALE_DATA",
@@ -148,6 +326,13 @@ def run_cycle(
             broker=broker,
         )
     signal = strategy.evaluate(strategy.prepare(frame))
+    if signal is not None:
+        #: Attach the identity and validity window before review, persistence
+        #: or submission: an unnamed plan cannot be audited, and a plan with no
+        #: expiry can be executed long after the bar it came from.
+        from app.execution.signals import enrich_signal
+
+        signal = enrich_signal(signal, timeframe=timeframe)
     if signal is None:
         return {
             "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -160,6 +345,33 @@ def run_cycle(
             "timeframe": timeframe,
             "last_bar_age_minutes": float(age),
         }
+
+    veto = _agent_gate(
+        cfg,
+        engine,
+        broker=broker,
+        symbol=symbol,
+        timeframe=timeframe,
+        signal=signal,
+        bars=len(frame),
+    )
+    if veto is not None:
+        logger.info(
+            "Agent review refused the autotrade cycle",
+            extra={"event": "agent_veto", "stage": veto.get("stage"), "code": veto.get("code")},
+        )
+        return _refusal(
+            str(veto.get("code") or "AGENT_VETO"),
+            str(veto.get("message") or "the agent review refused the cycle"),
+            broker=broker,
+            symbol=symbol,
+            timeframe=timeframe,
+            agent=veto,
+        )
+
+    _persist_signal(
+        session, signal=signal, cfg=cfg, broker=broker, source=bundle.source
+    )
 
     report = engine.submit(signal)
     payload = report.to_dict()

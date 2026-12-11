@@ -191,3 +191,12 @@ class TestCompare:
         result = compare_paper_and_broker(session, broker_positions=[])
         assert result["available"] is False
         assert "reason" in result
+
+
+def test_a_sandbox_ledger_is_reported_as_a_separate_book(session):
+    _account(session)
+
+    result = compare_paper_and_broker(session, broker_positions=[])
+
+    assert result["comparable"] is False
+    assert result["basis"] == "independent_ledgers"

@@ -151,6 +151,12 @@ def _isolate_agent_runs():
 def clean_db():
     from app.db.database import Base, engine
 
+    #: Import every model before create_all.  Without this, a test module that
+    #: imported only one model (test_execution imports ExecutionRecord) created a
+    #: schema missing unrelated tables such as ``audit_chain``, and the suite
+    #: passed only because an earlier module had happened to create them.
+    import app.db.models  # noqa: F401 - registers every table on Base.metadata
+
     Base.metadata.drop_all(bind=engine)
     Base.metadata.create_all(bind=engine)
     yield

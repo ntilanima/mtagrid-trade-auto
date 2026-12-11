@@ -238,3 +238,18 @@ def test_no_registered_account_builds_no_adapter():
 
     assert adapters == {}
     assert provenance == {}
+
+
+def test_an_mt5_account_without_a_bridge_is_not_eligible():
+    """Stored credentials are not a connection; eligibility must say so."""
+
+    config = Settings(
+        _env_file=None,
+        mt5_enabled=True,
+        mt5_simulated=False,
+        mt5_bridge_url="",
+        mt5_bridge_token="",
+    )
+    row = account(broker="mt5", name="MT5 demo")
+
+    assert executability(row, config) == "BROKER_NOT_CONFIGURED"

@@ -438,7 +438,8 @@ def test_a_worker_skeptic_veto_prevents_the_order(clean_db):
         title="ECB emergency decision",
         currency="EUR",
         impact="high",
-        scheduled_at=datetime(2026, 1, 5, 11, tzinfo=timezone.utc),
+        scheduled_at=datetime.now(timezone.utc).replace(microsecond=0)
+        + timedelta(hours=1),
     )
     provider.add_event(event)
     try:

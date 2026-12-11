@@ -48,7 +48,7 @@ export default function IntelligenceDesk() {
     <div className="space-y-5">
       <SectionHeader
         title="Intelligence desk"
-        subtitle="Multi-agent trading intelligence and governance. Runs are read from durable agent_runs history and survive a restart."
+        subtitle="Multi-agent trading intelligence and governance. Agent records come from durable agent_runs; the deterministic guards are read from execution_events."
         badge={data ? <StatusBadge status={data.overall} /> : <Badge variant="purple">SERVER-VERIFIED</Badge>}
         right={<LiveBadge state={query.live} />}
       />
@@ -60,11 +60,11 @@ export default function IntelligenceDesk() {
         <>
           <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-2.5">
             <StatTile label="Active cycle" value={data.active_cycle_id ? data.active_cycle_id.slice(0, 14) : '—'} source="AGENT RUNS" />
-            <StatTile label="Active agents" value={data.active_agents} source="AGENT RUNS" />
-            <StatTile label="Completed" value={data.completed_tasks} tone="positive" source="AGENT RUNS" />
-            <StatTile label="Blocked" value={data.blocked_decisions} tone="warning" source="AGENT RUNS" />
-            <StatTile label="Failed" value={data.failed_tasks} tone={data.failed_tasks ? 'negative' : 'neutral'} source="AGENT RUNS" />
-            <StatTile label="Last update" value={data.last_update ? timestamp(data.last_update).slice(11, 19) : '—'} source="AGENT RUNS" />
+            <StatTile label="Active agents" value={data.active_agents} source="RUNS + EVENTS" />
+            <StatTile label="Completed" value={data.completed_tasks} tone="positive" source="RUNS + EVENTS" />
+            <StatTile label="Blocked" value={data.blocked_decisions} tone="warning" source="RUNS + EVENTS" />
+            <StatTile label="Failed" value={data.failed_tasks} tone={data.failed_tasks ? 'negative' : 'neutral'} source="RUNS + EVENTS" />
+            <StatTile label="Last update" value={data.last_update ? timestamp(data.last_update).slice(11, 19) : '—'} source="RUNS + EVENTS" />
           </div>
 
           <Card className="p-4">
@@ -109,14 +109,14 @@ export default function IntelligenceDesk() {
               <div className="flex flex-wrap items-center gap-2 mb-3">
                 <h2 className="text-sm font-semibold text-zinc-100 mr-auto">Activity stream</h2>
                 <Badge variant={data.persisted ? 'success' : 'warning'}>
-                  {data.persisted ? 'PERSISTED agent_runs' : 'LIVE MEMORY ONLY'}
+                  {data.persisted ? 'PERSISTED RUNS + EVENTS' : 'RUNS IN MEMORY · EVENTS PERSISTED'}
                 </Badge>
                 <span className="text-[10px] font-mono text-muted">{data.activity.length} most recent</span>
               </div>
               {data.activity.length === 0 ? (
-                <EmptyState title="No agent activity recorded">
-                  No agent run is recorded in durable history. Runs appear here after a supervised
-                  cycle consults the agents.
+                <EmptyState title="No agent or execution activity recorded">
+                  Agent runs appear after a supervised cycle consults them; execution evidence
+                  appears once a cycle reaches the data, risk, portfolio or execution stages.
                 </EmptyState>
               ) : (
                 <ol className="space-y-2 max-h-[420px] overflow-y-auto pr-1">
@@ -128,6 +128,7 @@ export default function IntelligenceDesk() {
                         <span className="text-zinc-200">{event.description}</span>
                         <span className="block text-[10px] font-mono text-muted truncate">
                           cycle {event.cycle_id} · {event.outcome} {event.code ? `· ${event.code}` : ''}
+                          {' · '}{event.source === 'EXECUTION LEDGER' ? 'ledger' : 'agent run'}
                         </span>
                       </span>
                     </li>

@@ -39,8 +39,11 @@ class RecoveryRequest(BaseModel):
 
 
 @router.get("/intelligence")
-def intelligence(limit: int = Query(default=200, ge=1, le=500)) -> dict:
-    return service.intelligence_snapshot(limit=limit)
+def intelligence(
+    db: Session = Depends(get_db),
+    limit: int = Query(default=200, ge=1, le=500),
+) -> dict:
+    return service.intelligence_snapshot(db, limit=limit)
 
 
 @router.get("/pipeline")

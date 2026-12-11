@@ -11,8 +11,8 @@ disappears.
 The Execution Centre has to show the path, so every stage is appended here as an
 immutable event:
 
-    signal → risk → authorisation → submission → acknowledgement → position
-           → modification → closure → reconciliation
+    data → signal → risk → portfolio → authorisation → submission
+         → acknowledgement → position → modification → closure → reconciliation
 
 Rules
 -----
@@ -53,8 +53,10 @@ __all__ = [
 
 #: Every stage the console renders, in lifecycle order.
 STAGES: tuple[str, ...] = (
+    "data",
     "signal",
     "risk",
+    "portfolio",
     "authorisation",
     "submission",
     "acknowledgement",
@@ -81,6 +83,7 @@ class ExecutionEvent:
     broker: str
     stage: str
     outcome: str
+    account_id: str | None = None
     symbol: str = ""
     side: str = ""
     code: str = ""
@@ -107,6 +110,7 @@ class ExecutionEvent:
             "id": self.id,
             "client_order_id": self.client_order_id,
             "broker": self.broker,
+            "account_id": self.account_id,
             "stage": self.stage,
             "outcome": self.outcome,
             "symbol": self.symbol,
@@ -157,6 +161,7 @@ class InMemoryExecutionEventStore(ExecutionEventStore):
         stored = ExecutionEvent(
             client_order_id=event.client_order_id,
             broker=event.broker,
+            account_id=event.account_id,
             stage=event.stage,
             outcome=event.outcome,
             symbol=event.symbol,
@@ -210,6 +215,7 @@ class DatabaseExecutionEventStore(ExecutionEventStore):
         return ExecutionEvent(
             client_order_id=row.client_order_id,
             broker=row.broker,
+            account_id=row.account_id,
             stage=row.stage,
             outcome=row.outcome,
             symbol=row.symbol or "",
@@ -225,6 +231,7 @@ class DatabaseExecutionEventStore(ExecutionEventStore):
         session = self._session()
         try:
             row = ExecutionEventRow(
+                account_id=event.account_id,
                 client_order_id=event.client_order_id,
                 broker=event.broker,
                 stage=event.stage,

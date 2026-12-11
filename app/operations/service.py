@@ -15,15 +15,17 @@ row says ``not_recorded`` or ``unavailable`` and names why.
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timedelta, timezone
 from threading import Lock
 from typing import Any, Iterable
 
 from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.db.database import SessionLocal
 from app.db.models import (
     ExecutionEvent,
     ExecutionRecord,
@@ -108,13 +110,41 @@ PIPELINE_STAGES: tuple[str, ...] = (
 #: is reported as ``not_recorded``, which is the honest answer for a veto that stopped
 #: the cycle before the execution ledger was touched.
 _EVENT_STAGE = {
+    "data": "DATA GUARD",
     "signal": "ANALYST",
     "risk": "RISK",
+    "portfolio": "PORTFOLIO GUARD",
     "authorisation": "SUPERVISOR",
     "submission": "EXECUTOR",
     "acknowledgement": "EXECUTOR",
     "position": "EXECUTOR",
+    "modification": "EXECUTOR",
+    "closure": "EXECUTOR",
     "reconciliation": "LOGGER",
+}
+
+#: Deterministic components prove their work through lifecycle events, not agent runs.
+_COMPONENT_EVENT_STAGES = {
+    "RISK": ("risk",),
+    "PORTFOLIO GUARD": ("portfolio",),
+    "SUPERVISOR": ("authorisation",),
+    "DATA GUARD": ("data",),
+    "EXECUTOR": (
+        "submission",
+        "acknowledgement",
+        "position",
+        "modification",
+        "closure",
+    ),
+    "LOGGER": ("reconciliation",),
+}
+
+_EVENT_STATUS = {
+    "ok": "COMPLETED",
+    "info": "COMPLETED",
+    "pending": "RUNNING",
+    "rejected": "BLOCKED",
+    "uncertain": "DEGRADED",
 }
 
 _INCIDENT_CATEGORIES = (
@@ -135,6 +165,8 @@ _INCIDENT_CATEGORIES = (
 
 _ACK_EVENT = "operations.acknowledged"
 _RECOVERY_EVENT = "operations.recovery"
+
+logger = logging.getLogger(__name__)
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -199,7 +231,97 @@ def _agent_state(runs: list[dict[str, Any]], name: str) -> dict[str, Any]:
     }
 
 
-def intelligence_snapshot(*, limit: int = 200) -> dict[str, Any]:
+def _recent_execution_events(
+    db: Session | None, limit: int = 200
+) -> tuple[list[ExecutionEvent], bool]:
+    """Read the lifecycle ledger used as evidence for the deterministic components."""
+
+    owns_session = db is None
+    session = db or SessionLocal()
+    try:
+        rows = (
+            session.execute(
+                select(ExecutionEvent).order_by(ExecutionEvent.id.desc()).limit(max(1, limit))
+            )
+            .scalars()
+            .all()
+        )
+        return list(rows), True
+    except SQLAlchemyError:
+        #: A read model must not take the whole console down when the ledger table
+        #: is absent (for example while a migration is pending). The cards say the
+        #: evidence is unavailable; they do not invent activity.
+        logger.exception("execution events are unavailable for the intelligence snapshot")
+        session.rollback()
+        return [], False
+    finally:
+        if owns_session:
+            session.close()
+
+
+def _component_state(
+    events: list[ExecutionEvent], name: str, *, available: bool
+) -> dict[str, Any]:
+    """State of one deterministic component, reconstructed from its ledger events."""
+
+    if not available:
+        return {
+            "status": "UNAVAILABLE",
+            "current_task": "execution event history is unavailable",
+            "last_activity": None,
+            "duration_ms": None,
+            "completed": 0,
+            "failed": 0,
+            "blocked": 0,
+            "runs": 0,
+            "latest": None,
+        }
+
+    stages = _COMPONENT_EVENT_STAGES[name]
+    rows = [event for event in events if event.stage in stages]
+    if not rows:
+        return {
+            "status": "IDLE",
+            "current_task": "no execution event records this component",
+            "last_activity": None,
+            "duration_ms": None,
+            "completed": 0,
+            "failed": 0,
+            "blocked": 0,
+            "runs": 0,
+            "latest": None,
+        }
+
+    latest = rows[0]
+    completed = sum(1 for event in rows if event.outcome in ("ok", "info"))
+    blocked = sum(1 for event in rows if event.outcome == "rejected")
+    failed = sum(1 for event in rows if event.outcome == "uncertain")
+    return {
+        "status": _EVENT_STATUS.get(latest.outcome, "UNKNOWN"),
+        "current_task": latest.message or latest.code or latest.stage,
+        "last_activity": _iso(latest.created_at),
+        "duration_ms": None,
+        "completed": completed,
+        "failed": failed,
+        "blocked": blocked,
+        "runs": len(rows),
+        "latest": {
+            "agent": name,
+            "status": latest.outcome.upper(),
+            "code": latest.code or "",
+            "message": latest.message or "",
+            "evidence": [
+                {"source": "execution_event", "ref": f"execution:{latest.id}"}
+            ],
+            "ended_at": _iso(latest.created_at),
+            "duration_ms": None,
+        },
+    }
+
+
+def intelligence_snapshot(
+    db: Session | None = None, *, limit: int = 200
+) -> dict[str, Any]:
     """Agent cards, activity stream and authority matrix from real run records."""
 
     from app.intelligence.review import AGENT_RUN_STORE
@@ -211,6 +333,8 @@ def intelligence_snapshot(*, limit: int = 200) -> dict[str, Any]:
     runs = [run.to_dict() for run in history]
     runs.sort(key=lambda row: row.get("ended_at") or "", reverse=True)
 
+    events, events_available = _recent_execution_events(db, limit)
+
     cards: list[dict[str, Any]] = []
     for definition in AGENT_DEFINITIONS:
         name = definition["name"]
@@ -218,23 +342,11 @@ def intelligence_snapshot(*, limit: int = 200) -> dict[str, Any]:
             state = _agent_state(runs, name)
             source = "AGENT RUN STORE"
         else:
-            #: Deterministic components keep no per-run store. Report them as
-            #: available but idle rather than inventing executions.
-            state = {
-                "status": "IDLE",
-                "current_task": "no component-specific run record; see execution events",
-                "last_activity": None,
-                "duration_ms": None,
-                "completed": 0,
-                "failed": 0,
-                "blocked": 0,
-                "runs": 0,
-                "latest": None,
-            }
+            state = _component_state(events, name, available=events_available)
             source = "EXECUTION LEDGER"
         cards.append({**definition, **state, "source": source})
 
-    stream = [
+    activity = [
         {
             "timestamp": run.get("ended_at") or run.get("started_at"),
             "agent": run.get("agent"),
@@ -244,19 +356,62 @@ def intelligence_snapshot(*, limit: int = 200) -> dict[str, Any]:
             "outcome": run.get("status"),
             "evidence": run.get("evidence") or [],
             "code": run.get("code") or "",
+            "source": "AGENT RUN STORE",
         }
-        for run in runs[:50]
+        for run in runs
     ]
+
+    #: The deterministic guards have no agent run of their own. Put their ledger
+    #: evidence in the same stream so a completed risk/execution/reconciliation step
+    #: is visible next to the agent decisions that preceded it.
+    deterministic_stages = {
+        stage
+        for stages in _COMPONENT_EVENT_STAGES.values()
+        for stage in stages
+    }
+    activity.extend(
+        {
+            "timestamp": _iso(event.created_at),
+            "agent": _EVENT_STAGE.get(event.stage, event.stage.upper()),
+            "cycle_id": event.client_order_id,
+            "trade_id": f"{event.broker}:{event.client_order_id}",
+            "description": event.message or event.code or f"{event.stage} {event.outcome}",
+            "outcome": event.outcome.upper(),
+            "evidence": [
+                {"source": "execution_event", "ref": f"execution:{event.id}"}
+            ],
+            "code": event.code or "",
+            "source": "EXECUTION LEDGER",
+        }
+        for event in events
+        if event.stage in deterministic_stages
+    )
+    activity.sort(key=lambda row: row.get("timestamp") or "", reverse=True)
+    stream = activity[:50]
     active_cycle = next((run.get("cycle_id") for run in runs if run.get("cycle_id")), None)
     failed = sum(1 for card in cards for _ in range(card["failed"]))
     blocked = sum(1 for card in cards for _ in range(card["blocked"]))
     completed = sum(1 for card in cards for _ in range(card["completed"]))
-    last_update = runs[0].get("ended_at") if runs else None
+    last_update = max(
+        (
+            value
+            for value in (
+                runs[0].get("ended_at") if runs else None,
+                _iso(events[0].created_at) if events else None,
+            )
+            if value
+        ),
+        default=None,
+    )
 
     return {
-        "overall": "DEGRADED" if failed else ("IDLE" if not runs else "HEALTHY"),
-        "source": "agent_runs (durable history) + this process's live runs",
+        "overall": "DEGRADED" if failed else ("IDLE" if not runs and not events else "HEALTHY"),
+        "source": (
+            "agent_runs (durable history) + this process's live runs + "
+            "execution_events (deterministic components)"
+        ),
         "persisted": durable,
+        "execution_events_available": events_available,
         "active_cycle_id": active_cycle,
         "active_agents": sum(1 for card in cards if card["status"] in ("RUNNING", "COMPLETED")),
         "completed_tasks": completed,

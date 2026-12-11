@@ -58,7 +58,7 @@ def signal(*, direction: str = "BUY") -> TradeSignal:
         symbol=SYMBOL,
         timeframe="H1",
         direction=direction,
-        bar_time=datetime(2026, 1, 5, 10, tzinfo=timezone.utc),
+        bar_time=datetime.now(timezone.utc).replace(microsecond=0),
         entry_price=1.1,
         stop_price=1.095 if direction == "BUY" else 1.105,
         target_price=1.11 if direction == "BUY" else 1.09,
@@ -475,3 +475,88 @@ def test_shutdown_closes_the_session_and_no_position(clean_db):
     worker.shutdown()
 
     assert adapter.disconnects == 1
+
+
+def test_every_tick_manages_and_reconciles_the_account_book(clean_db):
+    """The engine loop, not the global scheduler, must protect and reconcile.
+
+    A runner process has no scheduler tick.  Maintenance therefore belongs to the
+    worker's own loop; this pins that both calls happen and that their result is
+    written to the engine record.
+    """
+
+    bundle = _engine(mode="demo")
+    adapter = FakeAdapter()
+
+    class RecordingExecution:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def manage(self, rules=None, *, now=None):
+            self.calls.append("manage")
+            return []
+
+        def reconcile(self):
+            self.calls.append("reconcile")
+            return {
+                "open_positions": 0,
+                "closed_ledger_rows": [],
+                "unprotected": [],
+            }
+
+    execution = RecordingExecution()
+    strategy = FakeStrategy()
+    strategy.result = None
+    worker = _worker(bundle, adapter=adapter, execution=execution, strategy=strategy)
+    adapter.connect()
+
+    result = worker.tick()
+
+    assert execution.calls == ["manage", "reconcile"]
+    record = EngineService().get(bundle["engine"]["engine_id"])
+    assert record["reconcile_status"] == (
+        "reconciled: 0 open position(s), 0 unprotected"
+    )
+
+
+def test_account_engine_closes_only_its_own_gone_ledger_rows(clean_db):
+    """Reconciliation is account-scoped, even when two accounts share a broker."""
+
+    from datetime import datetime, timezone
+
+    from app.execution.state import LedgerEntry
+
+    bundle = _engine(mode="demo")
+    adapter = FakeAdapter()
+    store = InMemoryExecutionStore()
+    engine = AccountExecutionEngine(
+        adapter,
+        bundle["account"]["id"],
+        store=store,
+        control=InMemoryExecutionControl(),
+    )
+    adapter.connect()
+    now = datetime.now(timezone.utc)
+
+    def reserve(client_order_id: str, account_id: str) -> None:
+        store.reserve(
+            LedgerEntry(
+                client_order_id=client_order_id,
+                broker="mt5",
+                account_id=account_id,
+                symbol=SYMBOL,
+                status="submitted",
+                broker_order_id="9001",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+
+    reserve("mine", bundle["account"]["id"])
+    reserve("theirs", "another-account")
+
+    closed = engine.reconcile_positions()
+
+    assert closed == ["mine"]
+    assert store.get("mt5", "mine").status == "closed"
+    assert store.get("mt5", "theirs").status == "submitted"

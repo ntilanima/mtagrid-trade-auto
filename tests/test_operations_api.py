@@ -65,6 +65,89 @@ def test_intelligence_reports_the_nine_components_and_unavailable_agents(client)
     assert scout["status"] == "UNAVAILABLE"
 
 
+def test_deterministic_components_are_reported_from_execution_events(client, session):
+    session.add_all(
+        [
+            ExecutionEvent(
+                account_id="acc-ops-1",
+                client_order_id="coid-ops-1",
+                broker="mt5",
+                stage="data",
+                outcome="ok",
+                code="DATA_APPROVED",
+                message="the data guard approved this bar series",
+            ),
+            ExecutionEvent(
+                account_id="acc-ops-1",
+                client_order_id="coid-ops-1",
+                broker="mt5",
+                stage="risk",
+                outcome="ok",
+                code="RISK_APPROVED",
+                message="risk approved 0.10 lots",
+            ),
+            ExecutionEvent(
+                account_id="acc-ops-1",
+                client_order_id="coid-ops-1",
+                broker="mt5",
+                stage="portfolio",
+                outcome="ok",
+                code="PORTFOLIO_APPROVED",
+                message="the portfolio guard approved this order",
+            ),
+            ExecutionEvent(
+                account_id="acc-ops-1",
+                client_order_id="coid-ops-1",
+                broker="mt5",
+                stage="authorisation",
+                outcome="ok",
+                code="AUTHORISATION_VERIFIED",
+                message="authorisation verified",
+            ),
+            ExecutionEvent(
+                account_id="acc-ops-1",
+                client_order_id="coid-ops-1",
+                broker="mt5",
+                stage="acknowledgement",
+                outcome="ok",
+                code="ORDER_ACCEPTED",
+                message="broker accepted the order",
+            ),
+            ExecutionEvent(
+                account_id="acc-ops-1",
+                client_order_id="coid-ops-1",
+                broker="mt5",
+                stage="reconciliation",
+                outcome="uncertain",
+                code="BROKER_POSITION_MISSING",
+                message="the position is absent from the broker",
+            ),
+        ]
+    )
+    session.commit()
+
+    body = client.get("/api/operations/intelligence").json()
+    cards = {row["name"]: row for row in body["agents"]}
+
+    assert body["execution_events_available"] is True
+    assert cards["RISK"]["status"] == "COMPLETED"
+    assert cards["RISK"]["completed"] == 1
+    assert cards["RISK"]["last_activity"]
+    assert cards["SUPERVISOR"]["status"] == "COMPLETED"
+    assert cards["EXECUTOR"]["status"] == "COMPLETED"
+    assert cards["LOGGER"]["status"] == "DEGRADED"
+    assert cards["LOGGER"]["failed"] == 1
+    assert cards["PORTFOLIO GUARD"]["status"] == "COMPLETED"
+    assert cards["DATA GUARD"]["status"] == "COMPLETED"
+
+    # Lifecycle evidence appears in the same stream as the agent runs.
+    streamed = {(row["agent"], row["source"]) for row in body["activity"]}
+    assert ("DATA GUARD", "EXECUTION LEDGER") in streamed
+    assert ("PORTFOLIO GUARD", "EXECUTION LEDGER") in streamed
+    assert ("RISK", "EXECUTION LEDGER") in streamed
+    assert ("EXECUTOR", "EXECUTION LEDGER") in streamed
+
+
 def test_intelligence_uses_a_real_run_record(client):
     from app.intelligence.review import AGENT_RUN_STORE
 

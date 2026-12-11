@@ -168,6 +168,11 @@ def build_context(
         open_symbols=summary["open_symbols"],
         session_ok=session_ok,
         session_reason=session_reason,
+        margin_available=account.margin_available,
+        margin_used=account.margin_used,
+        leverage=(
+            float(account.leverage) if getattr(account, "leverage", 0.0) else None
+        ),
     )
     facts = {
         "equity": context.equity,

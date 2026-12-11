@@ -345,6 +345,35 @@ def test_a_portfolio_reduction_lands_in_the_token_not_just_the_request():
     assert rec.token.evidence["portfolio_reduced_from"] == 0.10
 
 
+def test_data_and_portfolio_verdicts_are_written_to_the_lifecycle_log():
+    from app.execution.events import InMemoryExecutionEventStore
+
+    rec = Recorder()
+    store = InMemoryExecutionEventStore()
+    supervisor = TradingCycleSupervisor(
+        authority(), portfolio=ReducingGuard(), events=store
+    )
+
+    outcome = supervisor.run(
+        request(),
+        data=rec.data,
+        proposal=rec.proposal,
+        risk=rec.risk,
+        execute=rec.execute,
+    )
+
+    assert outcome.status == "executed"
+    events = store.recent(10)
+    assert [(event.stage, event.outcome) for event in events] == [
+        ("data", "ok"),
+        ("portfolio", "ok"),
+    ]
+    assert events[0].code == "DATA_APPROVED"
+    assert events[1].code == "PORTFOLIO_APPROVED"
+    assert events[1].detail["volume"] == 0.05
+    assert events[1].detail["reduced"] is True
+
+
 def test_a_portfolio_refusal_stops_before_authorisation():
     rec = Recorder()
     supervisor = TradingCycleSupervisor(authority(), portfolio=RefusingGuard())

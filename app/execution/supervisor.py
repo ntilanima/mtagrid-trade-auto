@@ -42,6 +42,7 @@ from app.execution.authorisation_token import (
     ExecutionAuthorisationAuthority,
     ExecutionAuthorisationToken,
 )
+from app.execution.events import ExecutionEvent, ExecutionEventStore
 
 __all__ = [
     "AGENT_STAGES",
@@ -224,12 +225,17 @@ class TradingCycleSupervisor:
         config: Settings | None = None,
         stage_timeout_seconds: float = 5.0,
         authorisation_ttl_seconds: float | None = None,
+        events: ExecutionEventStore | None = None,
     ) -> None:
         self.authority = authority
         self.portfolio = portfolio
         self.config = config or settings
         self.stage_timeout_seconds = float(stage_timeout_seconds)
         self.authorisation_ttl_seconds = authorisation_ttl_seconds
+        #: The data and portfolio guards are deterministic bookkeeping, not agent
+        #: runs. When a store is supplied their verdicts are written to the same
+        #: lifecycle log the console reads, so the cards stop guessing.
+        self.events = events
         self._lock = threading.Lock()
         self._inflight: set[str] = set()
 
@@ -279,6 +285,7 @@ class TradingCycleSupervisor:
         try:
             verdict, _ = self._stage("data", data)
             stages.append(verdict)
+            self._record_guard(request, verdict, approved_code="DATA_APPROVED")
             if not verdict.ok:
                 return self._stop(verdict, stages)
 
@@ -315,6 +322,12 @@ class TradingCycleSupervisor:
             )
             stages.append(verdict)
             if not verdict.ok:
+                self._record_guard(
+                    request,
+                    verdict,
+                    approved_code="PORTFOLIO_APPROVED",
+                    detail={"volume": volume},
+                )
                 return self._stop(verdict, stages)
             if portfolio_verdict is not None:
                 volume = float(getattr(portfolio_verdict, "volume", volume) or volume)
@@ -322,6 +335,15 @@ class TradingCycleSupervisor:
                 evidence["portfolio"] = describe() if callable(describe) else {}
                 if volume < float(request.volume):
                     evidence["portfolio_reduced_from"] = float(request.volume)
+            self._record_guard(
+                request,
+                verdict,
+                approved_code="PORTFOLIO_APPROVED",
+                detail={
+                    "volume": volume,
+                    "reduced": volume < float(request.volume),
+                },
+            )
 
             verdict, token = self._stage(
                 "authorisation", self._issue(request, volume, evidence)
@@ -352,6 +374,67 @@ class TradingCycleSupervisor:
 
 
     # --- internals -------------------------------------------------------
+    def _record_guard(
+        self,
+        request: CycleRequest,
+        verdict: StageVerdict,
+        *,
+        approved_code: str,
+        detail: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Append the data/portfolio verdict to the lifecycle log, when configured.
+
+        A SKIPPED optional portfolio stage is not activity: no guard was consulted.
+        An audit failure must not stop a protective decision, so it is logged here
+        rather than raised into the cycle.
+        """
+
+        if self.events is None or verdict.stage not in ("data", "portfolio"):
+            return
+        if verdict.code == "SKIPPED":
+            return
+        if verdict.status == "ok":
+            outcome = "ok"
+            code = verdict.code or approved_code
+            message = verdict.message or f"the {verdict.stage} guard approved this order"
+        elif verdict.status in ("blocked", "error"):
+            outcome = "rejected"
+            code = verdict.code or "STAGE_REFUSED"
+            message = verdict.message or f"the {verdict.stage} guard refused this order"
+        else:
+            outcome = "uncertain"
+            code = verdict.code or "STAGE_TIMEOUT"
+            message = verdict.message or f"the {verdict.stage} guard did not finish"
+
+        try:
+            self.events.append(
+                ExecutionEvent(
+                    account_id=request.account_id,
+                    client_order_id=request.client_order_id,
+                    broker=request.broker,
+                    stage=verdict.stage,
+                    outcome=outcome,
+                    symbol=request.instrument,
+                    side=request.direction,
+                    code=code,
+                    message=message,
+                    detail={
+                        "status": verdict.status,
+                        "duration_ms": round(verdict.duration_ms, 2),
+                        **dict(detail or {}),
+                    },
+                )
+            )
+        except Exception:  # noqa: BLE001 - an audit outage must not stop the cycle
+            logger.exception(
+                "Could not record the %s guard verdict", verdict.stage,
+                extra={
+                    "event": "execution_event_unavailable",
+                    "stage": verdict.stage,
+                    "client_order_id": request.client_order_id,
+                },
+            )
+
     def _stop(
         self,
         verdict: StageVerdict,

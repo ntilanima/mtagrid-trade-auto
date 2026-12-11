@@ -11,7 +11,11 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 
 from app.config import Settings, settings
-from app.market_data.instruments import SUPPORTED_SYMBOLS, SUPPORTED_TIMEFRAMES
+from app.market_data.instruments import (
+    SUPPORTED_SYMBOLS,
+    SUPPORTED_TIMEFRAMES,
+    get_instrument,
+)
 from app.risk.sizing import PositionSize, pip_value_per_lot, size_position
 from app.strategies.base import TradeSignal
 
@@ -61,6 +65,14 @@ class RiskContext:
     quote_age_minutes: float | None = None
     #: Symbols already open on this account, for currency concentration.
     open_symbols: tuple[str, ...] = ()
+    #: Broker-reported margin and leverage.  ``None`` means the caller did not
+    #: measure it, and the corresponding rule is then skipped rather than guessed.
+    margin_available: float | None = None
+    margin_used: float | None = None
+    leverage: float | None = None
+    #: Distance between the signal's reference price and the executable quote, in
+    #: pips.  Also ``None`` when the caller did not measure it.
+    estimated_slippage_pips: float | None = None
 
 
 @dataclass(frozen=True)
@@ -176,11 +188,42 @@ def evaluate_signal(
         signal.reward_risk >= cfg.min_reward_risk,
         f"Reward/risk {signal.reward_risk:.2f} is below the {cfg.min_reward_risk:.2f} minimum",
     )
+    if instrument_supported:
+        instrument = get_instrument(signal.symbol)
+        stop_pips = abs(float(signal.entry_price) - float(signal.stop_price)) / float(
+            instrument.pip_size
+        )
+        check(
+            "MIN_STOP_DISTANCE",
+            stop_pips >= cfg.min_stop_pips,
+            (
+                f"Stop distance {stop_pips:.2f} pips is below the "
+                f"{cfg.min_stop_pips:.2f}-pip minimum"
+            ),
+        )
     check(
         "SPREAD",
         context.spread_pips <= cfg.max_spread_pips,
         f"Spread {context.spread_pips:.1f} pips exceeds the {cfg.max_spread_pips:.1f} limit",
     )
+    if context.estimated_slippage_pips is not None:
+        check(
+            "SLIPPAGE",
+            context.estimated_slippage_pips <= cfg.max_slippage_pips,
+            (
+                f"Estimated slippage {context.estimated_slippage_pips:.2f} pips "
+                f"exceeds the {cfg.max_slippage_pips:.2f} limit"
+            ),
+        )
+    if context.leverage is not None and context.leverage > 0:
+        check(
+            "LEVERAGE",
+            context.leverage <= cfg.max_account_leverage,
+            (
+                f"Account leverage {context.leverage:.1f} exceeds the "
+                f"{cfg.max_account_leverage:.1f} limit"
+            ),
+        )
 
     loss_limit = context.starting_balance * cfg.daily_loss_limit_pct / 100.0
     check(
@@ -341,6 +384,27 @@ def evaluate_signal(
                 "per-trade budget"
             ),
         )
+        if context.margin_available is not None:
+            #: Notional / leverage is the broker's required margin for the new
+            #: position.  The leverage the broker reports is used when available;
+            #: the configured ceiling is a deliberately conservative fallback.
+            effective_leverage = (
+                float(context.leverage)
+                if context.leverage and context.leverage > 0
+                else float(cfg.max_account_leverage)
+            )
+            notional = (
+                float(sizing.lots) * float(cfg.contract_size) * float(signal.entry_price)
+            )
+            required_margin = notional / effective_leverage
+            check(
+                "MARGIN",
+                required_margin <= float(context.margin_available),
+                (
+                    f"Required margin {required_margin:.2f} exceeds available "
+                    f"{float(context.margin_available):.2f}"
+                ),
+            )
 
     approved = not failures
     status = STATUS_APPROVED if approved else STATUS_BLOCKED

@@ -174,8 +174,16 @@ def compare_paper_and_broker(
         else None
     )
 
+    #: A sandbox paper ledger (``trading_account_id`` is NULL) is not a mirror of
+    #: any broker account.  Comparing the two is still useful evidence, but a
+    #: difference is expected rather than an inconsistency, and the console must
+    #: be able to say so instead of showing a permanent REVIEW badge.
+    independent = account.trading_account_id is None
+
     return {
         "available": True,
+        "comparable": not independent,
+        "basis": "independent_ledgers" if independent else "mirrored_books",
         "paper": {
             "open_positions": paper_positions,
             "trades_today": paper_trades,

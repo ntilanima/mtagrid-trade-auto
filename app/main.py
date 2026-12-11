@@ -192,7 +192,6 @@ def create_app() -> FastAPI:
         # opt-in or the risk gate.
         from app.execution.scheduler import scheduler as autotrade_scheduler
 
-        await autotrade_scheduler.start()
         # M4: recover engines left running by a previous process.  They are
         # marked stopped -- a restart never silently re-arms trading.
         from app.engines.supervisor import supervisor as engine_supervisor
@@ -204,6 +203,21 @@ def create_app() -> FastAPI:
                 ", ".join(recovered),
                 extra={"event": "engines_recovered", "count": len(recovered)},
             )
+        #: The session is process-local. When automation is enabled, a restart
+        #: must not leave the loop idle until someone presses Connect.
+        from app.execution.autoconnect import connect_registered_accounts
+
+        autoconnect = connect_registered_accounts(settings)
+        if autoconnect["attempted"] and not autoconnect["connected"]:
+            logger.warning(
+                "Automation is enabled but no broker session could be opened at "
+                "startup; the scheduler will report NOT_READY until one is",
+                extra={
+                    "event": "autotrade_autoconnect_unavailable",
+                    "problems": len(autoconnect["problems"]),
+                },
+            )
+        await autotrade_scheduler.start()
         try:
             yield
         finally:

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 
 import pandas as pd
 
@@ -28,6 +28,28 @@ class TradeSignal:
     rsi: float
     adx: float
     reasons: tuple[str, ...] = field(default_factory=tuple)
+    #: Optional identity and provenance.  Kept optional so every existing strategy
+    #: keeps constructing a signal exactly as it did; a caller that needs to trace a
+    #: signal through the ledger can attach it without changing the strategy contract.
+    signal_id: str = ""
+    account_id: str = ""
+    #: The strategy's own confidence, when it publishes one.  ``None`` means "not
+    #: estimated", which is not the same as a neutral 0.5 and is not invented here.
+    confidence: float | None = None
+    #: A signal that is still valid after this moment must not be acted on: a bar
+    #: evaluated late is a stale plan, not a current one.
+    expires_at: datetime | None = None
+
+    def expired(self, now: datetime | None = None) -> bool:
+        """Whether this plan is past its validity window."""
+
+        if self.expires_at is None:
+            return False
+        moment = now or datetime.now(timezone.utc)
+        expires = self.expires_at
+        if expires.tzinfo is None:
+            expires = expires.replace(tzinfo=timezone.utc)
+        return moment >= expires
 
     @property
     def risk_per_unit(self) -> float:
@@ -44,6 +66,9 @@ class TradeSignal:
         payload = asdict(self)
         payload["reasons"] = list(self.reasons)
         payload["bar_time"] = self.bar_time.isoformat()
+        payload["expires_at"] = (
+            None if self.expires_at is None else self.expires_at.isoformat()
+        )
         payload["reward_risk"] = round(self.reward_risk, 3)
         for key in ("entry_price", "stop_price", "target_price", "atr", "rsi", "adx"):
             payload[key] = round(float(payload[key]), 6)

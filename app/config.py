@@ -227,7 +227,17 @@ class Settings(BaseSettings):
     #: one-per-symbol rule.
     max_positions_per_symbol: int = 1
     min_reward_risk: float = 1.5
+    #: A stop tighter than this is noise around the entry, not a risk plan.  It
+    #: is checked in pips before sizing so a tick-sized stop cannot pass just
+    #: because the resulting lot count happens to be expressible.
+    min_stop_pips: float = 3.0
     max_spread_pips: float = 2.0
+    #: Estimated entry slippage allowed above the signal's reference price.  A
+    #: plan priced far from the executable quote is a stale plan, not a fill.
+    max_slippage_pips: float = 1.0
+    #: Account leverage above which a new entry is refused.  The broker's own
+    #: figure is used when it reports one; this is the ceiling, not a default.
+    max_account_leverage: float = 100.0
     #: A signal is refused when its bar is older than
     #: ``max_data_age_multiple`` times the timeframe, so a stale feed can never
     #: produce a trade.  There is no "assume fresh" fallback.
@@ -379,6 +389,11 @@ class Settings(BaseSettings):
     # still gated by readiness (session, opt-in, routing, kill switch) -- an
     # enabled scheduler does not bypass a single check.
     autotrade_scheduler_enabled: bool = False
+    #: Re-open the registered broker session at startup when the autotrade loop
+    #: is enabled. Without this a restarted process leaves the scheduler ticking
+    #: NOT_READY:IDLE until an operator presses Connect, which is not what
+    #: "automation is enabled" means.
+    autotrade_auto_connect: bool = True
     autotrade_interval_seconds: int = 60
 
     # True runs the simulated terminal: no Windows terminal is required and no

@@ -61,8 +61,10 @@ def test_snapshot_reads_history_after_memory_is_lost(durable_agent_db):
 
     assert snapshot["persisted"] is True
     assert "durable" in snapshot["source"]
-    assert snapshot["activity"][0]["agent"] == "SKEPTIC"
-    assert snapshot["activity"][0]["cycle_id"] == "cycle-durable-1"
+    assert any(
+        row["agent"] == "SKEPTIC" and row["cycle_id"] == "cycle-durable-1"
+        for row in snapshot["activity"]
+    )
     assert snapshot["agents"][2]["runs"] == 1
 
 

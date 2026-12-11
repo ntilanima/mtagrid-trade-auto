@@ -143,7 +143,8 @@ def test_paper_account_selection_is_deterministic_with_duplicate_rows(session, c
     assert first.id == min(row.id for row in session.query(PaperAccount).all())
     assert second.id == first.id
     assert first.balance == 4_000.0
-    assert session.query(PaperAccount).count() == 3  # nothing new was created
+    # Empty duplicates are intentionally consolidated, not merely ignored.
+    assert session.query(PaperAccount).count() == 1
 
 
 def test_paper_tick_keeps_planned_risk_inside_the_budget(session, clean_db, first_signal_frame):
@@ -202,3 +203,26 @@ def test_a_tick_answers_with_everything_the_terminal_shows(
 
     # Closures are reported explicitly, because a tick can act without opening anything.
     assert result["closed"] == [] or isinstance(result["closed"], list)
+
+
+def test_duplicate_empty_sandbox_accounts_are_consolidated(session, clean_db):
+    from app.db.models import PaperAccount
+
+    for _ in range(3):
+        session.add(
+            PaperAccount(
+                currency="USD",
+                starting_balance=5_000,
+                balance=5_000,
+                label=PAPER,
+            )
+        )
+    session.commit()
+
+    service = PaperTradingService(session, make_config())
+    account = service.get_account()
+    session.commit()
+
+    remaining = list(session.query(PaperAccount).order_by(PaperAccount.id))
+    assert [row.id for row in remaining] == [account.id]
+    assert account.label == PAPER

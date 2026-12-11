@@ -96,6 +96,12 @@ class FakeEngine:
     def risk_preview(self, signal, broker=None):
         return FakePreview(lots=self.preview_lots)
 
+    def manage(self, broker, rules=None, *, now=None):
+        return []
+
+    def reconcile(self, broker, local_positions=None):
+        return None
+
 
 class FakeBundle:
     def __init__(
@@ -261,7 +267,14 @@ def test_a_fresh_genuine_bar_reaches_the_engine(monkeypatch):
     assert result["executed"] is True
     assert result["reason"] == "SUBMITTED"
     assert result["orders_submitted"] == 1
-    assert engine.submitted == [the_signal]
+    submitted = engine.submitted[0]
+    assert submitted.strategy == the_signal.strategy
+    assert submitted.entry_price == the_signal.entry_price
+    assert submitted.stop_price == the_signal.stop_price
+    assert submitted.target_price == the_signal.target_price
+    # Provenance is attached before submission, so the order is traceable.
+    assert submitted.signal_id.startswith("ema_trend_rsi_adx:EURUSD:H1:")
+    assert submitted.expires_at is not None
     assert result["signal"]["direction"] == "BUY"
     assert result["last_bar_age_minutes"] == pytest.approx(30.0)
 

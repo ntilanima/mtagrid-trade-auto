@@ -68,15 +68,44 @@ class PaperTradingService:
             ).scalars().all()
         )
         if accounts:
+            canonical = accounts[0]
             if len(accounts) > 1:
-                logger.warning(
-                    "Multiple sandbox paper accounts found; using id=%s of %s. "
-                    "Backtest ledgers are separate and unaffected.",
-                    accounts[0].id,
-                    [account.id for account in accounts],
-                    extra={"event": "paper_account_duplicates"},
-                )
-            return accounts[0]
+                #: A duplicate sandbox ledger is always a bootstrap accident: the
+                #: row has no owner and no identity, so two are indistinguishable.
+                #: Empty duplicates are removed; a duplicate that holds history is
+                #: kept and reported rather than deleted.
+                removed: list[int] = []
+                for extra in accounts[1:]:
+                    positions = self.session.execute(
+                        select(func.count(PaperPosition.id)).where(
+                            PaperPosition.account_id == extra.id
+                        )
+                    ).scalar_one()
+                    trades = self.session.execute(
+                        select(func.count(PaperTrade.id)).where(
+                            PaperTrade.account_id == extra.id
+                        )
+                    ).scalar_one()
+                    if not positions and not trades:
+                        self.session.delete(extra)
+                        removed.append(extra.id)
+                if removed:
+                    self.session.commit()
+                    logger.info(
+                        "Removed empty duplicate sandbox paper account(s) %s",
+                        removed,
+                        extra={"event": "paper_account_duplicates_removed"},
+                    )
+                remaining = [account for account in accounts if account.id not in removed]
+                if len(remaining) > 1:
+                    logger.warning(
+                        "Multiple sandbox paper accounts hold history; using id=%s "
+                        "of %s. Backtest ledgers are separate and unaffected.",
+                        canonical.id,
+                        [account.id for account in remaining],
+                        extra={"event": "paper_account_duplicates"},
+                    )
+            return canonical
 
         starting = self.config.paper_starting_balance
         account = PaperAccount(

@@ -25,11 +25,11 @@ from __future__ import annotations
 import hashlib
 import logging
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from app.broker.base import BrokerAdapter
-from app.broker.errors import BrokerError
+from app.broker.errors import BrokerConnectionError, BrokerError
 from app.observability import notifications
 from app.broker.models import (
     OrderRequest,
@@ -45,7 +45,7 @@ from app.execution.authorisation_token import (
     InMemoryConsumptionRegistry,
     verify_authorisation,
 )
-from app.execution.state import DatabaseExecutionStore, LedgerEntry
+from app.execution.state import DatabaseExecutionStore, LedgerEntry, entry_position_id
 
 from app.risk.account_sizing import broker_pip_value, size_for_instrument
 from app.risk.exposure import compute_exposure, project_order
@@ -207,6 +207,27 @@ class AccountExecutionEngine:
         account = self.adapter.account_info()
         currency = account.currency or self.config.account_currency
         instrument = self.adapter.instrument(signal.symbol)
+        #: Measure the gap between the plan and what can actually be filled, and
+        #: carry the broker's margin/leverage into the gate.  A missing reading
+        #: stays ``None`` so the rule is skipped, not fabricated.
+        slippage: float | None = None
+        try:
+            side = OrderSide.BUY if signal.direction.upper() == "BUY" else OrderSide.SELL
+            quote = self.adapter.quote(signal.symbol)
+            slippage = abs(
+                float(quote.entry_price(side)) - float(signal.entry_price)
+            ) / float(instrument.pip_size)
+        except BrokerError:  # pragma: no cover - quote unavailable
+            slippage = None
+        context = replace(
+            context,
+            margin_available=account.margin_available,
+            margin_used=account.margin_used,
+            leverage=(
+                float(account.leverage) if getattr(account, "leverage", 0.0) else None
+            ),
+            estimated_slippage_pips=slippage,
+        )
         per_pip = broker_pip_value(
             signal.symbol, instrument, account_currency=currency, config=self.config
         )
@@ -256,6 +277,16 @@ class AccountExecutionEngine:
         portfolio guard (it was applied before the token was issued) and it submits at
         exactly that size.
         """
+
+        if signal.expired():
+            return ExecutionOutcome(
+                status="blocked",
+                code="SIGNAL_EXPIRED",
+                message=(
+                    "the signal's validity window has passed; a late bar is not a "
+                    "current plan"
+                ),
+            )
 
         halted = self._kill_switch_reason()
         if halted is not None:
@@ -541,3 +572,176 @@ class AccountExecutionEngine:
             order_result=result,
             exposure=exposure_view,
         )
+
+    # --- position management -------------------------------------------
+    def manage(
+        self, rules: Any | None = None, *, now: datetime | None = None
+    ) -> list[Any]:
+        """Break-even, trail, take partial profit and time out this account's book.
+
+        The rules are shared with the console's engine, so an engine process and a
+        console cycle protect a position the same way.  Management is deliberately
+        independent of the entry gate and of the scheduler: an engine whose runner
+        loop is the only clock must still move a stop and time a position out.
+        """
+
+        from app.execution.engine import ManagementAction, ManagementRules
+
+        adapter = self.adapter
+        if not adapter.is_connected:
+            raise BrokerConnectionError(f"{adapter.name} is not connected")
+        rules = rules or ManagementRules()
+        moment = now or datetime.now(timezone.utc)
+        actions: list[ManagementAction] = []
+
+        for position in adapter.positions():
+            spec = adapter.instrument(position.symbol)
+            if not position.protected:
+                actions.append(
+                    ManagementAction(
+                        broker=adapter.name,
+                        position_id=position.position_id,
+                        action="UNPROTECTED",
+                        detail="the broker holds no stop loss for this position",
+                    )
+                )
+                continue
+
+            risk = position.risk_distance or 0.0
+            if risk <= 0:
+                continue
+
+            quote = adapter.quote(position.symbol)
+            price = quote.bid if position.side is OrderSide.BUY else quote.ask
+            sign = position.side.sign
+            r_multiple = (price - position.entry_price) * sign / risk
+            current_stop = position.stop_price or 0.0
+
+            if r_multiple >= rules.break_even_at_r:
+                candidate = position.entry_price
+                if (candidate - current_stop) * sign > 1e-12:
+                    result = adapter.set_stop_loss(position.position_id, candidate)
+                    actions.append(
+                        ManagementAction(
+                            adapter.name,
+                            position.position_id,
+                            "BREAK_EVEN",
+                            f"moved the stop to the entry at {r_multiple:.2f}R",
+                            result,
+                        )
+                    )
+                    current_stop = candidate
+
+            if r_multiple >= rules.trail_at_r:
+                candidate = price - sign * risk * rules.trail_distance_r
+                if (candidate - current_stop) * sign > 1e-12:
+                    result = adapter.set_stop_loss(position.position_id, candidate)
+                    actions.append(
+                        ManagementAction(
+                            adapter.name,
+                            position.position_id,
+                            "TRAILING_STOP",
+                            f"trailed the stop at {r_multiple:.2f}R",
+                            result,
+                        )
+                    )
+
+            if (
+                r_multiple >= rules.partial_at_r
+                and float(position.volume) > spec.volume_min
+            ):
+                volume = spec.normalise_volume(
+                    float(position.volume) * rules.partial_fraction
+                )
+                if volume > 0:
+                    result = adapter.close_position(position.position_id, volume)
+                    actions.append(
+                        ManagementAction(
+                            adapter.name,
+                            position.position_id,
+                            "PARTIAL_PROFIT",
+                            f"closed {volume:.2f} lots at {r_multiple:.2f}R",
+                            result,
+                        )
+                    )
+
+            if position.opened_at is not None:
+                held = moment - position.opened_at
+                if held > timedelta(hours=rules.max_holding_hours):
+                    result = adapter.close_position(position.position_id)
+                    actions.append(
+                        ManagementAction(
+                            adapter.name,
+                            position.position_id,
+                            "TIME_EXIT",
+                            f"held for {held.total_seconds() / 3600.0:.1f}h",
+                            result,
+                        )
+                    )
+
+        if any(
+            action.action in ("PARTIAL_PROFIT", "TIME_EXIT")
+            and action.result is not None
+            and action.result.accepted
+            for action in actions
+        ):
+            self.reconcile_positions()
+        return actions
+
+    def reconcile_positions(self) -> list[str]:
+        """Close ledger rows whose broker position has gone away.
+
+        Returns the ``client_order_id`` values that were closed.  A row still in
+        ``reserved`` is left alone: the broker may never have received it, and the
+        submission path owns that ambiguity.  Every other open row that names a
+        position (or an order the broker acknowledged) is a position the broker no
+        longer holds, so it is closed here rather than reported as a mismatch on
+        every tick.
+        """
+
+        adapter = self.adapter
+        if not adapter.is_connected:
+            raise BrokerConnectionError(f"{adapter.name} is not connected")
+        live = {str(item.position_id) for item in adapter.positions()}
+        closed: list[str] = []
+        for entry in self.store.open_entries(adapter.name):
+            #: The ledger is per broker, not per account, so a shared broker name
+            #: must not let this account close another account's rows.
+            if entry.account_id and entry.account_id != self.account_id:
+                continue
+            if entry.status == "reserved":
+                continue
+            position_id = entry_position_id(entry) or entry.broker_order_id
+            if not position_id or str(position_id) in live:
+                continue
+            self.store.update(
+                replace(
+                    entry,
+                    status="closed",
+                    updated_at=datetime.now(timezone.utc),
+                )
+            )
+            closed.append(entry.client_order_id)
+        if closed:
+            logger.info(
+                "Closed ledger rows for positions the broker no longer holds",
+                extra={
+                    "event": "account_reconcile_closed",
+                    "account": self.account_id,
+                    "count": len(closed),
+                },
+            )
+        return closed
+
+    def reconcile(self) -> dict[str, Any]:
+        """A small reconciliation summary for the engine record and the console."""
+
+        live = self.adapter.positions()
+        closed = self.reconcile_positions()
+        return {
+            "open_positions": len(live),
+            "closed_ledger_rows": closed,
+            "unprotected": [
+                item.position_id for item in live if not item.protected
+            ],
+        }

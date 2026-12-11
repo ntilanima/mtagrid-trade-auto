@@ -23,8 +23,29 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
+def _create_table(name: str, *args, **kwargs) -> None:
+    """Create a table only when the schema does not already have it.
+
+    These revisions are bootstrapped by ``prepare_database`` on a fresh
+    database. An unconditional ``create_table`` then makes every later
+    ``alembic upgrade`` fail on a schema that is already correct, which is how
+    a deployment ends up unable to move its version forward at all.
+    """
+
+    if sa.inspect(op.get_bind()).has_table(name):
+        return
+    op.create_table(name, *args, **kwargs)
+
+
+def _create_index(name: str, table: str, columns) -> None:
+    existing = {item["name"] for item in sa.inspect(op.get_bind()).get_indexes(table)}
+    if name in existing:
+        return
+    op.create_index(name, table, columns)
+
+
 def upgrade() -> None:
-    op.create_table(
+    _create_table(
         "agent_runs",
         sa.Column("id", sa.Integer(), primary_key=True),
         sa.Column("agent", sa.String(16), nullable=False),
@@ -47,16 +68,16 @@ def upgrade() -> None:
         sa.Column("payload", sa.JSON(), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=True),
     )
-    op.create_index("ix_agent_runs_agent", "agent_runs", ["agent"])
-    op.create_index("ix_agent_runs_cycle_id", "agent_runs", ["cycle_id"])
-    op.create_index("ix_agent_runs_status", "agent_runs", ["status"])
-    op.create_index("ix_agent_runs_started_at", "agent_runs", ["started_at"])
-    op.create_index("ix_agent_runs_created_at", "agent_runs", ["created_at"])
-    op.create_index("ix_agent_run_cycle", "agent_runs", ["cycle_id", "started_at"])
-    op.create_index(
+    _create_index("ix_agent_runs_agent", "agent_runs", ["agent"])
+    _create_index("ix_agent_runs_cycle_id", "agent_runs", ["cycle_id"])
+    _create_index("ix_agent_runs_status", "agent_runs", ["status"])
+    _create_index("ix_agent_runs_started_at", "agent_runs", ["started_at"])
+    _create_index("ix_agent_runs_created_at", "agent_runs", ["created_at"])
+    _create_index("ix_agent_run_cycle", "agent_runs", ["cycle_id", "started_at"])
+    _create_index(
         "ix_agent_run_agent_started", "agent_runs", ["agent", "started_at"]
     )
-    op.create_index("ix_agent_run_status", "agent_runs", ["status"])
+    _create_index("ix_agent_run_status", "agent_runs", ["status"])
 
 
 def downgrade() -> None:

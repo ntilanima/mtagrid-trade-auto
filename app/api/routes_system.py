@@ -229,9 +229,22 @@ def ready(response: Response) -> dict:
         db.close()
 
     control = _kill_switch_state()
+    #: A halted switch is a *failed* readiness check, not a healthy one: the
+    #: process can answer requests but it cannot trade, and an operator reading
+    #: only the probe used to see green while every order was being refused.
     checks["kill_switch"] = {
-        "ok": control["available"],
+        "ok": control["available"] and not control["halted"],
         "detail": f"halted: {control['reason']}" if control["halted"] else "released",
+    }
+    #: The loop's own gate (session, opt-in, routed account). It is reported even
+    #: when automation is off; it only affects the HTTP status when the operator
+    #: has asked the scheduler to run, because otherwise "idle" is expected.
+    from app.execution.scheduler import current_readiness
+
+    automation = current_readiness(settings)
+    checks["automation"] = {
+        "ok": automation["state"] == "ready",
+        "detail": automation["detail"],
     }
     authorisation = _execution_authorisation()
     checks["execution_authorisation"] = {
@@ -243,7 +256,12 @@ def ready(response: Response) -> dict:
         ),
     }
 
-    is_ready = database_ok and checks["kill_switch"]["ok"]
+    automation_required = bool(settings.autotrade_scheduler_enabled)
+    is_ready = (
+        database_ok
+        and checks["kill_switch"]["ok"]
+        and (checks["automation"]["ok"] or not automation_required)
+    )
     if not is_ready:
         response.status_code = 503
     metrics.gauge("ready", 1 if is_ready else 0)
@@ -258,6 +276,7 @@ def ready(response: Response) -> dict:
         "checks": checks,
         "authorisation": authorisation,
         "kill_switch": control,
+        "automation": automation,
         "market_data": market,
     }
 

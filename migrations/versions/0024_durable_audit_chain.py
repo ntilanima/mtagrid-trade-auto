@@ -25,8 +25,29 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
+def _create_table(name: str, *args, **kwargs) -> None:
+    """Create a table only when the schema does not already have it.
+
+    These revisions are bootstrapped by ``prepare_database`` on a fresh
+    database. An unconditional ``create_table`` then makes every later
+    ``alembic upgrade`` fail on a schema that is already correct, which is how
+    a deployment ends up unable to move its version forward at all.
+    """
+
+    if sa.inspect(op.get_bind()).has_table(name):
+        return
+    op.create_table(name, *args, **kwargs)
+
+
+def _create_index(name: str, table: str, columns) -> None:
+    existing = {item["name"] for item in sa.inspect(op.get_bind()).get_indexes(table)}
+    if name in existing:
+        return
+    op.create_index(name, table, columns)
+
+
 def upgrade() -> None:
-    op.create_table(
+    _create_table(
         "audit_chain",
         sa.Column("id", sa.Integer(), primary_key=True),
         sa.Column("stream", sa.String(32), nullable=False),
@@ -37,11 +58,11 @@ def upgrade() -> None:
         sa.Column("recorded_at", sa.DateTime(timezone=True), nullable=True),
         sa.UniqueConstraint("stream", "seq", name="uq_audit_chain_stream_seq"),
     )
-    op.create_index("ix_audit_chain_stream", "audit_chain", ["stream"])
-    op.create_index("ix_audit_chain_record_sha256", "audit_chain", ["record_sha256"])
-    op.create_index("ix_audit_chain_recorded_at", "audit_chain", ["recorded_at"])
-    op.create_index("ix_audit_chain_stream_seq", "audit_chain", ["stream", "seq"])
-    op.create_index("ix_audit_chain_recorded", "audit_chain", ["recorded_at"])
+    _create_index("ix_audit_chain_stream", "audit_chain", ["stream"])
+    _create_index("ix_audit_chain_record_sha256", "audit_chain", ["record_sha256"])
+    _create_index("ix_audit_chain_recorded_at", "audit_chain", ["recorded_at"])
+    _create_index("ix_audit_chain_stream_seq", "audit_chain", ["stream", "seq"])
+    _create_index("ix_audit_chain_recorded", "audit_chain", ["recorded_at"])
 
 
 def downgrade() -> None:

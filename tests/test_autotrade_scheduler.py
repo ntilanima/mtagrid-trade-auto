@@ -161,3 +161,39 @@ def test_a_scheduled_cycle_targets_the_ready_broker(monkeypatch):
 
     assert called["broker"] == "ctrader"
     assert result["reason"] == "NO_SIGNAL"
+
+
+def test_every_tick_maintains_open_positions(monkeypatch):
+    """Break-even/trailing/time exits run on the clock, not on a manual call."""
+
+    engine = FakeEngine()
+    calls: list[tuple[str, str]] = []
+
+    class Action:
+        def to_dict(self):
+            return {"broker": "ctrader", "action": "BREAK_EVEN"}
+
+    def manage(broker, rules=None, *, now=None):
+        calls.append(("manage", broker))
+        return [Action()]
+
+    def reconcile(broker, local_positions=None):
+        calls.append(("reconcile", broker))
+
+    engine.manage = manage
+    engine.reconcile = reconcile
+    monkeypatch.setattr(scheduler_module.RUNTIME, "engine", engine)
+    monkeypatch.setattr(
+        scheduler_module,
+        "run_cycle",
+        lambda *a, **k: {"executed": False, "orders_submitted": 0, "reason": "NO_SIGNAL"},
+    )
+    monkeypatch.setattr(
+        scheduler_module,
+        "engine_state",
+        lambda: {"connected": True, "environments": {"ctrader": "demo"}, "accounts": {}},
+    )
+
+    run_scheduled_cycle(config(broker_routing="ctrader_only"))
+
+    assert calls == [("manage", "ctrader"), ("reconcile", "ctrader")]

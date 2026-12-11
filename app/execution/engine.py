@@ -32,6 +32,7 @@ from app.broker.errors import (
     BrokerError,
     BrokerNotConfigured,
     BrokerRejected,
+    BrokerTimeout,
     ExecutionDisabled,
     RiskLimitBreached,
 )
@@ -561,17 +562,39 @@ class ExecutionEngine:
 
         connected: dict[str, AccountInfo] = {}
         for name, adapter in self.adapters.items():
-            try:
-                connected[name] = adapter.connect()
-            except BrokerError as exc:
-                logger.warning(
-                    "Broker did not connect",
-                    extra={
-                        "event": "broker_connect_failed",
-                        "broker": name,
-                        "code": exc.code,
-                    },
-                )
+            #: A socket timeout leaves the broker state unknown and is usually
+            #: transient (a slow handshake), so it gets one retry. Every other
+            #: refusal is deterministic and is not retried.
+            for attempt in (1, 2):
+                try:
+                    connected[name] = adapter.connect()
+                    break
+                except BrokerTimeout as exc:
+                    if attempt == 2:
+                        logger.warning(
+                            "Broker did not connect within the timeout",
+                            extra={
+                                "event": "broker_connect_timeout",
+                                "broker": name,
+                                "code": exc.code,
+                                "attempts": attempt,
+                            },
+                        )
+                    else:
+                        logger.warning(
+                            "Broker connect timed out; retrying once",
+                            extra={"event": "broker_connect_retry", "broker": name},
+                        )
+                except BrokerError as exc:
+                    logger.warning(
+                        "Broker did not connect",
+                        extra={
+                            "event": "broker_connect_failed",
+                            "broker": name,
+                            "code": exc.code,
+                        },
+                    )
+                    break
         if self.tracker is not None:
             # Establish the day's realised-P&L baseline as soon as an account
             # is reachable; a submission fails closed if this did not happen.
@@ -751,6 +774,28 @@ class ExecutionEngine:
 
         if signal is None:
             raise ValueError("submit requires a signal; use evaluate_signal for HOLD")
+        if signal.expired():
+            self._event(
+                f"signal:{_signal_id(signal)}",
+                "risk",
+                "rejected",
+                symbol=signal.symbol,
+                side=signal.direction,
+                code="SIGNAL_EXPIRED",
+                message="the signal's validity window has passed",
+            )
+            return ExecutionReport(
+                accepted=False,
+                mode=self.mode.value,
+                rejections=(
+                    BrokerRejection(
+                        "*",
+                        "SIGNAL_EXPIRED",
+                        "the signal's validity window has passed",
+                    ),
+                ),
+                halted=self._halted,
+            )
         if confidence is not None and confidence < min_confidence:
             self._event(
                 f"signal:{_signal_id(signal)}",
@@ -1090,7 +1135,7 @@ class ExecutionEngine:
                 ) from exc
 
         try:
-            context = self._risk_context(adapter, spec, quote, signal.symbol)
+            context = self._risk_context(adapter, spec, quote, signal.symbol, rebased)
         except BrokerError as exc:
             # The daily baseline or counter is unavailable: fail closed with a
             # audited rejection instead of trading with an unknown limit.
@@ -1234,6 +1279,23 @@ class ExecutionEngine:
                 request, broker=adapter.name, mode=self.mode.value
             ).with_result(result)
         )
+        #: Record the new position in the tracker immediately.  A close that the
+        #: broker performs later (stop, target, manual) is detected by comparing a
+        #: previous sync with the current book; without this first observation the
+        #: position was invisible to reconciliation and its ledger row stayed open
+        #: forever.
+        if self.tracker is not None and result.accepted:
+            try:
+                self.sync(adapter.name)
+            except Exception as exc:  # pragma: no cover - tracking is follow-up
+                logger.warning(
+                    "Position tracking failed after a fill",
+                    extra={
+                        "event": "tracking_failed",
+                        "broker": adapter.name,
+                        "error": type(exc).__name__,
+                    },
+                )
         self._event(
             client_order_id,
             "acknowledgement",
@@ -1374,6 +1436,7 @@ class ExecutionEngine:
         spec,
         quote: Quote,
         symbol: str,
+        signal: TradeSignal | None = None,
     ) -> RiskContext:
         # A connect-time snapshot predates any close or fill, so sizing and the
         # drawdown breaker must read the broker's current balance/equity.
@@ -1426,6 +1489,15 @@ class ExecutionEngine:
             0.0,
             (datetime.now(timezone.utc) - quote_time).total_seconds() / 60.0,
         )
+        slippage: float | None = None
+        if signal is not None:
+            try:
+                side = _side(signal.direction)
+                slippage = abs(
+                    float(quote.entry_price(side)) - float(signal.entry_price)
+                ) / float(spec.pip_size)
+            except BrokerError:  # pragma: no cover - malformed direction
+                slippage = None
         return RiskContext(
             equity=float(account.equity),
             starting_balance=starting_balance,
@@ -1444,6 +1516,12 @@ class ExecutionEngine:
             symbol_open_count=symbol_open,
             session_ok=session_ok,
             session_reason=session_reason,
+            margin_available=account.margin_available,
+            margin_used=account.margin_used,
+            leverage=(
+                float(account.leverage) if getattr(account, "leverage", 0.0) else None
+            ),
+            estimated_slippage_pips=slippage,
         )
 
     def _open_risk(self, adapter: BrokerAdapter) -> float:
@@ -1635,7 +1713,7 @@ class ExecutionEngine:
             stop_price=spec.normalise_price(entry - sign * risk_distance),
             target_price=spec.normalise_price(entry + sign * reward_distance),
         )
-        context = self._risk_context(adapter, spec, quote, signal.symbol)
+        context = self._risk_context(adapter, spec, quote, signal.symbol, rebased)
         return evaluate_signal(rebased, context, self.config)
 
     def _realised_costs(
@@ -1799,6 +1877,56 @@ class ExecutionEngine:
                 for item in local_positions
             ]
         )
+        # --- close ledger rows the broker has already closed -------------------
+        #
+        # ``sync()`` is the authority for what disappeared from the broker: it
+        # remembers the positions it saw on the previous pass.  Without this, an
+        # order the broker closed (a stop, a target or a manual close) stayed
+        # "submitted" in the ledger forever and every poll reported it as a
+        # ``reconcile_mismatch``.  Only positions that the tracker has already
+        # declared closed are touched, so a reservation whose outcome is still
+        # unknown is never silently written off.
+        if sync_result is not None:
+            closed_now = {item.position_id: item for item in sync_result.closed}
+            remaining: list[LedgerEntry] = []
+            for entry in tracked:
+                position_id = str(
+                    entry_position_id(entry) or entry.broker_order_id or ""
+                )
+                if entry.status == "reserved":
+                    #: The broker may never have received it; only the submission
+                    #: path knows what that ambiguity means.
+                    remaining.append(entry)
+                    continue
+                if not position_id or position_id in broker_positions:
+                    remaining.append(entry)
+                    continue
+                closed = closed_now.get(position_id)
+                self.store.update(
+                    replace(
+                        entry,
+                        status="closed",
+                        # A per-position figure is audit only; NULL means the
+                        # broker did not report one, never zero.
+                        profit=None if closed is None else closed.realised_pnl,
+                        updated_at=datetime.now(timezone.utc),
+                    )
+                )
+                self._event(
+                    entry.client_order_id,
+                    "reconciliation",
+                    "ok",
+                    broker=broker,
+                    symbol=entry.symbol,
+                    code="POSITION_CLOSED",
+                    message=(
+                        "the broker position is gone; the ledger row was closed "
+                        "from reconciliation"
+                    ),
+                    detail={"position_id": position_id},
+                )
+            tracked = remaining
+
         local_ids: set[str] = set()
         for entry in tracked:
             if entry.broker_order_id:

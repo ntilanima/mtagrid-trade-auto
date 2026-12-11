@@ -25,8 +25,29 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
+def _create_table(name: str, *args, **kwargs) -> None:
+    """Create a table only when the schema does not already have it.
+
+    These revisions are bootstrapped by ``prepare_database`` on a fresh
+    database. An unconditional ``create_table`` then makes every later
+    ``alembic upgrade`` fail on a schema that is already correct, which is how
+    a deployment ends up unable to move its version forward at all.
+    """
+
+    if sa.inspect(op.get_bind()).has_table(name):
+        return
+    op.create_table(name, *args, **kwargs)
+
+
+def _create_index(name: str, table: str, columns) -> None:
+    existing = {item["name"] for item in sa.inspect(op.get_bind()).get_indexes(table)}
+    if name in existing:
+        return
+    op.create_index(name, table, columns)
+
+
 def upgrade() -> None:
-    op.create_table(
+    _create_table(
         "incidents",
         sa.Column("id", sa.String(128), primary_key=True),
         sa.Column("category", sa.String(48), nullable=False),
@@ -48,14 +69,14 @@ def upgrade() -> None:
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=True),
     )
-    op.create_index("ix_incidents_category", "incidents", ["category"])
-    op.create_index("ix_incidents_severity", "incidents", ["severity"])
-    op.create_index("ix_incidents_status", "incidents", ["status", "severity"])
-    op.create_index("ix_incidents_engine_id", "incidents", ["engine_id"])
-    op.create_index("ix_incidents_account_id", "incidents", ["account_id"])
-    op.create_index("ix_incident_occurred", "incidents", ["last_occurrence"])
+    _create_index("ix_incidents_category", "incidents", ["category"])
+    _create_index("ix_incidents_severity", "incidents", ["severity"])
+    _create_index("ix_incidents_status", "incidents", ["status", "severity"])
+    _create_index("ix_incidents_engine_id", "incidents", ["engine_id"])
+    _create_index("ix_incidents_account_id", "incidents", ["account_id"])
+    _create_index("ix_incident_occurred", "incidents", ["last_occurrence"])
 
-    op.create_table(
+    _create_table(
         "recovery_actions",
         sa.Column("id", sa.Integer(), primary_key=True),
         sa.Column(
@@ -74,10 +95,10 @@ def upgrade() -> None:
         sa.Column("detail", sa.JSON(), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=True),
     )
-    op.create_index("ix_recovery_actions_incident_id", "recovery_actions", ["incident_id"])
-    op.create_index("ix_recovery_actions_action", "recovery_actions", ["action"])
-    op.create_index("ix_recovery_action_incident", "recovery_actions", ["incident_id", "created_at"])
-    op.create_index("ix_recovery_action_created", "recovery_actions", ["created_at"])
+    _create_index("ix_recovery_actions_incident_id", "recovery_actions", ["incident_id"])
+    _create_index("ix_recovery_actions_action", "recovery_actions", ["action"])
+    _create_index("ix_recovery_action_incident", "recovery_actions", ["incident_id", "created_at"])
+    _create_index("ix_recovery_action_created", "recovery_actions", ["created_at"])
 
 
 def downgrade() -> None:

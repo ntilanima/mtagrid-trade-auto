@@ -398,8 +398,20 @@ export default function Terminal({ meta, notify, refreshStatus }) {
                 : autotrader.data?.validation?.reason || 'no paper account to compare'}
             </div>
           </div>
-          <Badge variant={autotrader.data?.validation?.consistent ? 'success' : 'warning'}>
-            {autotrader.data?.validation?.consistent ? 'CONSISTENT' : 'REVIEW'}
+          <Badge
+            variant={
+              autotrader.data?.validation?.comparable === false
+                ? 'neutral'
+                : autotrader.data?.validation?.consistent
+                ? 'success'
+                : 'warning'
+            }
+          >
+            {autotrader.data?.validation?.comparable === false
+              ? 'SEPARATE BOOKS'
+              : autotrader.data?.validation?.consistent
+              ? 'CONSISTENT'
+              : 'REVIEW'}
           </Badge>
         </div>
         <div className="mt-2 text-[11px] text-muted font-mono">

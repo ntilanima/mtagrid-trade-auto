@@ -337,6 +337,7 @@ def build_worker(engine: dict, account: dict, service: EngineService) -> EngineW
     cycle_supervisor = None
     if execution is not None and bool(getattr(config, "supervised_cycles_enabled", False)):
         from app.execution.authorisation_token import ExecutionAuthorisationAuthority
+        from app.execution.events import DatabaseExecutionEventStore
         from app.execution.supervisor import TradingCycleSupervisor
 
         cycle_supervisor = TradingCycleSupervisor(
@@ -346,6 +347,7 @@ def build_worker(engine: dict, account: dict, service: EngineService) -> EngineW
             stage_timeout_seconds=float(
                 getattr(config, "cycle_stage_timeout_seconds", 5.0) or 5.0
             ),
+            events=DatabaseExecutionEventStore(),
         )
 
     #: M6: build the intelligence reviewer only when both switches are on. Agents have

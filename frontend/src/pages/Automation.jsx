@@ -654,8 +654,20 @@ export default function Automation({ status, refreshStatus, notify }) {
                 <div className="flex justify-between"><span className="text-zinc-400">Unprotected</span><span className="font-mono">{(data.exposure?.unprotected || []).length}</span></div>
                 <div className="flex justify-between"><span className="text-zinc-400">Paper balance</span><span className="font-mono">{money(data.validation?.paper?.balance)}</span></div>
                 <div className="flex justify-between"><span className="text-zinc-400">Reconciliation</span>
-                  <Badge variant={data.validation?.consistent ? 'success' : 'warning'}>
-                    {data.validation?.consistent ? 'CONSISTENT' : 'CHECK'}
+                  <Badge
+                    variant={
+                      data.validation?.comparable === false
+                        ? 'neutral'
+                        : data.validation?.consistent
+                        ? 'success'
+                        : 'warning'
+                    }
+                  >
+                    {data.validation?.comparable === false
+                      ? 'SEPARATE'
+                      : data.validation?.consistent
+                      ? 'CONSISTENT'
+                      : 'CHECK'}
                   </Badge>
                 </div>
               </div>

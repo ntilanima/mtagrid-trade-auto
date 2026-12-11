@@ -155,9 +155,9 @@ def _pipeline_filters(raw: Any) -> dict[str, Any]:
 def collect(topic: str, filters: dict[str, Any] | None = None) -> dict[str, Any]:
     """Compute one read model. Called off the event loop."""
 
-    if topic == "agents":
-        return service.intelligence_snapshot(limit=100)
     with SessionLocal() as db:
+        if topic == "agents":
+            return service.intelligence_snapshot(db, limit=100)
         if topic == "pipeline":
             options = dict(filters or {})
             limit = int(options.pop("limit", 50))

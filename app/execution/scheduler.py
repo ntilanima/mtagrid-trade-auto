@@ -78,13 +78,48 @@ def _cycle_broker(readiness: dict[str, Any], config: Settings) -> str | None:
     return sorted(brokers)[0]
 
 
+def maintain_positions(engine: Any) -> list[dict[str, Any]]:
+    """Break-even, trail, take partial profit and time out open positions.
+
+    Runs before the readiness gate on every tick: protecting or closing a
+    position reduces risk, so it must not depend on new entries being allowed.
+    A failure is logged and contained — the clock keeps beating.
+    """
+
+    actions: list[dict[str, Any]] = []
+    for broker in sorted(engine.adapters):
+        adapter = engine.adapters[broker]
+        if not adapter.is_connected:
+            continue
+        try:
+            actions.extend(action.to_dict() for action in engine.manage(broker))
+            engine.reconcile(broker)
+        except Exception as exc:  # noqa: BLE001 - maintenance must not stop the loop
+            logger.warning(
+                "Position maintenance failed",
+                extra={
+                    "event": "autotrade_maintenance_failed",
+                    "broker": broker,
+                    "reason": type(exc).__name__,
+                },
+            )
+    if actions:
+        logger.info(
+            "Position maintenance acted",
+            extra={"event": "autotrade_maintenance", "actions": actions},
+        )
+    return actions
+
+
 def run_scheduled_cycle(config: Settings | None = None) -> dict[str, Any]:
-    """One tick: check readiness, then run at most one cycle.
+    """One tick: maintain open positions, check readiness, run at most one cycle.
 
     A refusal is an answer, not a crash, so it is returned rather than raised.
     """
 
     cfg = config or settings
+    if RUNTIME.engine is not None:
+        maintain_positions(RUNTIME.engine)
     readiness = current_readiness(cfg)
     if readiness["state"] != "ready":
         return {

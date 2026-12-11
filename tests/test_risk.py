@@ -297,3 +297,15 @@ def test_gate_reports_planned_loss_and_refuses_when_costs_break_the_budget():
     assert "POSITION_SIZE" in refused.codes
     assert refused.lots == 0.0
     assert refused.planned_loss == 0.0
+
+
+def test_a_stop_tighter_than_the_minimum_is_refused():
+    """A tick-sized stop is noise, not a risk plan, however it sizes."""
+
+    config = make_config(min_stop_pips=3.0)
+    signal = make_signal(entry_price=1.10000, stop_price=1.09990)
+
+    decision = evaluate_signal(signal, context(), config)
+
+    assert decision.approved is False
+    assert "MIN_STOP_DISTANCE" in decision.codes

@@ -47,6 +47,19 @@ from app.strategies.base import TradeSignal
 BAR_TIME = datetime(2025, 6, 2, 10, tzinfo=timezone.utc)
 
 
+@pytest.fixture(autouse=True)
+def _schema(clean_db):
+    """Every test in this module gets the full schema, including audit_chain.
+
+    The execution engine refuses a new entry when its audit trail cannot be
+    written, which is correct.  Running this module alone used to create only the
+    models it imported, so the durable chain table was missing and the suite
+    passed only because an earlier module had created it.
+    """
+
+    yield
+
+
 def make_config(**overrides) -> Settings:
     values = dict(
         _env_file=None,
@@ -744,3 +757,83 @@ def test_unknown_instruments_are_refused_not_guessed():
     gold = adapter.instrument("XAUUSD")
     assert gold.contract_size == pytest.approx(100.0)
     assert gold.digits == 2
+
+
+def test_reconciliation_closes_the_ledger_when_the_broker_closed_the_position(
+    clean_db, durable_audit_db
+):
+    """A broker-side stop/target must not leave a phantom open ledger row.
+
+    The tracker is the authority for a position that disappeared: when it reports
+    the close, reconciliation closes the matching ledger row instead of logging the
+    same ``reconcile_mismatch`` on every poll.
+    """
+
+    from app.execution.tracker import PositionTracker
+
+    engine = make_engine()
+    engine.tracker = PositionTracker()
+    report = engine.submit(make_signal())
+    assert report.accepted, report.to_dict()
+    position = engine.positions()[0]
+
+    engine.adapters["mt5"].close_position(position.position_id)
+    reconciliation = engine.reconcile("mt5")
+
+    entry = engine.store.get("mt5", report.results[0].client_order_id)
+    assert entry.status == "closed"
+    assert reconciliation.local_only == ()
+    assert reconciliation.clean is True
+    events = engine.events.for_order("mt5", entry.client_order_id)
+    assert any(
+        event.stage == "reconciliation" and event.code == "POSITION_CLOSED"
+        for event in events
+    )
+
+
+def test_an_expired_signal_is_refused_before_any_reservation():
+    from dataclasses import replace
+
+    engine = make_engine()
+    expired = replace(
+        make_signal(),
+        expires_at=datetime(2020, 1, 1, tzinfo=timezone.utc),
+    )
+
+    report = engine.submit(expired)
+
+    assert report.accepted is False
+    assert report.rejections[0].code == "SIGNAL_EXPIRED"
+    assert engine.store.recent(10) == []
+    assert engine.positions() == []
+
+
+def test_reconcile_closes_a_phantom_ledger_row_absent_from_the_broker(clean_db):
+    """The measured incident: rows 21/23 stayed ``submitted`` after the broker
+    position was gone, so every scheduler tick reported a mismatch."""
+
+    from datetime import datetime, timezone
+
+    from app.execution.state import LedgerEntry
+    from app.execution.tracker import PositionTracker
+
+    engine = make_engine()
+    engine.tracker = PositionTracker()
+    now = datetime.now(timezone.utc)
+    engine.store.reserve(
+        LedgerEntry(
+            client_order_id="sg-phantom",
+            broker="mt5",
+            symbol="EURUSD",
+            status="submitted",
+            broker_order_id="9999",
+            request={"position_id": "9999"},
+            created_at=now,
+            updated_at=now,
+        )
+    )
+
+    reconciliation = engine.reconcile("mt5")
+
+    assert engine.store.get("mt5", "sg-phantom").status == "closed"
+    assert reconciliation.local_only == ()

@@ -154,7 +154,9 @@ def routed_brokers(config: Settings | None = None) -> list[str]:
     return list(BROKERS)
 
 
-def executability(account: Mapping[str, Any]) -> str:
+def executability(
+    account: Mapping[str, Any], config: Settings | None = None
+) -> str:
     """``""`` when this account may trade, otherwise a stable reason code.
 
     A diagnosis only — no permission is granted here.  The live conjunction and
@@ -162,9 +164,21 @@ def executability(account: Mapping[str, Any]) -> str:
     per-account adapter, and the risk gate and ledger still decide on the order.
     """
 
+    cfg = config or settings
     broker = str(account.get("broker") or "").strip().lower()
     if broker not in BROKERS:
         return "BROKER_UNSUPPORTED"
+    #: Stored credentials are not a connection.  A real MT5 account needs the
+    #: bridge it will actually talk to; without one the account is eligible for
+    #: nothing and must be reported that way rather than as `ELIGIBLE`.
+    if broker == "mt5" and not bool(getattr(cfg, "mt5_simulated", False)):
+        if not bool(getattr(cfg, "mt5_enabled", False)):
+            return "BROKER_DISABLED"
+        if not (
+            getattr(cfg, "mt5_bridge_url", "")
+            and getattr(cfg, "mt5_bridge_token", "")
+        ):
+            return "BROKER_NOT_CONFIGURED"
     environment = str(account.get("environment") or "").strip().lower()
     if environment not in ("demo", "live"):
         return "ENVIRONMENT_INVALID"
@@ -188,7 +202,9 @@ def executability(account: Mapping[str, Any]) -> str:
 
 
 def eligible_accounts(
-    accounts: Sequence[Mapping[str, Any]], broker: str
+    accounts: Sequence[Mapping[str, Any]],
+    broker: str,
+    config: Settings | None = None,
 ) -> list[Mapping[str, Any]]:
     """The registered accounts of ``broker`` that may be given a session."""
 
@@ -197,7 +213,7 @@ def eligible_accounts(
         account
         for account in accounts
         if str(account.get("broker") or "").strip().lower() == name
-        and not executability(account)
+        and not executability(account, config)
     ]
 
 
@@ -323,7 +339,7 @@ def resolve(
                 f"account {row.get('name')!r} is a {row_broker} account, not {name}",
                 code="ACCOUNT_BROKER_MISMATCH",
             )
-        reason = executability(row)
+        reason = executability(row, cfg)
         if reason:
             raise AccountNotExecutable(
                 f"account {row.get('name')!r} cannot trade: "
@@ -333,7 +349,7 @@ def resolve(
             )
         return _session(row, registry)
 
-    eligible = eligible_accounts(accounts, name)
+    eligible = eligible_accounts(accounts, name, cfg)
     if not eligible:
         raise _not_registered(name, accounts)
     if len(eligible) > 1:
@@ -427,7 +443,7 @@ def registry_report(
 
     rows: list[dict[str, Any]] = []
     for account in accounts:
-        reason = executability(account)
+        reason = executability(account, cfg)
         rows.append(
             {
                 "account_id": account.get("id"),
