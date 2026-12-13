@@ -634,6 +634,81 @@ class MarketUniverseSettings(BaseModel):
         return sorted(set(cleaned))
 
 
+class StrategyIntelligenceSettings(BaseModel):
+    """Autonomous strategy selection: which registered strategies may operate.
+
+    In ``hybrid`` (the default) the system selects from the approved pool; in
+    ``automatic`` from every enabled strategy; in ``manual`` exactly the pool.
+    These are *selection* policies — no value here can widen a risk limit.
+    """
+
+    mode: Literal["automatic", "manual", "hybrid"] = text(
+        "hybrid",
+        label="Strategy mode",
+        help_text=(
+            "hybrid: the system selects from the approved pool by market regime. "
+            "automatic: selects from every enabled strategy. manual: exactly the pool."
+        ),
+        options=("automatic", "manual", "hybrid"),
+    )
+    approved_strategies: list[str] = Field(
+        default_factory=list,
+        json_schema_extra={
+            "label": "Approved strategy pool",
+            "help": (
+                "Strategy keys the system may choose from in hybrid/manual mode. "
+                "In hybrid, empty means the whole enabled library (autonomous); in "
+                "manual, empty falls back to the account's configured strategy."
+            ),
+            "kind": "list",
+            "advanced": False,
+            "requires_restart": False,
+            "requires_reconnect": False,
+        },
+    )
+    disabled_strategies: list[str] = Field(
+        default_factory=list,
+        json_schema_extra={
+            "label": "Disabled strategies",
+            "help": "Never selected, in any mode.",
+            "kind": "list",
+            "advanced": False,
+            "requires_restart": False,
+            "requires_reconnect": False,
+        },
+    )
+    min_confidence: float = num(
+        0.35,
+        label="Minimum signal confidence",
+        help_text="A candidate signal scoring below this is rejected, never traded.",
+        minimum=0.0,
+        maximum=1.0,
+        step=0.05,
+    )
+    require_regime_match: bool = flag(
+        True,
+        label="Require regime match",
+        help_text=(
+            "Only consider a strategy when the detected market regime is one it "
+            "declares it suits. Turn off to widen selection (still risk-gated)."
+        ),
+    )
+    allow_opposing_signals: bool = flag(
+        False,
+        label="Allow opposing signals",
+        help_text=(
+            "Off: opposing BUY/SELL from different strategies on the same bar is a "
+            "safe rejection. On: the highest-confidence signal is still the only one sent."
+        ),
+    )
+
+    @field_validator("approved_strategies", "disabled_strategies")
+    @classmethod
+    def _normalise_keys(cls, value: list[str]) -> list[str]:
+        cleaned = [str(item).strip().lower() for item in value if str(item).strip()]
+        return sorted(set(cleaned))
+
+
 class SessionSettings(BaseModel):
     """Optional trading-session filter. Ships disabled, so behaviour is unchanged."""
 
@@ -841,6 +916,9 @@ class RuntimeSettings(BaseModel):
     general: GeneralSettings = Field(default_factory=GeneralSettings)
     risk: RiskSettings = Field(default_factory=RiskSettings)
     strategy: StrategySettings = Field(default_factory=StrategySettings)
+    strategy_intelligence: StrategyIntelligenceSettings = Field(
+        default_factory=StrategyIntelligenceSettings
+    )
     market_data: MarketDataSettings = Field(default_factory=MarketDataSettings)
     market_universe: MarketUniverseSettings = Field(default_factory=MarketUniverseSettings)
     sessions: SessionSettings = Field(default_factory=SessionSettings)
@@ -855,6 +933,7 @@ SECTION_MODELS: dict[str, type[BaseModel]] = {
     "general": GeneralSettings,
     "risk": RiskSettings,
     "strategy": StrategySettings,
+    "strategy_intelligence": StrategyIntelligenceSettings,
     "market_data": MarketDataSettings,
     "market_universe": MarketUniverseSettings,
     "sessions": SessionSettings,
@@ -867,6 +946,7 @@ SECTION_LABELS = {
     "general": "General settings",
     "risk": "Risk management",
     "strategy": "Strategy configuration",
+    "strategy_intelligence": "Strategy intelligence",
     "market_data": "Market data",
     "market_universe": "Market universe",
     "sessions": "Trading sessions",

@@ -25,8 +25,10 @@ from app.strategies.base import TradeSignal
 __all__ = ["TIMEFRAME_MINUTES", "enrich_signal", "expiry_for", "persist_signal"]
 
 #: One bar's duration per supported timeframe.  A signal is valid for exactly
-#: the bar that produced it: acting on it after the next bar opens is acting on
-#: a plan the market has already moved past.
+#: the bar that produced it and the next bar: acting on it after the following
+#: bar opens is acting on a plan the market has already moved past.  The signal
+#: bar's timestamp is its *open* time, so the close is ``bar_time + 1 bar`` and
+#: the validity window ends ``bar_time + 2 bars``.
 TIMEFRAME_MINUTES: dict[str, int] = {
     "M1": 1,
     "M5": 5,
@@ -39,12 +41,17 @@ TIMEFRAME_MINUTES: dict[str, int] = {
 
 
 def expiry_for(bar_time: datetime, timeframe: str) -> datetime | None:
-    """When a signal for ``timeframe`` stops being current."""
+    """When a signal for ``timeframe`` stops being current.
+
+    The strategy sees a closed bar, so the earliest it can act is that bar's
+    close (``bar_time + one bar``).  Giving it the next full bar is the smallest
+    window that is not already expired when the engine evaluates the close.
+    """
 
     minutes = TIMEFRAME_MINUTES.get((timeframe or "").strip().upper())
     if minutes is None:
         return None
-    return bar_time + timedelta(minutes=minutes)
+    return bar_time + timedelta(minutes=2 * minutes)
 
 
 def enrich_signal(

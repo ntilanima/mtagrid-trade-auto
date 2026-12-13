@@ -50,6 +50,12 @@
       "description": "Engines, orders and activity at a glance"
     },
     {
+      "name": "Live Trading Room",
+      "short_name": "Live Room",
+      "url": "/app/#live-trading-room",
+      "description": "Watch scans, agent decisions, executions and open positions in real time"
+    },
+    {
       "name": "Risk",
       "short_name": "Risk",
       "url": "/app/#risk",

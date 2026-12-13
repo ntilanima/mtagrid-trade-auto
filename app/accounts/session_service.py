@@ -173,9 +173,137 @@ class AccountSessionService:
             ) from exc
         return client, account, credentials
 
+    # --- paper ledger ---------------------------------------------------
+    def _paper_ledger(self, account: Mapping[str, Any]):
+        from app.paper.ledger import PaperLedger
+
+        session = self._db()
+        return session, PaperLedger(session, account, self.config)
+
+    def _paper_snapshot(self, account_id: str, account: Mapping[str, Any]) -> dict:
+        session, ledger = self._paper_ledger(account)
+        try:
+            ledger.settle()
+            summary = ledger.account_summary()
+            positions = [
+                {
+                    "position_id": str(row.id),
+                    "symbol": row.symbol,
+                    "side": str(row.direction).lower(),
+                    "volume": float(row.lots),
+                    "entry_price": float(row.entry_price),
+                    "stop_price": float(row.stop_price) or None,
+                    "target_price": float(row.target_price) or None,
+                    "unrealised_pnl": None
+                    if ledger.mark(row.symbol, row.timeframe) is None
+                    else round(
+                        ledger.unrealised(
+                            row, ledger.mark(row.symbol, row.timeframe)
+                        ),
+                        2,
+                    ),
+                    "opened_at": row.opened_at.isoformat() if row.opened_at else None,
+                }
+                for row in ledger.positions()
+            ]
+            pending = [
+                {
+                    "order_id": str(row.id),
+                    "client_order_id": row.client_order_id,
+                    "symbol": row.symbol,
+                    "side": row.direction.lower(),
+                    "order_type": row.order_type.lower(),
+                    "volume": float(row.volume),
+                    "price": float(row.requested_price),
+                    "stop_price": float(row.stop_price) or None,
+                    "target_price": float(row.target_price) or None,
+                }
+                for row in ledger.pending_orders()
+            ]
+        finally:
+            session.close()
+        return {
+            "account_id": account_id,
+            "name": account["name"],
+            "account": "",
+            "broker": "paper",
+            "environment": "paper",
+            "currency": summary["currency"],
+            "balance": summary["balance"],
+            "equity": summary["equity"],
+            "free_margin": summary["free_margin"],
+            "margin_used": summary["used_margin"],
+            "margin_free": summary["free_margin"],
+            "margin_level": summary["margin_level"],
+            "leverage": summary["leverage"],
+            "equity_source": "paper ledger (balance+floating)",
+            "positions": positions,
+            "pending_orders": pending,
+            "positions_count": len(positions),
+            "pending_orders_count": len(pending),
+            "captured_at": _now_iso(),
+            "verified": False,
+            "broker_connected": False,
+            "simulated": True,
+            "balance_status": "SIMULATED BALANCE",
+            "warnings": [
+                "this is a simulated ledger: no broker was contacted and the "
+                "figures are not broker balances"
+            ],
+            **{key: summary[key] for key in (
+                "floating_pnl",
+                "realised_pnl",
+                "daily_realised_pnl",
+                "starting_balance",
+                "drawdown_pct",
+                "open_risk",
+            )},
+        }
+
+    def _paper_positions(self, account_id: str, account: Mapping[str, Any]) -> dict:
+        snapshot = self._paper_snapshot(account_id, account)
+        return {
+            "account_id": account_id,
+            "positions": snapshot["positions"],
+            "pending_orders": snapshot["pending_orders"],
+            "count": snapshot["positions_count"],
+            "pending_count": snapshot["pending_orders_count"],
+            "simulated": True,
+        }
+
+    def _paper_deals(self, account_id: str, account: Mapping[str, Any]) -> dict:
+        session, ledger = self._paper_ledger(account)
+        try:
+            trades = ledger.trades(limit=1000)
+            rows = [
+                {
+                    "deal_id": str(trade.id),
+                    "position_id": str(trade.position_id or ""),
+                    "symbol": trade.symbol,
+                    "side": str(trade.direction).lower(),
+                    "volume": float(trade.lots),
+                    "price": float(trade.exit_price),
+                    "profit": float(trade.pnl),
+                    "commission": None
+                    if trade.commission is None
+                    else float(trade.commission),
+                    "swap": None if trade.swap is None else float(trade.swap),
+                    "closed_at": trade.closed_at.isoformat()
+                    if trade.closed_at
+                    else None,
+                    "comment": f"paper {trade.exit_reason}",
+                }
+                for trade in trades
+            ]
+        finally:
+            session.close()
+        return {"account_id": account_id, "deals": rows, "simulated": True}
+
     # --- dispatch ------------------------------------------------------
     def snapshot(self, account_id: str, *, owner_scope: str | None = None) -> dict:
         account = self._account(account_id, owner_scope)
+        if str(account.get("execution_mode") or "").lower() == "paper":
+            return self._paper_snapshot(account_id, account)
         if account["broker"] == "mt5":
             return self._mt5_snapshot(account_id, owner_scope=owner_scope)
         session, account = self._open_ctrader(account_id, owner_scope=owner_scope)
@@ -257,6 +385,8 @@ class AccountSessionService:
 
     def positions(self, account_id: str, *, owner_scope: str | None = None) -> dict:
         account = self._account(account_id, owner_scope)
+        if str(account.get("execution_mode") or "").lower() == "paper":
+            return self._paper_positions(account_id, account)
         if account["broker"] == "mt5":
             return self._mt5_positions(account_id, owner_scope=owner_scope)
         session, _account = self._open_ctrader(account_id, owner_scope=owner_scope)
@@ -277,6 +407,8 @@ class AccountSessionService:
         self, account_id: str, days: int = 7, *, owner_scope: str | None = None
     ) -> dict:
         account = self._account(account_id, owner_scope)
+        if str(account.get("execution_mode") or "").lower() == "paper":
+            return self._paper_deals(account_id, account)
         if account["broker"] == "mt5":
             return self._mt5_deals(account_id, days, owner_scope=owner_scope)
         session, _account = self._open_ctrader(account_id, owner_scope=owner_scope)

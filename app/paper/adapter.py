@@ -33,7 +33,7 @@ from typing import Any, Iterator
 from sqlalchemy.orm import Session
 
 from app.broker.base import BrokerAdapter
-from app.broker.errors import BrokerConnectionError, BrokerRejected
+from app.broker.errors import BrokerRejected
 from app.broker.models import (
     AccountInfo,
     Environment,
@@ -160,16 +160,19 @@ class PaperExecutionAdapter(BrokerAdapter):
             balance = ledger.balance()
             equity = ledger.equity()
             currency = ledger.currency
+            margin_used = ledger.used_margin()
+            free_margin = ledger.free_margin()
         info = AccountInfo(
             broker=self.name,
             account_id=self.trading_account_id,
             currency=currency,
             balance=balance,
             equity=equity,
-            #: A ledger has no margin model; "not reported" is the honest answer,
-            #: not 0.0 (Article 4.2).
-            margin_available=None,
-            margin_used=None,
+            #: Simulated margin, calculated from this ledger's own positions and
+            #: the account's declared leverage.  It is not a broker reading, but
+            #: it is a real calculation rather than an unreported value.
+            margin_available=free_margin,
+            margin_used=margin_used,
             leverage=self.leverage,
             environment=Environment.DEMO,
             is_demo=True,
@@ -194,7 +197,7 @@ class PaperExecutionAdapter(BrokerAdapter):
                 broker_symbol=symbol,
                 digits=instrument.digits,
                 pip_size=instrument.pip_size,
-                contract_size=float(self.config.contract_size),
+                contract_size=float(instrument.contract_size),
                 volume_min=float(self.config.min_lot_size),
                 volume_max=float(self.config.max_lot_size),
                 volume_step=float(self.config.lot_step),
@@ -204,15 +207,33 @@ class PaperExecutionAdapter(BrokerAdapter):
             )
         return specs
 
+    def _timeframe(self) -> str:
+        return str(self._context.get("timeframe") or self.timeframe).upper()
+
+    def quote_for(self, symbol: str, timeframe: str) -> Quote:
+        """A paper quote for one named timeframe.
+
+        The adapter's default context is the account's first timeframe; a D1
+        signal must not be priced from an M1 close. Callers that know the
+        timeframe (position marks, order admission) use this method.
+        """
+
+        with self._ledger() as ledger:
+            try:
+                bid, ask = ledger.quote(symbol, timeframe)
+            except LedgerError as exc:
+                raise BrokerRejected(str(exc), code=exc.code) from exc
+        return Quote(symbol=normalise_symbol(symbol), bid=bid, ask=ask)
+
     def quotes(self, symbols: Sequence[str]) -> dict[str, Quote]:
-        """Bid/ask from the newest stored close and the configured spread."""
+        """Bid/ask from the newest stored close for the active order context."""
 
         quotes: dict[str, Quote] = {}
         with self._ledger() as ledger:
             for raw in symbols:
                 symbol = normalise_symbol(raw)
                 try:
-                    bid, ask = ledger.quote(symbol, self.timeframe)
+                    bid, ask = ledger.quote(symbol, self._timeframe())
                 except LedgerError as exc:
                     # No candle is not a price: refuse rather than invent one.
                     logger.warning(
@@ -251,20 +272,40 @@ class PaperExecutionAdapter(BrokerAdapter):
                         if mark is None
                         else ledger.unrealised(row, mark),
                         comment=f"{row.strategy} {row.timeframe}".strip(),
+                        raw={"timeframe": row.timeframe, "strategy": row.strategy},
                     )
                 )
         return positions
 
     def pending_orders(self) -> list[PendingOrder]:
-        """The ledger models market fills only, and says so by returning none."""
+        """This ledger's live limit/stop orders, in broker shape."""
 
-        return []
-
-        return self._info
+        with self._ledger() as ledger:
+            rows = ledger.pending_orders()
+        return [
+            PendingOrder(
+                broker=self.name,
+                order_id=str(row.id),
+                symbol=row.symbol,
+                side=OrderSide.BUY if row.direction == "BUY" else OrderSide.SELL,
+                order_type=OrderType(str(row.order_type).lower()),
+                volume=float(row.volume),
+                price=float(row.requested_price),
+                stop_price=float(row.stop_price) or None,
+                target_price=float(row.target_price) or None,
+                created_at=row.created_at,
+                comment=f"{row.strategy} {row.timeframe} (simulated)".strip(),
+            )
+            for row in rows
+        ]
 
     def disconnect(self) -> None:
         self._connected = False
         self._info = None
+        logger.info(
+            "Paper ledger detached",
+            extra={"event": "paper_adapter_disconnect", "account": self.trading_account_id},
+        )
 
 
     # --- order submission ---------------------------------------------
@@ -280,27 +321,62 @@ class PaperExecutionAdapter(BrokerAdapter):
         self._context = {**self._context, **context}
 
     def _submit(self, request: OrderRequest) -> OrderResult:
-        if request.order_type is not OrderType.MARKET:
-            raise BrokerRejected(
-                "the paper ledger fills market orders only; a pending order would sit "
-                "on a book nothing sweeps",
-                code="PENDING_ORDER_UNSUPPORTED",
-            )
         symbol = normalise_symbol(request.symbol)
+        timeframe = self._context.get("timeframe") or self.timeframe
+        strategy = self._context.get("strategy") or request.strategy
+        risk_amount = float(self._context.get("risk_amount") or 0.0)
+        bar_time = self._context.get("bar_time")
+
+        if request.order_type is not OrderType.MARKET:
+            with self._ledger() as ledger:
+                try:
+                    order = ledger.place_pending(
+                        request,
+                        timeframe=timeframe,
+                        strategy=strategy,
+                        risk_amount=risk_amount,
+                        bar_time=bar_time,
+                    )
+                except LedgerError as exc:
+                    raise BrokerRejected(str(exc), code=exc.code) from exc
+            return OrderResult(
+                broker=self.name,
+                client_order_id=request.client_order_id,
+                status=OrderStatus.SUBMITTED,
+                accepted=True,
+                broker_order_id=str(order.id),
+                filled_volume=0.0,
+                average_price=None,
+                code="PAPER_PENDING",
+                message=("simulated pending order placed; the ledger sweeps it against "
+                         "stored bars"),
+                commission=None,
+                swap=None,
+                profit=None,
+                raw={"order_id": order.id, "ledger": "paper", "pending": True},
+            )
+
         with self._ledger() as ledger:
             try:
-                bid, ask = ledger.quote(symbol, self.timeframe)
+                bid, ask = ledger.quote(symbol, timeframe)
             except LedgerError as exc:
                 raise BrokerRejected(str(exc), code=exc.code) from exc
-            #: Buy at the ask, sell at the bid — the rule a broker fills by.
-            entry = ask if request.side is OrderSide.BUY else bid
+            slip = ledger.slippage_price(symbol)
+            #: Buy at the ask, sell at the bid, and apply configured slippage
+            #: against the trader.  A simulated fill is never better than the
+            #: quote it came from.
+            entry = (ask + slip) if request.side is OrderSide.BUY else (bid - slip)
+            allowed, why = ledger.can_open(symbol, float(request.volume), entry)
+            if not allowed:
+                raise BrokerRejected(why, code="INSUFFICIENT_MARGIN")
             position = ledger.open_from(
                 request,
-                timeframe=self._context.get("timeframe") or self.timeframe,
-                strategy=self._context.get("strategy") or request.strategy,
-                risk_amount=float(self._context.get("risk_amount") or 0.0),
-                bar_time=self._context.get("bar_time"),
+                timeframe=timeframe,
+                strategy=strategy,
+                risk_amount=risk_amount,
+                bar_time=bar_time,
                 entry_price=entry,
+                slippage=slip,
             )
             ledger.publish()
         return OrderResult(
@@ -309,14 +385,19 @@ class PaperExecutionAdapter(BrokerAdapter):
             status=OrderStatus.FILLED,
             accepted=True,
             broker_order_id=str(position.id),
-            filled_volume=float(position.lots),
+            filled_volume=float(request.volume),
             average_price=float(position.entry_price),
             code="PAPER_FILL",
             message="simulated fill in this account's paper ledger",
-            commission=None,
+            commission=float(position.commission or 0.0),
             swap=None,
             profit=None,
-            raw={"position_id": position.id, "ledger": "paper"},
+            raw={
+                "position_id": position.id,
+                "ledger": "paper",
+                "slippage": round(slip, 8),
+                "latency_ms": self.config.paper_execution_latency_ms,
+            },
         )
 
 
@@ -356,36 +437,78 @@ class PaperExecutionAdapter(BrokerAdapter):
                 )
             except LedgerError as exc:
                 raise BrokerRejected(str(exc), code=exc.code) from exc
+            remaining = [
+                row for row in ledger.positions() if str(row.id) == str(position_id)
+            ]
             ledger.publish()
+        partial = bool(remaining)
         return OrderResult(
             broker=self.name,
             client_order_id=f"close:{position_id}",
-            status=OrderStatus.FILLED,
+            status=OrderStatus.PARTIAL if partial else OrderStatus.FILLED,
             accepted=True,
             broker_order_id=str(position_id),
             filled_volume=float(trade.lots),
             average_price=float(trade.exit_price),
-            code="PAPER_CLOSE",
-            message=f"closed in the paper ledger ({trade.exit_reason})",
+            code="PAPER_PARTIAL_CLOSE" if partial else "PAPER_CLOSE",
+            message=(
+                f"partially closed in the paper ledger ({trade.exit_reason}); "
+                f"{remaining[0].lots if remaining else 0} lots remain"
+                if partial
+                else f"closed in the paper ledger ({trade.exit_reason})"
+            ),
+            commission=float(trade.commission or 0.0),
+            swap=float(trade.swap or 0.0),
             profit=float(trade.pnl),
-            raw={"trade_id": trade.id, "ledger": "paper"},
+            raw={"trade_id": trade.id, "ledger": "paper", "partial": partial},
         )
 
     def cancel_order(self, order_id: str) -> OrderResult:
-        raise BrokerRejected(
-            f"the paper ledger holds no pending order {order_id}; nothing to cancel",
-            code="NO_ORDER",
+        with self._ledger() as ledger:
+            try:
+                order = ledger.cancel_order(order_id)
+            except LedgerError as exc:
+                raise BrokerRejected(str(exc), code=exc.code) from exc
+        return OrderResult(
+            broker=self.name,
+            client_order_id=f"cancel:{order.id}",
+            status=OrderStatus.CANCELLED,
+            accepted=True,
+            broker_order_id=str(order.id),
+            filled_volume=0.0,
+            code="PAPER_CANCELLED",
+            message="pending order cancelled in the paper ledger",
         )
 
     def order_result(self, client_order_id: str) -> OrderResult | None:
-        """Unknown, honestly.
+        """Look up a pending order by its client id, or ``None`` when unknown."""
 
-        Idempotency is the execution ledger's reservation of the deterministic
-        client id, not a lookup in the paper book, so this returns ``None``
-        rather than guessing which position an id belonged to.
-        """
-
-        return None
+        with self._ledger() as ledger:
+            order = ledger.order_by_client_id(client_order_id)
+            if order is None:
+                return None
+            status = {
+                "PENDING": OrderStatus.SUBMITTED,
+                "FILLED": OrderStatus.FILLED,
+                "CANCELLED": OrderStatus.CANCELLED,
+                "REJECTED": OrderStatus.REJECTED,
+            }.get(str(order.status).upper(), OrderStatus.UNKNOWN)
+            return OrderResult(
+                broker=self.name,
+                client_order_id=order.client_order_id,
+                status=status,
+                accepted=status is not OrderStatus.REJECTED,
+                broker_order_id=str(order.id),
+                filled_volume=float(order.volume)
+                if status is OrderStatus.FILLED
+                else 0.0,
+                average_price=float(order.requested_price)
+                if status is OrderStatus.FILLED
+                else None,
+                code=f"PAPER_{str(order.status).upper()}",
+                message="simulated pending order",
+                raw={"order_id": order.id, "ledger": "paper", "pending": True},
+            )
 
     def trade_history(self, days: int = 7) -> list[TradeRecord]:
         """Closed paper trades, in the broker's deal shape.

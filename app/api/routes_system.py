@@ -184,19 +184,37 @@ def _market_data_state(db: Session) -> dict:
     timeframe = settings.default_timeframe
     latest = service.latest_timestamp(symbol, timeframe)
     age_minutes: float | None = None
+    source_age_minutes: float | None = None
+    bar_close: datetime | None = None
     if latest is not None:
         current = datetime.now(timezone.utc)
         if latest.tzinfo is None:  # pragma: no cover - defensive
             latest = latest.replace(tzinfo=timezone.utc)
-        age_minutes = round((current - latest).total_seconds() / 60.0, 1)
-    limit = settings.max_bar_age_minutes(timeframe)
+        from app.market_data.instruments import timeframe_minutes
+
+        minutes = float(timeframe_minutes(timeframe))
+        bar_close = latest + timedelta(minutes=minutes)
+        age_minutes = round((current - bar_close).total_seconds() / 60.0, 1)
+        source_age_minutes = round((current - latest).total_seconds() / 60.0, 1)
+    else:
+        from app.market_data.instruments import timeframe_minutes
+
+        minutes = float(timeframe_minutes(timeframe))
+    #: A closed bar is what a strategy can act on. Allow one interval for the
+    #: next close, and report the source (open) age separately so the console
+    #: does not call a 115-minute-old bar open timestamp "115 minutes stale"
+    #: when the bar closed 55 minutes ago.
+    limit = minutes
     return {
         "provider": provider,
         "symbol": symbol,
         "timeframe": timeframe,
         "latest_bar": None if latest is None else latest.isoformat(),
+        "latest_bar_close": None if bar_close is None else bar_close.isoformat(),
         "age_minutes": age_minutes,
+        "source_age_minutes": source_age_minutes,
         "max_age_minutes": limit,
+        "bar_age_basis": "bar_close",
         "fresh": age_minutes is not None and age_minutes <= limit,
         "synthetic": bool(provider.get("simulated")),
     }

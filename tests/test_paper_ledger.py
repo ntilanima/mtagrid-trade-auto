@@ -22,7 +22,7 @@ import pandas as pd
 import pytest
 
 from app.accounts import AccountService
-from app.broker.models import OrderRequest, OrderSide
+from app.broker.models import OrderRequest, OrderSide, OrderType
 from app.config import settings
 from app.db.database import SessionLocal
 from app.db.models import TradingAccount
@@ -197,9 +197,9 @@ def test_a_missing_candle_is_refused_rather_than_priced(clean_db):
     assert refused.value.code == "NO_MARKET_DATA"
 
 
-def test_a_partial_close_is_refused_not_approximated(clean_db):
+def test_a_partial_close_records_a_piece_and_leaves_the_rest_open(clean_db):
     _store_candles([1.1000] * 6)
-    account = _account("Full close paper")
+    account = _account("Partial close paper")
     position = _ledger(account).open_from(
         _request(side=OrderSide.BUY, stop=1.0950, target=1.1100),
         timeframe=TIMEFRAME,
@@ -209,12 +209,17 @@ def test_a_partial_close_is_refused_not_approximated(clean_db):
         entry_price=1.1000,
     )
 
-    with pytest.raises(LedgerError) as refused:
-        _ledger(account).close_position(position.id, volume=0.05)
-    assert refused.value.code == "PARTIAL_CLOSE_UNSUPPORTED"
+    partial = _ledger(account).close_position(position.id, volume=0.05)
 
-    trade = _ledger(account).close_position(position.id)
-    assert trade.lots == pytest.approx(position.lots)
+    assert partial.lots == pytest.approx(0.05)
+    remaining = _ledger(account).positions()
+    assert len(remaining) == 1
+    assert remaining[0].lots == pytest.approx(0.05)
+    assert remaining[0].margin_used > 0
+
+    final = _ledger(account).close_position(position.id)
+    assert final.lots == pytest.approx(0.05)
+    assert _ledger(account).positions() == []
 
 
 def test_publishing_writes_the_ledger_money_onto_the_registry_row(clean_db):
@@ -257,3 +262,95 @@ def test_reset_restores_the_starting_balance(clean_db):
     assert summary["balance"] == pytest.approx(float(settings.paper_starting_balance))
     assert _ledger(account).positions() == []
     assert _ledger(account).trades() == []
+
+
+def test_margin_and_free_margin_are_calculated_from_open_positions(clean_db):
+    _store_candles([1.1000] * 6)
+    account = _account("Margin paper", leverage=100)
+    ledger = _ledger(account)
+    ledger.open_from(
+        _request(side=OrderSide.BUY, stop=1.0950, target=1.1100),
+        timeframe=TIMEFRAME,
+        strategy="fake",
+        risk_amount=50.0,
+        bar_time=datetime.now(timezone.utc) - timedelta(hours=1),
+        entry_price=1.1000,
+    )
+
+    summary = ledger.account_summary()
+
+    assert summary["used_margin"] > 0
+    assert summary["free_margin"] == pytest.approx(
+        summary["equity"] - summary["used_margin"]
+    )
+    assert summary["equity"] == pytest.approx(
+        summary["balance"] + summary["floating_pnl"]
+    )
+    assert summary["is_broker_balance"] is False
+
+
+def test_a_buy_limit_waits_and_then_fills_when_the_bar_trades_through_it(clean_db):
+    start = datetime.now(timezone.utc) - timedelta(hours=3)
+    _store_candles([1.1000, 1.1000], start=start)
+    account = _account("Pending paper")
+    ledger = _ledger(account)
+    request = OrderRequest(
+        client_order_id="limit-1",
+        signal_id="limit-signal",
+        symbol=SYMBOL,
+        side=OrderSide.BUY,
+        volume=0.1,
+        stop_price=1.0900,
+        target_price=1.1200,
+        reference_price=1.1000,
+        order_type=OrderType.LIMIT,
+        price=1.0950,
+    )
+
+    order = ledger.place_pending(
+        request,
+        timeframe=TIMEFRAME,
+        strategy="fake",
+        risk_amount=50.0,
+        bar_time=start,
+    )
+    assert order.status == "PENDING"
+    assert ledger.positions() == []
+
+    # A later bar trades through the limit price.
+    _store_candles([1.1000, 1.1000, 1.0900], start=start)
+    filled = ledger.sweep_pending_orders()
+
+    assert len(filled) == 1
+    assert filled[0].entry_price <= 1.0950
+    assert ledger.pending_orders() == []
+    assert _ledger(account).positions()[0].id == filled[0].id
+
+
+def test_a_pending_order_can_be_cancelled(clean_db):
+    _store_candles([1.1000] * 6)
+    account = _account("Cancel paper")
+    ledger = _ledger(account)
+    request = OrderRequest(
+        client_order_id="cancel-me",
+        signal_id="cancel-signal",
+        symbol=SYMBOL,
+        side=OrderSide.SELL,
+        volume=0.1,
+        stop_price=1.1100,
+        target_price=1.0800,
+        reference_price=1.1000,
+        order_type=OrderType.LIMIT,
+        price=1.1050,
+    )
+    order = ledger.place_pending(
+        request,
+        timeframe=TIMEFRAME,
+        strategy="fake",
+        risk_amount=50.0,
+    )
+
+    cancelled = ledger.cancel_order(order.id)
+
+    assert cancelled.status == "CANCELLED"
+    assert ledger.pending_orders() == []

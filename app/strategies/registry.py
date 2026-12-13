@@ -156,6 +156,23 @@ class StrategySpec:
     min_history: int = 250
     required_data: tuple[str, ...] = ("close", "high", "low")
     tags: tuple[str, ...] = ()
+    # --- strategy-intelligence metadata (all optional, backwards compatible) ---
+    #: trend | momentum | mean_reversion | breakout | hybrid
+    category: str = ""
+    #: Supported instruments; empty means every modelled instrument.
+    supported_instruments: tuple[str, ...] = ()
+    #: Indicators the rules read (documentation + regime suitability).
+    required_indicators: tuple[str, ...] = ()
+    #: Human-readable rule pieces, so a decision can cite its conditions.
+    entry_conditions: tuple[str, ...] = ()
+    exit_conditions: tuple[str, ...] = ()
+    stop_logic: str = ""
+    take_profit_logic: str = ""
+    invalidations: tuple[str, ...] = ()
+    #: Market regimes (see app.strategy_intelligence.regime) this suits. Empty = any.
+    suitable_regimes: tuple[str, ...] = ()
+    #: Operational status: enabled | disabled | experimental.
+    status: str = "enabled"
 
     def __post_init__(self) -> None:
         if not self.key or self.key != self.key.strip().lower():
@@ -221,9 +238,19 @@ class StrategySpec:
             "name": self.name,
             "version": self.version,
             "description": self.description,
+            "category": self.category,
+            "supported_instruments": list(self.supported_instruments),
             "supported_timeframes": list(self.supported_timeframes),
             "min_history": self.min_history,
             "required_data": list(self.required_data),
+            "required_indicators": list(self.required_indicators),
+            "entry_conditions": list(self.entry_conditions),
+            "exit_conditions": list(self.exit_conditions),
+            "stop_logic": self.stop_logic,
+            "take_profit_logic": self.take_profit_logic,
+            "invalidations": list(self.invalidations),
+            "suitable_regimes": list(self.suitable_regimes),
+            "status": self.status,
             "tags": list(self.tags),
             "parameters": [parameter.describe() for parameter in self.parameters],
             "defaults": self.defaults(),

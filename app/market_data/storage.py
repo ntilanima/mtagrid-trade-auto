@@ -185,7 +185,19 @@ def load_candles(
 
     if not rows:
         return pd.DataFrame(
-            columns=["timestamp", "open", "high", "low", "close", "volume", "symbol", "timeframe", "source"]
+            columns=[
+                "timestamp",
+                "open",
+                "high",
+                "low",
+                "close",
+                "volume",
+                "symbol",
+                "timeframe",
+                "source",
+                "ingested_at",
+                "is_synthetic",
+            ]
         )
 
     return pd.DataFrame(
@@ -199,6 +211,10 @@ def load_candles(
             "symbol": [row.symbol for row in rows],
             "timeframe": [row.timeframe for row in rows],
             "source": [row.source for row in rows],
+            "ingested_at": pd.to_datetime(
+                [row.ingested_at for row in rows], utc=True
+            ),
+            "is_synthetic": [bool(row.is_synthetic) for row in rows],
         }
     )
 

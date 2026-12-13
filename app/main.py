@@ -25,6 +25,8 @@ from app.api import (
     routes_ctrader_oauth,
     routes_deployment,
     routes_engines,
+    routes_live,
+    routes_live_ws,
     routes_risk,
     routes_market,
     routes_quotes,
@@ -69,6 +71,28 @@ def create_app() -> FastAPI:
         logger.warning("Normalised legacy strategy keys in %s", table)
     if quarantined:
         logger.warning("Legacy tables quarantined: %s", ", ".join(quarantined))
+
+    #: Paper ledgers become proper accounts **in place**: an existing sandbox with
+    #: history is adopted into the registry rather than duplicated or emptied, and
+    #: every ledger gets its INITIAL_CAPITAL evidence once.  Idempotent.
+    try:
+        from app.db.database import SessionLocal
+        from app.paper.wallet import migrate_paper_ledgers
+
+        with SessionLocal() as session:
+            migration = migrate_paper_ledgers(session, settings)
+        if migration["initial_capital_written"] or migration["adopted_account_ids"]:
+            logger.warning(
+                "Paper ledgers prepared: %s opening entries, adopted %s",
+                migration["initial_capital_written"],
+                ", ".join(migration["adopted_account_ids"]) or "none",
+            )
+    except Exception as exc:  # noqa: BLE001 - a migration failure must not stop boot
+        logger.error(
+            "Paper ledger migration failed: %s",
+            exc,
+            extra={"event": "paper_ledger_migration_failed"},
+        )
 
     # Load persisted runtime settings and push them onto the live configuration.
     # A failure here falls back to the deployment values rather than stopping the
@@ -320,6 +344,8 @@ def create_app() -> FastAPI:
     application.include_router(routes_command_centre.router)
     application.include_router(routes_operations.router)
     application.include_router(routes_operations_ws.router)
+    application.include_router(routes_live.router)
+    application.include_router(routes_live_ws.router)
     application.include_router(routes_mt5.router)
     application.include_router(routes_deployment.router)
 

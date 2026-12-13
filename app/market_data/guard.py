@@ -302,13 +302,17 @@ class DataGuard:
         facts: dict[str, Any],
         blocked: Any,
     ) -> DataVerdict | None:
-        """Is the newest bar young enough to trade?
+        """Is the newest *closed* bar young enough to trade?
 
-        The allowance is ``MAX_DATA_AGE_MULTIPLE`` bar intervals. A 1-minute bar that is
-        twelve minutes old is a dead feed; an H4 bar that is twelve minutes old is
-        current, which is why the multiple is applied to the timeframe rather than to a
-        fixed number of seconds.
+        The frame timestamp is the bar's **open** time. A closed-bar strategy
+        cannot act until that bar closes, so the age that matters is measured
+        from ``open + one timeframe``. One full interval is the allowance: if
+        the next expected bar has not arrived, the feed has missed a close and a
+        plan built on the old close is stale. The old 3x allowance let a feed
+        that had missed two H1 closes still produce executable plans.
         """
+
+        from datetime import timedelta
 
         from app.market_data.instruments import timeframe_minutes
 
@@ -322,20 +326,23 @@ class DataGuard:
             checks["FRESH"] = False
             return blocked(DATA_STALE, "the newest bar is not timezone-aware")
 
+        minutes = float(timeframe_minutes(timeframe))
+        bar_close = last_dt + timedelta(minutes=minutes)
         age_minutes = max(
-            0.0, (now.astimezone(last_dt.tzinfo) - last_dt).total_seconds() / 60.0
+            0.0, (now.astimezone(last_dt.tzinfo) - bar_close).total_seconds() / 60.0
         )
-        allowed = float(timeframe_minutes(timeframe)) * float(
-            self.config.max_data_age_multiple
-        )
+        allowed = minutes
+        facts["bar_open_at"] = last_dt.isoformat()
+        facts["bar_close_at"] = bar_close.isoformat()
         facts["bar_age_minutes"] = round(age_minutes, 2)
+        facts["bar_age_basis"] = "bar_close"
         facts["max_age_minutes"] = round(allowed, 2)
         checks["FRESH"] = age_minutes <= allowed
         if not checks["FRESH"]:
             return blocked(
                 DATA_STALE,
-                f"the newest {timeframe} bar is {age_minutes:.1f} minutes old "
-                f"(limit {allowed:.1f})",
+                f"the newest {timeframe} bar closed {age_minutes:.1f} minutes ago "
+                f"(limit {allowed:.1f}); a missing close is stale data",
             )
         return None
 

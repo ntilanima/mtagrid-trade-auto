@@ -90,6 +90,8 @@ def build_context(
     session_ok: bool | None = None,
     session_reason: str = "",
     daily_state: dict[str, Any] | None = None,
+    bar_age_minutes: float | None = None,
+    quote_age_minutes: float | None = None,
 ) -> tuple[RiskContext, dict[str, Any]]:
     """Return the gate's context plus the raw facts it was built from.
 
@@ -173,6 +175,8 @@ def build_context(
         leverage=(
             float(account.leverage) if getattr(account, "leverage", 0.0) else None
         ),
+        bar_age_minutes=bar_age_minutes,
+        quote_age_minutes=quote_age_minutes,
     )
     facts = {
         "equity": context.equity,

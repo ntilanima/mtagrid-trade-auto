@@ -7,10 +7,21 @@
  * API payload.
  */
 import { useState } from 'react';
-import { Plus, RefreshCw } from 'lucide-react';
+import { ArrowDownToLine, ArrowUpFromLine, Plus, RefreshCw } from 'lucide-react';
 import { useApi, useLocalState } from '../lib/hooks.js';
 import { endpoints } from '../lib/api.js';
-import { Badge, Button, Callout, Card, ErrorNote, Loading, SectionHeader } from '../components/ui.jsx';
+import {
+  Badge,
+  Button,
+  Callout,
+  Card,
+  ErrorNote,
+  Field,
+  Loading,
+  Modal,
+  SectionHeader,
+  inputClass,
+} from '../components/ui.jsx';
 import { money, price, signedMoney, timestamp } from '../lib/format.js';
 
 const FOCUS_KEY = 'mtaagrid_account_focus';
@@ -243,6 +254,491 @@ function ExecutionLedger({ rows, brokerName }) {
     </TableCard>
   );
 }
+function PaperTransactionsTable({ rows, currency, loading }) {
+  return (
+    <TableCard title="Virtual ledger" badge={<Badge variant="purple">{rows.length} ENTRIES</Badge>}>
+      <thead className="bg-[#0B0D12] text-[11px] uppercase text-zinc-400 border-b border-[#1E2230]">
+        <tr>
+          <th className={`${TH} pl-3`}>When</th>
+          <th className={TH}>Type</th>
+          <th className={TH}>Reference</th>
+          <th className={TH}>Amount</th>
+          <th className={TH}>Balance after</th>
+          <th className={TH}>By</th>
+          <th className={`${TH} pr-3 text-right`}>Description</th>
+        </tr>
+      </thead>
+      <tbody className="divide-y divide-[#181C28] font-mono">
+        {rows.map((row) => (
+          <tr key={row.transaction_id || row.id} className="hover:bg-[#151822]">
+            <td className={`${TD} pl-3 text-zinc-400`}>{timestamp(row.created_at)}</td>
+            <td className={TD}>
+              <Badge variant={row.transaction_type === 'WITHDRAWAL' ? 'warning' : 'neutral'}>
+                {row.transaction_type}
+              </Badge>
+            </td>
+            <td className={`${TD} text-zinc-400`}>{row.reference}</td>
+            <td className={`${TD} ${Number(row.amount) >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+              {signedMoney(row.amount, currency)}
+            </td>
+            <td className={TD}>{money(row.resulting_balance, currency)}</td>
+            <td className={`${TD} text-zinc-400`}>{row.initiated_by}</td>
+            <td className={`${TD} pr-3 text-right text-zinc-400 font-sans`}>{row.description || '—'}</td>
+          </tr>
+        ))}
+        {!rows.length ? (
+          <tr>
+            <td colSpan="7" className="py-6 text-center text-muted font-sans">
+              {loading ? 'Loading the virtual ledger…' : 'No ledger entry yet.'}
+            </td>
+          </tr>
+        ) : null}
+      </tbody>
+    </TableCard>
+  );
+}
+
+function PaperOrdersTable({ rows, loading }) {
+  return (
+    <TableCard title="Order book" badge={<Badge variant={rows.length ? 'warning' : 'neutral'}>{rows.length} ORDERS</Badge>}>
+      <thead className="bg-[#0B0D12] text-[11px] uppercase text-zinc-400 border-b border-[#1E2230]">
+        <tr>
+          <th className={`${TH} pl-3`}>Status</th>
+          <th className={TH}>Type</th>
+          <th className={TH}>Symbol</th>
+          <th className={TH}>Side</th>
+          <th className={TH}>Volume</th>
+          <th className={TH}>Trigger</th>
+          <th className={`${TH} pr-3 text-right`}>Created</th>
+        </tr>
+      </thead>
+      <tbody className="divide-y divide-[#181C28] font-mono">
+        {rows.map((row) => (
+          <tr key={row.id} className="hover:bg-[#151822]">
+            <td className={`${TD} pl-3`}>
+              <Badge variant={row.status === 'PENDING' ? 'warning' : 'neutral'}>{row.status}</Badge>
+            </td>
+            <td className={TD}>{row.order_type}</td>
+            <td className={`${TD} font-sans font-semibold`}>{row.symbol}</td>
+            <td className={`${TD} ${row.direction === 'BUY' ? 'text-emerald-400' : 'text-rose-400'}`}>
+              {row.direction}
+            </td>
+            <td className={TD}>{row.volume}</td>
+            <td className={TD}>{price(row.requested_price)}</td>
+            <td className={`${TD} pr-3 text-right text-zinc-400`}>{timestamp(row.created_at)}</td>
+          </tr>
+        ))}
+        {!rows.length ? (
+          <tr>
+            <td colSpan="7" className="py-6 text-center text-muted font-sans">
+              {loading ? 'Loading orders…' : 'No simulated pending order.'}
+            </td>
+          </tr>
+        ) : null}
+      </tbody>
+    </TableCard>
+  );
+}
+
+function PaperTradesTable({ rows, currency, loading }) {
+  return (
+    <TableCard title="Closed paper trades" badge={<Badge variant="neutral">{rows.length} CLOSED</Badge>}>
+      <thead className="bg-[#0B0D12] text-[11px] uppercase text-zinc-400 border-b border-[#1E2230]">
+        <tr>
+          <th className={`${TH} pl-3`}>Closed</th>
+          <th className={TH}>Symbol</th>
+          <th className={TH}>Side</th>
+          <th className={TH}>Lots</th>
+          <th className={TH}>Entry</th>
+          <th className={TH}>Exit</th>
+          <th className={TH}>Reason</th>
+          <th className={`${TH} pr-3 text-right`}>Net P&amp;L</th>
+        </tr>
+      </thead>
+      <tbody className="divide-y divide-[#181C28] font-mono">
+        {rows.map((row) => (
+          <tr key={row.id} className="hover:bg-[#151822]">
+            <td className={`${TD} pl-3 text-zinc-400`}>{timestamp(row.closed_at)}</td>
+            <td className={`${TD} font-sans font-semibold`}>{row.symbol}</td>
+            <td className={`${TD} ${row.direction === 'BUY' ? 'text-emerald-400' : 'text-rose-400'}`}>
+              {row.direction}
+            </td>
+            <td className={TD}>{row.lots}</td>
+            <td className={TD}>{price(row.entry_price)}</td>
+            <td className={TD}>{price(row.exit_price)}</td>
+            <td className={`${TD} text-zinc-400`}>{row.exit_reason}</td>
+            <td className={`${TD} pr-3 text-right ${Number(row.pnl) >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+              {signedMoney(row.pnl, currency)}
+            </td>
+          </tr>
+        ))}
+        {!rows.length ? (
+          <tr>
+            <td colSpan="8" className="py-6 text-center text-muted font-sans">
+              {loading ? 'Loading trades…' : 'No simulated trade has closed yet.'}
+            </td>
+          </tr>
+        ) : null}
+      </tbody>
+    </TableCard>
+  );
+}
+
+
+function WalletModal({ open, mode, account, onClose, onDone }) {
+  const [amount, setAmount] = useState('');
+  const [description, setDescription] = useState('');
+  const [confirm, setConfirm] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+  const isCredit = mode === 'credit';
+  const currency = account?.paper?.currency || account?.currency || 'USD';
+  const available = isCredit ? null : account?.paper?.withdrawable;
+
+  const submit = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const payload = {
+        amount: Number(amount),
+        description: description || (isCredit ? 'virtual deposit' : 'virtual withdrawal'),
+        confirm: true,
+        idempotency_key: `wallet-${account.id}-${Date.now()}`,
+      };
+      const result = isCredit
+        ? await endpoints.paperWalletCredit(account.id, payload)
+        : await endpoints.paperWalletDebit(account.id, payload);
+      onDone?.(result);
+      setAmount('');
+      setDescription('');
+      setConfirm(false);
+      onClose();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal
+      open={open}
+      title={isCredit ? 'Virtual deposit' : 'Virtual withdrawal'}
+      onClose={busy ? undefined : onClose}
+    >
+      <div className="space-y-3 text-xs">
+        <Callout tone="info" title="Simulated funds only">
+          This moves virtual money inside {account?.name || 'this paper account'}. It has no monetary value, never
+          reaches a bank or broker, and is not a real financial transaction.
+        </Callout>
+        {!isCredit ? (
+          <p className="text-zinc-400">
+            Withdrawable now: <span className="font-mono text-zinc-200">{money(available, currency)}</span>. Open
+            positions keep their required margin; a floating loss is protected first.
+          </p>
+        ) : null}
+        <Field label="Amount" hint={`in ${currency}; two decimal places`}>
+          <input
+            className={inputClass}
+            type="number"
+            min="0.01"
+            step="0.01"
+            value={amount}
+            onChange={(event) => setAmount(event.target.value)}
+            placeholder="100.00"
+          />
+        </Field>
+        <Field label="Description" hint="recorded on the immutable ledger entry">
+          <input
+            className={inputClass}
+            value={description}
+            onChange={(event) => setDescription(event.target.value)}
+            placeholder={isCredit ? 'virtual top-up for testing' : 'virtual withdrawal to sandbox cash'}
+          />
+        </Field>
+        <label className="flex items-start gap-2 rounded border border-[#252A3C] bg-[#0B0D12] p-2.5 text-[11px] text-zinc-300">
+          <input
+            type="checkbox"
+            className="mt-0.5"
+            checked={confirm}
+            onChange={(event) => setConfirm(event.target.checked)}
+          />
+          <span>
+            I confirm this is a <strong>virtual</strong> {isCredit ? 'deposit' : 'withdrawal'} of{' '}
+            <span className="font-mono">{amount || '0.00'} {currency}</span> and understand that no real money moves.
+          </span>
+        </label>
+        <ErrorNote error={error} />
+        <div className="flex justify-end gap-2">
+          <Button variant="ghost" onClick={onClose} disabled={busy}>
+            Cancel
+          </Button>
+          <Button
+            variant={isCredit ? 'primary' : 'secondary'}
+            onClick={submit}
+            disabled={busy || !confirm || !(Number(amount) > 0)}
+          >
+            {busy ? 'Recording…' : isCredit ? 'Credit virtual funds' : 'Debit virtual funds'}
+          </Button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+
+function PaperAccountPanel({ account, onChanged }) {
+  const detail = useApi(() => endpoints.paperPaperAccount(account.id), [account.id], { pollMs: 15000 });
+  const positions = useApi(() => endpoints.paperAccountPositions(account.id), [account.id], { pollMs: 20000 });
+  const orders = useApi(() => endpoints.paperAccountOrders(account.id), [account.id], { pollMs: 20000 });
+  const trades = useApi(() => endpoints.paperAccountTrades(account.id, 100), [account.id]);
+  const transactions = useApi(() => endpoints.paperAccountTransactions(account.id, 100), [account.id], {
+    pollMs: 20000,
+  });
+  const performance = useApi(() => endpoints.paperAccountPerformance(account.id), [account.id]);
+  const [walletMode, setWalletMode] = useState(null);
+  const [busy, setBusy] = useState(null);
+  const [actionError, setActionError] = useState(null);
+  const [result, setResult] = useState(null);
+
+  const summary = detail.data || account.paper || {};
+  const engine = detail.data?.autonomous || summary.autonomous || null;
+  const engineId = engine?.engine_id || account.engine?.engine_id;
+  const currency = summary.currency || account.currency || 'USD';
+  const state = engine?.state || account.engine?.state || 'STOPPED';
+  const running = String(engine?.desired_state || '').toUpperCase() === 'RUNNING';
+
+  const refresh = () => {
+    detail.refresh();
+    positions.refresh();
+    orders.refresh();
+    trades.refresh();
+    transactions.refresh();
+    performance.refresh();
+    onChanged?.();
+  };
+
+  const act = async (label, fn) => {
+    setBusy(label);
+    setActionError(null);
+    try {
+      await fn();
+      refresh();
+    } catch (err) {
+      setActionError(err);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <AccountCard
+        title={summary.account_name || account.name}
+        subtitle={`PAPER · internal virtual broker · account ${account.id}`}
+        badge={state}
+        badgeVariant={state === 'RUNNING' ? 'success' : state === 'ERROR' ? 'danger' : 'purple'}
+        rows={[
+          ['Balance', money(summary.balance, currency)],
+          ['Equity', money(summary.equity, currency)],
+          ['Free margin', money(summary.free_margin, currency)],
+          ['Used margin', money(summary.used_margin, currency)],
+        ]}
+        footer={
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] text-zinc-400">
+            <div>
+              Starting capital
+              <span className="block mt-0.5 font-mono text-zinc-200">{money(summary.starting_balance, currency)}</span>
+            </div>
+            <div>
+              Floating P&amp;L
+              <span className="block mt-0.5 font-mono text-zinc-200">{signedMoney(summary.floating_pnl ?? 0, currency)}</span>
+            </div>
+            <div>
+              Realised P&amp;L
+              <span className="block mt-0.5 font-mono text-zinc-200">{signedMoney(summary.realised_pnl ?? 0, currency)}</span>
+            </div>
+            <div>
+              Daily P&amp;L
+              <span className="block mt-0.5 font-mono text-zinc-200">{signedMoney(summary.daily_pnl ?? 0, currency)}</span>
+            </div>
+            <div>
+              Deposits (virtual)
+              <span className="block mt-0.5 font-mono text-zinc-200">{money(summary.deposits_total ?? 0, currency)}</span>
+            </div>
+            <div>
+              Withdrawals (virtual)
+              <span className="block mt-0.5 font-mono text-zinc-200">{money(summary.withdrawals_total ?? 0, currency)}</span>
+            </div>
+            <div>
+              Withdrawable
+              <span className="block mt-0.5 font-mono text-zinc-200">{money(summary.withdrawable ?? 0, currency)}</span>
+            </div>
+            <div>
+              Drawdown
+              <span className="block mt-0.5 font-mono text-zinc-200">
+                {summary.drawdown_pct == null ? '—' : `${summary.drawdown_pct}%`}
+              </span>
+            </div>
+            <div>
+              Open positions
+              <span className="block mt-0.5 font-mono text-zinc-200">{summary.open_positions ?? 0}</span>
+            </div>
+            <div>
+              Pending orders
+              <span className="block mt-0.5 font-mono text-zinc-200">{summary.pending_orders ?? 0}</span>
+            </div>
+            <div>
+              Margin level
+              <span className="block mt-0.5 font-mono text-zinc-200">
+                {summary.margin_level == null ? '—' : `${summary.margin_level}%`}
+              </span>
+            </div>
+            <div>
+              Ledger reconciles
+              <span className="block mt-0.5 font-mono text-zinc-200">{String(summary.ledger_reconciled)}</span>
+            </div>
+            <div>
+              Account status
+              <span className="block mt-0.5 font-mono text-zinc-200">{summary.account_status || '—'}</span>
+            </div>
+            <div>
+              Owner
+              <span className="block mt-0.5 font-mono text-zinc-200">{summary.owner_scope || '—'}</span>
+            </div>
+            <div>
+              Autonomous
+              <span className="block mt-0.5 font-mono text-zinc-200">
+                {running ? 'ENABLED' : 'DISABLED'}
+              </span>
+            </div>
+            <div>
+              Last activity
+              <span className="block mt-0.5 font-mono text-zinc-200">
+                {summary.last_activity_at ? timestamp(summary.last_activity_at) : '—'}
+              </span>
+            </div>
+            <div className="col-span-2 sm:col-span-4 flex flex-wrap gap-2 pt-1">
+              <Button variant="primary" onClick={() => setWalletMode('credit')} disabled={busy !== null}>
+                <ArrowDownToLine className="w-3.5 h-3.5" /> Deposit (virtual)
+              </Button>
+              <Button variant="secondary" onClick={() => setWalletMode('debit')} disabled={busy !== null}>
+                <ArrowUpFromLine className="w-3.5 h-3.5" /> Withdraw (virtual)
+              </Button>
+              <Button
+                variant="secondary"
+                disabled={busy !== null || running}
+                onClick={() => act('Enable', () => endpoints.autonomousEnable(account.id))}
+              >
+                Enable autonomous trading
+              </Button>
+              <Button
+                variant="ghost"
+                disabled={busy !== null || !running || state === 'PAUSED'}
+                onClick={() => act('Pause', () => endpoints.pauseEngine(engineId))}
+              >
+                Pause
+              </Button>
+              <Button
+                variant="ghost"
+                disabled={busy !== null || state !== 'PAUSED'}
+                onClick={() => act('Resume', () => endpoints.resumeEngine(engineId))}
+              >
+                Resume
+              </Button>
+              <Button
+                variant="ghost"
+                disabled={busy !== null || !running}
+                onClick={() => act('Disable', () => endpoints.autonomousDisable(account.id))}
+              >
+                Disable
+              </Button>
+              <Button variant="ghost" onClick={refresh} disabled={detail.loading}>
+                <RefreshCw className={`w-3.5 h-3.5 ${detail.loading ? 'animate-spin' : ''}`} /> Refresh
+              </Button>
+            </div>
+            <p className="col-span-2 sm:col-span-4 text-[11px] text-amber-200/80">{summary.warning}</p>
+            {result ? (
+              <p className="col-span-2 sm:col-span-4 text-[11px] text-emerald-300">
+                {result.confirmation}: {result.transaction?.transaction_type} of{' '}
+                {money(Math.abs(result.transaction?.amount ?? 0), currency)} recorded · balance{' '}
+                {money(result.transaction?.resulting_balance, currency)}
+              </p>
+            ) : null}
+          </div>
+        }
+      />
+
+      <ErrorNote
+        error={
+          detail.error ||
+          positions.error ||
+          orders.error ||
+          trades.error ||
+          transactions.error ||
+          actionError
+        }
+        onRetry={refresh}
+      />
+      {detail.loading && !detail.data ? <Loading label="Reading this paper account…" /> : null}
+
+      <PaperPositionsTable
+        rows={positions.data?.open_positions || []}
+        currency={currency}
+        loading={positions.loading}
+      />
+      <PaperOrdersTable rows={orders.data?.orders || []} loading={orders.loading} />
+      <PaperTradesTable rows={trades.data?.trades || []} currency={currency} loading={trades.loading} />
+      <PaperTransactionsTable
+        rows={transactions.data?.transactions || []}
+        currency={currency}
+        loading={transactions.loading}
+      />
+
+      <Card className="p-4 space-y-2">
+        <div className="flex items-center justify-between">
+          <h2 className="text-sm font-semibold">Performance</h2>
+          <Badge variant="purple">PAPER</Badge>
+        </div>
+        {performance.data?.metrics ? (
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-mono">
+            {Object.entries(performance.data.metrics)
+              .filter(([, value]) => typeof value === 'number')
+              .slice(0, 12)
+              .map(([key, value]) => (
+                <div key={key} className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">
+                  <div className="text-[10px] uppercase text-muted font-sans">{key.replaceAll('_', ' ')}</div>
+                  <div className="mt-1">{Number.isInteger(value) ? value : value.toFixed(2)}</div>
+                </div>
+              ))}
+          </div>
+        ) : (
+          <p className="text-xs text-zinc-400">
+            {performance.loading ? 'Computing…' : 'No closed trade yet: the metrics appear after the first exit.'}
+          </p>
+        )}
+      </Card>
+
+      <Callout tone="locked" title="This account cannot reach a broker">
+        Its engine fills this ledger only. Deposits and withdrawals are virtual credits and debits; waiting for a setup
+        is a healthy state, not a stopped engine.
+      </Callout>
+
+      <WalletModal
+        open={walletMode !== null}
+        mode={walletMode}
+        account={{ ...account, paper: summary }}
+        onClose={() => setWalletMode(null)}
+        onDone={(payload) => {
+          setResult(payload);
+          refresh();
+        }}
+      />
+    </div>
+  );
+}
+
+
 export default function Accounts({ status, navigate }) {
   const account = useApi(() => endpoints.paperAccount(), []);
   const positions = useApi(() => endpoints.paperPositions(), [], { pollMs: 20000 });
@@ -295,11 +791,12 @@ export default function Accounts({ status, navigate }) {
       ? [
           {
             id: 'paper',
-            label: 'Paper sandbox',
-            tag: paper.label || 'PAPER',
-            badgeVariant: 'purple',
+            label: 'Deployment sandbox',
+            tag: 'SANDBOX',
+            badgeVariant: 'neutral',
             sub: `${money(paper.balance, paper.currency)} · ${paper.open_positions} open`,
-            title: 'Simulated ledger. No broker order exists for it.',
+            title:
+              'The deployment paper sandbox (manual /api/paper/* simulation). Registered paper accounts have their own PAPER chips and their own money; this sandbox is not one of them.',
           },
         ]
       : []),
@@ -336,13 +833,23 @@ export default function Accounts({ status, navigate }) {
     //: an adapter was connected), so two cTrader demo accounts were one tab.
     ...registered.map((account) => {
       const engine = engineByAccount.get(account.id);
+      const wallet = account.paper;
+      const paper = Boolean(account.is_paper);
       return {
         id: `registry:${account.id}`,
         label: account.name,
-        tag: engine?.state || 'NO ENGINE',
-        badgeVariant: engine?.state === 'RUNNING' ? 'success' : 'neutral',
-        sub: `${account.broker} · ${account.environment} · no session until read`,
-        title: `Registered ${account.execution_mode} account${account.account ? ` ${account.account}` : ''} with engine ${engine?.state || 'not registered'}. Selecting it opens no broker session; "Read this account" does that on request.`,
+        tag: paper ? 'PAPER' : engine?.state || 'NO ENGINE',
+        badgeVariant: paper
+          ? 'purple'
+          : engine?.state === 'RUNNING'
+            ? 'success'
+            : 'neutral',
+        sub: paper
+          ? `${wallet ? money(wallet.balance, wallet.currency || account.currency) : 'no ledger'} virtual · ${engine?.state || 'NO ENGINE'}`
+          : `${account.broker} · ${account.environment} · no session until read`,
+        title: paper
+          ? `Internal paper account with its own virtual wallet, ledger and engine (${engine?.state || 'not registered'}). It can never reach a broker.`
+          : `Registered ${account.execution_mode} account${account.account ? ` ${account.account}` : ''} with engine ${engine?.state || 'not registered'}. Selecting it opens no broker session; "Read this account" does that on request.`,
       };
     }),
     ...offline.map((broker) => ({
@@ -404,6 +911,8 @@ export default function Accounts({ status, navigate }) {
     autotrader.refresh();
     ctrader.refresh();
     feed.refresh();
+    registry.refresh();
+    engines.refresh();
   };
 
   return (
@@ -436,34 +945,68 @@ export default function Accounts({ status, navigate }) {
           {focusId === 'paper' ? (
             <div className="space-y-4">
               <AccountCard
-                title="Paper sandbox"
-                subtitle={`Internal paper engine · account #${paper.id} · ${paper.ledger}`}
+                title="Deployment sandbox"
+                subtitle={`Manual tick simulation · ledger #${paper.id} · separate from registered PAPER accounts`}
                 badge={paper.label}
                 badgeVariant="purple"
                 rows={[
                   ['Balance', money(paper.balance, paper.currency)],
                   ['Equity', money(paper.equity, paper.currency)],
-                  ['Open risk', money(paper.open_risk, paper.currency)],
-                  ['Open positions', paper.open_positions],
+                  [
+                    'Free margin',
+                    paper.free_margin == null
+                      ? 'Unavailable'
+                      : money(paper.free_margin, paper.currency),
+                  ],
+                  [
+                    'Used margin',
+                    paper.used_margin == null
+                      ? 'Unavailable'
+                      : money(paper.used_margin, paper.currency),
+                  ],
                 ]}
                 footer={
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] text-zinc-400">
                     <div>
-                      Starting balance
+                      Starting capital
                       <span className="block mt-0.5 font-mono text-zinc-200">
                         {money(paper.starting_balance, paper.currency)}
                       </span>
                     </div>
                     <div>
-                      Risk budget / trade
+                      Floating P&L
                       <span className="block mt-0.5 font-mono text-zinc-200">
-                        {money(paper.risk_budget_per_trade, paper.currency)}
+                        {signedMoney(paper.floating_pnl ?? 0, paper.currency)}
                       </span>
                     </div>
                     <div>
-                      Week realised
+                      Realised P&L
                       <span className="block mt-0.5 font-mono text-zinc-200">
-                        {signedMoney(status?.paper?.week_realised_pnl ?? 0, paper.currency)}
+                        {signedMoney(paper.realised_pnl ?? 0, paper.currency)}
+                      </span>
+                    </div>
+                    <div>
+                      Open risk
+                      <span className="block mt-0.5 font-mono text-zinc-200">
+                        {money(paper.open_risk, paper.currency)}
+                      </span>
+                    </div>
+                    <div>
+                      Pending orders
+                      <span className="block mt-0.5 font-mono text-zinc-200">
+                        {paper.pending_orders ?? 0}
+                      </span>
+                    </div>
+                    <div>
+                      Margin level
+                      <span className="block mt-0.5 font-mono text-zinc-200">
+                        {paper.margin_level == null ? '—' : `${paper.margin_level}%`}
+                      </span>
+                    </div>
+                    <div>
+                      Leverage
+                      <span className="block mt-0.5 font-mono text-zinc-200">
+                        {paper.leverage ? `1:${paper.leverage}` : '—'}
                       </span>
                     </div>
                     <div>
@@ -611,7 +1154,17 @@ export default function Accounts({ status, navigate }) {
             </div>
           ) : null}
 
-          {selectedAccount ? (
+          {selectedAccount?.is_paper ? (
+            <PaperAccountPanel
+              account={selectedAccount}
+              onChanged={() => {
+                registry.refresh();
+                engines.refresh();
+              }}
+            />
+          ) : null}
+
+          {selectedAccount && !selectedAccount.is_paper ? (
             <div className="space-y-4">
               <AccountCard
                 title={selectedAccount.name}

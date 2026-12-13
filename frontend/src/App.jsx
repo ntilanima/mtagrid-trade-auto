@@ -27,6 +27,7 @@ import {
   Lock,
   LogOut,
   Menu,
+  MonitorPlay,
   PieChart,
   Radar,
   Radio,
@@ -61,6 +62,7 @@ import { useApi, useLocalState } from './lib/hooks.js';
 import { logEvent } from './lib/sessionLog.js';
 
 import CommandCentre from './pages/CommandCentre.jsx';
+import LiveTradingRoom from './pages/LiveTradingRoom.jsx';
 import Engines from './pages/Engines.jsx';
 import Overview from './pages/Overview.jsx';
 import Intelligence from './pages/Intelligence.jsx';
@@ -138,6 +140,7 @@ const NAV_ITEMS = [
   //: come from here, so a page cannot exist in one and be missing from another.
   { id: 'overview', label: 'Overview', icon: LayoutDashboard, group: 'CORE' },
   { id: 'command-centre', label: 'Command Centre', icon: Radar, group: 'CORE' },
+  { id: 'live-trading-room', label: 'Live Trading Room', icon: MonitorPlay, group: 'CORE' },
   { id: 'intelligence-desk', label: 'Intelligence Desk', icon: Brain, group: 'INTELLIGENCE' },
   { id: 'trading-pipeline', label: 'Trading Pipeline', icon: GitBranch, group: 'INTELLIGENCE' },
   { id: 'engines', label: 'Engine Fleet', icon: Server, group: 'CORE' },
@@ -537,6 +540,8 @@ export default function App() {
     switch (page) {
       case 'command-centre':
         return <CommandCentre {...pageProps} />;
+      case 'live-trading-room':
+        return <LiveTradingRoom {...pageProps} />;
       case 'intelligence-desk':
         return <IntelligenceDesk {...pageProps} />;
       case 'trading-pipeline':

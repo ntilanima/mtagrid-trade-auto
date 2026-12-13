@@ -79,7 +79,7 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-BROKER_TYPES = ("ctrader", "mt5")
+BROKER_TYPES = ("ctrader", "mt5", "paper")
 ENVIRONMENTS = ("demo", "live")
 EXECUTION_MODES = ("disabled", "paper", "demo", "live")
 ACCOUNT_STATUSES = (
@@ -561,6 +561,35 @@ class AccountService:
                 f"execution_mode must be one of {EXECUTION_MODES}",
                 errors=[{"field": "execution_mode", "message": f"one of {EXECUTION_MODES}"}],
             )
+        if broker == "paper":
+            #: A paper account is an internal virtual account.  It has no broker
+            #: side, so it cannot be a live account and cannot ask its engine to
+            #: reach a broker: the two facts are the same fact.
+            if environment != "demo":
+                raise AccountValidationError(
+                    "a paper account is always an internal demo account; it has no "
+                    "live broker side",
+                    code="ENVIRONMENT_MISMATCH",
+                    errors=[
+                        {
+                            "field": "environment",
+                            "message": "a paper account must use the demo environment",
+                        }
+                    ],
+                )
+            if execution_mode == "disabled":
+                execution_mode = "paper"
+            if execution_mode != "paper":
+                raise AccountValidationError(
+                    "a paper account can only use the paper execution mode",
+                    code="ENVIRONMENT_MISMATCH",
+                    errors=[
+                        {
+                            "field": "execution_mode",
+                            "message": "paper accounts use the paper mode",
+                        }
+                    ],
+                )
         self._check_execution_mode(environment, execution_mode, authorised=False)
         symbols = _clean_list(
             payload, "symbols", self.config.symbol_list, pattern=SYMBOL_PATTERN, label="symbol"
@@ -591,6 +620,7 @@ class AccountService:
                 "settings must be an object",
                 errors=[{"field": "settings", "message": "must be an object"}],
             )
+        self._validate_paper_capital(account_settings)
 
         session = self._session()
         try:
@@ -616,10 +646,17 @@ class AccountService:
                 name=name,
                 broker=broker,
                 environment=environment,
-                account_number=_clean_text(payload, "account_number", limit=64),
+                account_number=(
+                    _clean_text(payload, "account_number", limit=64)
+                    or (
+                        f"PAPER-{uuid.uuid4().hex[:10].upper()}"
+                        if broker == "paper"
+                        else ""
+                    )
+                ),
                 currency=currency,
                 leverage=leverage,
-                status="registered",
+                status="verified" if broker == "paper" else "registered",
                 is_enabled=bool(payload.get("is_enabled", True)),
                 execution_mode=execution_mode,
                 strategy_key=_clean_text(
@@ -633,6 +670,11 @@ class AccountService:
                 symbols=symbols,
                 timeframes=timeframes,
                 settings=dict(account_settings),
+                verification_detail=(
+                    "internal paper ledger; no broker verification is applicable"
+                    if broker == "paper"
+                    else ""
+                ),
             )
             if not row.is_enabled:
                 row.status = "disabled"
@@ -640,7 +682,29 @@ class AccountService:
             session.add(row)
             session.commit()
             session.refresh(row)
+            if broker == "paper" and row.is_enabled:
+                #: The virtual ledger and its opening capital row are created with
+                #: the account, not on the first page view: an account that exists
+                #: without its money is not an account.
+                from app.paper.wallet import PaperWallet
+
+                try:
+                    PaperWallet(session, row, self.config, actor=actor).ensure_initial_capital()
+                    session.refresh(row)
+                except Exception as exc:  # noqa: BLE001 - report, never lose the row
+                    logger.error(
+                        "Paper ledger provisioning failed for account %s: %s",
+                        row.id,
+                        exc,
+                        extra={
+                            "event": "paper_ledger_provision_failed",
+                            "account": row.id,
+                        },
+                    )
+                    session.rollback()
+                    row = session.get(TradingAccount, row.id) or row
             public = self._public_account(row, credential=None)
+            self._attach_paper_summary(session, row, public)
         except IntegrityError as exc:  # pragma: no cover - race on the unique key
             session.rollback()
             raise AccountConflict(
@@ -706,6 +770,7 @@ class AccountService:
             for account, credential, engine in rows:
                 public = self._public_account(account, credential=credential)
                 public["engine"] = self._public_engine(engine) if engine else None
+                self._attach_paper_summary(session, account, public)
                 accounts.append(public)
             return accounts
         finally:
@@ -724,6 +789,7 @@ class AccountService:
             ).scalars().first()
             public = self._public_account(row, credential=credential)
             public["engine"] = self._public_engine(engine) if engine else None
+            self._attach_paper_summary(session, row, public)
             connection = session.get(BrokerConnection, row.broker_connection_id)
             public["connection"] = (
                 self._public_connection(connection) if connection else None
@@ -879,7 +945,17 @@ class AccountService:
                         "settings must be an object",
                         errors=[{"field": "settings", "message": "must be an object"}],
                     )
+                self._validate_paper_capital(patch["settings"])
+                requested = patch["settings"].get("paper_starting_balance")
                 row.settings = dict(patch["settings"])
+                if requested is not None and (
+                    row.execution_mode == "paper" or row.broker == "paper"
+                ):
+                    #: An untouched ledger can be re-based; one with activity is
+                    #: corrected through the wallet, never by rewriting history.
+                    self._recapitalise_paper_ledger(
+                        session, row, requested, actor=actor
+                    )
 
             if "is_enabled" in patch:
                 enabled = bool(patch["is_enabled"])
@@ -888,7 +964,9 @@ class AccountService:
                     row.execution_mode = "disabled"
                     row.status = "disabled"
                 elif row.status == "disabled":
-                    row.status = "registered"
+                    row.status = (
+                        "verified" if row.broker == "paper" else "registered"
+                    )
 
             if "execution_mode" in patch:
                 mode = (
@@ -899,6 +977,18 @@ class AccountService:
                         f"execution_mode must be one of {EXECUTION_MODES}",
                         errors=[
                             {"field": "execution_mode", "message": f"one of {EXECUTION_MODES}"}
+                        ],
+                    )
+                if row.broker == "paper" and mode not in ("paper", "disabled"):
+                    raise AccountValidationError(
+                        "a paper account can only use the paper execution mode; it "
+                        "has no broker side",
+                        code="ENVIRONMENT_MISMATCH",
+                        errors=[
+                            {
+                                "field": "execution_mode",
+                                "message": "paper accounts use the paper mode",
+                            }
                         ],
                     )
                 self._check_execution_mode(
@@ -1020,6 +1110,130 @@ class AccountService:
                 "separate broker action."
             ),
         }
+
+    @staticmethod
+    def _recapitalise_paper_ledger(
+        session,
+        row: TradingAccount,
+        requested: Any,
+        *,
+        actor: str,
+    ) -> None:
+        """Apply a starting-capital change to an **untouched** ledger.
+
+        Capital is part of the simulated account's identity. Changing it after
+        any trading, deposit, withdrawal or cost would rewrite history, so that
+        is refused. An untouched ledger is re-based with a traceable
+        ``CORRECTION`` entry; the opening entry itself is never edited.
+        """
+
+        from app.db.models import (
+            PaperAccount as PaperAccountModel,
+        )
+        from app.db.models import (
+            PaperOrder as PaperOrderModel,
+        )
+        from app.db.models import (
+            PaperPosition as PaperPositionModel,
+        )
+        from app.db.models import (
+            PaperTrade as PaperTradeModel,
+        )
+        from app.db.models import (
+            PaperTransaction as PaperTransactionModel,
+        )
+        from app.paper.transactions import money, new_transaction
+
+        ledger_row = session.execute(
+            select(PaperAccountModel).where(
+                PaperAccountModel.trading_account_id == row.id
+            )
+        ).scalars().first()
+        if ledger_row is None:
+            return
+        target = money(float(requested))
+        if abs(target - money(ledger_row.starting_balance)) < 0.005:
+            return
+        activity = 0
+        for model in (PaperTradeModel, PaperPositionModel, PaperOrderModel):
+            activity += int(
+                session.execute(
+                    select(func.count(model.id)).where(
+                        model.account_id == ledger_row.id
+                    )
+                ).scalar_one()
+            )
+        activity += int(
+            session.execute(
+                select(func.count(PaperTransactionModel.id)).where(
+                    PaperTransactionModel.account_id == ledger_row.id,
+                    PaperTransactionModel.transaction_type.notin_(
+                        ("INITIAL_CAPITAL", "ADJUSTMENT", "CORRECTION")
+                    ),
+                )
+            ).scalar_one()
+        )
+        if activity:
+            raise AccountValidationError(
+                "this paper account already has ledger activity; change its capital "
+                "with a deposit or withdrawal instead of rewriting the opening capital",
+                code="PAPER_CAPITAL_LOCKED",
+                errors=[
+                    {
+                        "field": "settings.paper_starting_balance",
+                        "message": "untouched ledgers only",
+                    }
+                ],
+            )
+        previous = money(ledger_row.balance)
+        difference = money(target - previous)
+        if abs(difference) >= 0.005:
+            session.add(
+                new_transaction(
+                    account_id=ledger_row.id,
+                    transaction_type="CORRECTION",
+                    amount=difference,
+                    currency=ledger_row.currency,
+                    previous_balance=previous,
+                    resulting_balance=target,
+                    initiated_by=actor,
+                    description=(
+                        "starting capital changed before any trading; recorded as a "
+                        "traceable correction, not an edit of the opening entry"
+                    ),
+                    detail={"virtual": True, "starting_capital_change": True},
+                )
+            )
+        ledger_row.starting_balance = target
+        ledger_row.balance = target
+        ledger_row.last_activity_at = datetime.now(timezone.utc)
+        ledger_row.updated_at = datetime.now(timezone.utc)
+
+    @staticmethod
+    def _validate_paper_capital(settings_payload: dict[str, Any]) -> None:
+        """Simulated capital must be an explicit positive number.
+
+        A zero, negative or non-numeric value would make every risk calculation
+        meaningless (or divide by zero), so it is refused at the registry edge
+        rather than silently replaced with a default.
+        """
+
+        for key in ("paper_starting_balance", "simulated_starting_capital"):
+            if key not in settings_payload:
+                continue
+            raw = settings_payload.get(key)
+            try:
+                value = float(raw)
+            except (TypeError, ValueError) as exc:
+                raise AccountValidationError(
+                    f"settings.{key} must be a number",
+                    errors=[{"field": f"settings.{key}", "message": "must be a number"}],
+                ) from exc
+            if value <= 0:
+                raise AccountValidationError(
+                    f"settings.{key} must be positive",
+                    errors=[{"field": f"settings.{key}", "message": "> 0"}],
+                )
 
     @staticmethod
     def _check_execution_mode(environment: str, mode: str, *, authorised: bool) -> None:
@@ -1776,6 +1990,42 @@ class AccountService:
             "encrypted": True,
         }
 
+    @staticmethod
+    def _attach_paper_summary(session, row: TradingAccount, public: dict) -> None:
+        """Attach this paper account's own virtual money to the registry payload.
+
+        A registry row alone could only say what execution mode was configured.
+        The console needs the balance, equity, margin and position count of *this*
+        ledger; reading another account's numbers would be worse than showing
+        none, so the lookup is by ``trading_account_id`` and a failure yields
+        ``paper: None`` rather than an invented figure.
+        """
+
+        if not public.get("is_paper"):
+            return
+        from app.db.models import PaperAccount as PaperAccountModel
+
+        ledger_row = session.execute(
+            select(PaperAccountModel).where(
+                PaperAccountModel.trading_account_id == row.id
+            )
+        ).scalars().first()
+        if ledger_row is None:
+            public["paper"] = None
+            return
+        try:
+            from app.paper.wallet import PaperWallet
+
+            public["paper"] = PaperWallet(session, row).summary(settle=False)
+        except Exception as exc:  # noqa: BLE001 - a read failure is reported, not hidden
+            logger.warning(
+                "Paper summary unavailable for account %s: %s",
+                row.id,
+                type(exc).__name__,
+                extra={"event": "paper_summary_failed", "account": row.id},
+            )
+            public["paper"] = None
+
     @classmethod
     def _public_account(
         cls, row: TradingAccount, *, credential: AccountCredential | None
@@ -1793,6 +2043,14 @@ class AccountService:
             "status": row.status,
             "is_enabled": bool(row.is_enabled),
             "execution_mode": row.execution_mode,
+            #: A paper account is identified by its execution mode *or* its
+            #: internal broker type: both mean "the ledger is the broker here".
+            "is_paper": row.execution_mode == "paper" or row.broker == "paper",
+            "account_type": (
+                "PAPER"
+                if row.execution_mode == "paper" or row.broker == "paper"
+                else row.environment.upper()
+            ),
             "live_authorisation_state": row.live_authorisation_state,
             "live_trading_authorised": bool(row.live_trading_authorised),
             "live_authorised_at": _iso(row.live_authorised_at),

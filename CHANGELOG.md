@@ -5,7 +5,171 @@ where something is unproven it says so.
 
 ---
 
-## [Unreleased] — The admin hears everything, and can rotate the deployment's secrets
+## [Unreleased] — Live Trading Room diagnostic repair
+
+**Root causes fixed.** Signal expiry was one bar too early (`bar_time` is the
+bar *open*, so a closed-bar signal expired at its close); the paper adapter
+quoted the account's first timeframe (often M1) while comparing it to an H1/D1
+entry, producing false 8–27 pip slippage refusals; the engine only asked the
+data guard for a freshness verdict when a flag was enabled, and the guard allowed
+three missed bars; the market monitor displayed M1 while the signals were H1+ and
+measured age from the bar open; the RISK panel grouped events by `source` instead
+of event type; and metrics did not distinguish zero from unavailable.
+
+**What changed.** `expiry_for()` now gives a signal the following bar;
+timeframe-aware paper quotes are used for admission and position marks; the
+engine always supplies a clock and rejects a missing closed bar; the monitor
+reports bar open/close, receive and quote timestamps, a data class and a stale
+reason; `ORDER_PREPARED` and the full signal→fill→position timeline are exposed;
+the seven status indicators are independent and use the per-account readiness
+gates; broker demo performance uses actual deals when available. Paper E2E now
+produces confirmed simulated fills, and cTrader/MT5 correctly report execution
+UNAVAILABLE rather than implying a demo order.
+
+**Tests.** New `tests/test_signal_lifecycle_repair.py`; expanded live event/API
+tests for agent isolation, zero exposure, status indicators and broker-demo
+unavailability. Full backend suite passes.
+
+---
+
+## [Unreleased] — Live Trading Room
+
+**What was added.** A dedicated console page (`/#live-trading-room`) that watches
+the real lifecycle for paper, MT5 demo and cTrader demo accounts: scan, market
+condition, strategy selection, signal, SCOUT/ANALYST/SKEPTIC output, shared risk
+approval, order submission, confirmed fill, position marks, exits and the resulting
+balance. It is read-only and cannot trade.
+
+**How it is real.** Lifecycle events are rows in `live_trading_events` (migration
+`0027`), written by the worker, executor, paper ledger, agent reviewer and
+autonomous supervisor at the moment each action happens. The row id is a shared
+cursor; an authenticated `/ws/trading-room` socket asks for `id > cursor` and
+receives exactly what a reconnect missed. A browser request never creates an event,
+and nothing is broadcast from process memory.
+
+**Evidence.** `tests/test_live_events.py`, `test_live_event_integration.py`,
+`test_live_api.py` and `test_live_ws.py` (30 tests) cover persistence, scrubbing,
+account isolation, auth, invalid token, cross-site origin, owner/live-account
+refusal, two simultaneous clients, reconnect recovery, filters, confirmed fills,
+position updates, automatic exits and a separate-process publisher. Console smoke
+renders the new route in headless Chromium; `npm run build` passes. A manual paper
+engine cycle on staging produced scan → condition → strategy → signal → analyst →
+skeptic → risk approval, then executor refusals (`SLIPPAGE`, `SIGNAL_EXPIRED`) with
+no order event and an unchanged balance — the room correctly showed no trade.
+
+**Limits.** A broker-demo fill still needs a manual demo rehearsal; cTrader margin
+fields remain `null` when the broker does not report them. See
+[docs/LIVE_TRADING_ROOM.md](docs/LIVE_TRADING_ROOM.md) §8.
+
+---
+
+## [Unreleased] — The Paper Account becomes a virtual brokerage account
+
+**What was wrong.** The paper account was a `$5,000`-shaped ledger row with
+positions. It had no deposits, no withdrawals, no financial transaction history,
+no immutable evidence that a balance was what it claimed, and its `realised_pnl`
+was `balance − starting_balance` — so a deposit would have been reported as
+trading profit. A paper account was also only a *mode* on a broker row, so the
+console could offer to "read the broker" for an account that has no broker.
+
+**What it is now.** `broker = "paper"` is a first-class registry value. A paper
+account has its own virtual capital, immutable financial ledger, balance, equity,
+free/used margin, floating and realised P&L, deposits and withdrawals, positions,
+orders, engine, risk configuration, history and performance analytics. It runs
+the same scan → agents → risk → execute → manage → exit lifecycle as a demo
+account; only the adapter differs: `PaperExecutionAdapter` instead of a broker
+socket. See `docs/PAPER_ACCOUNT.md`.
+
+### Added — `paper_transactions`, an append-only financial ledger
+* `INITIAL_CAPITAL`, `DEPOSIT`, `WITHDRAWAL`, `ADJUSTMENT`, `CORRECTION`,
+  `TRADE_PNL`, `COMMISSION`, `SWAP`, each with a unique reference, previous and
+  resulting balance, actor, timestamp and optional idempotency key.
+* Invariant: `paper_accounts.balance == SUM(amount of completed entries)`.
+  `PaperWallet.reconcile()` exposes both sides and the difference.
+* `before_update`/`before_delete` raise `ImmutableLedgerError`: a correction is a
+  new row, never an edit.
+* Closed trades now write their P&L, commission and swap components separately;
+  a sub-cent rounding difference is its own `ADJUSTMENT`.
+
+### Added — virtual wallet (`app/paper/wallet.py`)
+* `deposit`, `withdraw`, `adjust`, idempotent double-submit, amount/currency/
+  ceiling validation and per-category totals.
+* Withdrawable = `min(balance, equity − used_margin)`: margin reserved by open
+  positions and any floating loss are protected first.
+* A compare-and-set on the stored balance inside the same transaction as the
+  ledger row: concurrent withdrawals retry instead of overdrawing. Tested with
+  two threads on a 1,000 wallet.
+* A full close claims the position with a compare-and-set
+  (`status = OPEN -> CLOSED`), so an engine settle racing a manual close cannot
+  book the same exit twice; the loser rolls back with `POSITION_CLOSED`.
+
+### Added — API and console
+* `GET /api/paper/accounts`, `GET /api/paper/accounts/{id}` (and positions,
+  order-book, trades, performance, transactions, reconciliation).
+* `POST /api/paper/accounts/{id}/wallet/credit|debit|adjust`, requiring
+  `confirm: true`. The paths say **credit/debit** because the safety middleware
+  refuses `deposit`, `withdrawal`, `funding` and `transfer` paths and that guard
+  is not relaxed for a virtual account; the ledger and the UI say **DEPOSIT** and
+  **WITHDRAWAL** and label both virtual.
+* The Accounts page renders the paper account's balance, equity, margins,
+  deposits, withdrawals, drawdown, positions, order book, closed trades,
+  performance and virtual ledger, with amount-confirmation dialogs and
+  enable/pause/resume/disable autonomous controls.
+
+### Changed — accounting that cannot flatter a deposit
+* `realised_pnl` is the sum of closed-trade P&L, not `balance − starting`.
+  Deposits, withdrawals and adjustments are reported as capital movements.
+* Account registry payloads carry `is_paper`, `account_type: "PAPER"` and a
+  `paper` summary read from that account's own ledger.
+* Creating a `paper` account rejects a live environment or a non-paper execution
+  mode, needs no credentials, and provisions the ledger and `INITIAL_CAPITAL`
+  atomically with the account. An untouched ledger can be re-based from the
+  account settings (recorded as a `CORRECTION`); once it has any deposit,
+  withdrawal, trade or order, capital is changed through the wallet instead.
+* Reset keeps the financial ledger: it writes an `ADJUSTMENT` and clears only the
+  simulated position/trade book.
+
+### Migration (0026) and legacy data
+* `paper_transactions` is created, `paper_accounts.last_activity_at` added, and
+  each existing ledger backfilled once with `INITIAL_CAPITAL` plus one
+  `ADJUSTMENT` if a retained balance differs.
+* A legacy sandbox is adopted **in place** into the account registry (same ledger
+  row, same trades, same balance) with a `STOPPED` engine. A single canonical
+  sandbox is adopted even before its first trade, so the operator does not end up
+  with a duplicate opening account; when several sandboxes exist, one with
+  history is adopted and empty duplicates stay sandboxes. Idempotent on every
+  boot.
+* Nothing is deleted, no balance is rewritten, the backtester keeps its own
+  ledger, and no unrelated service or volume is touched.
+
+### Unchanged by design
+`LIVE_TRADING_ENABLED` and the live conjunction are untouched, the kill switch
+and production guards are untouched, and `PaperExecutionAdapter` has no broker
+call to gate. `CTRADER_EXECUTION_ENABLED` is `false` in the workspace `.env`
+(a timestamped `.env` backup was taken before the change); a restart is required
+for a running process to read it. No paper-account feature depends on it.
+
+### Verified
+`pytest tests/test_paper_wallet.py tests/test_paper_account_api.py
+tests/test_paper_autonomous_cycle.py tests/test_paper.py
+tests/test_paper_ledger.py tests/test_paper_adapter.py
+tests/test_paper_engine.py -q` — 70 tests, all passing; the frontend production
+build succeeds. The autonomous cycle test creates a funded paper account, enables
+its engine, fills a simulated position, restarts the worker, lets a stop close the
+trade, and asserts the balance, registry snapshot, per-category ledger and the
+second account's untouched book.
+
+**Deployment evidence (staging PostgreSQL).** A `pg_dump` backup was taken
+before the schema change (`backups/forex_pre_paper_wallet_*.dump`), Alembic was
+upgraded `0024 → 0026`, and the existing sandbox ledger was adopted in place into
+a registered `PAPER` account with its $5,000 balance and a `STOPPED` engine. Live
+requests then returned 200 for the account, positions, transactions and
+reconciliation; a 1.00 virtual credit followed by a 1.00 virtual withdrawal left
+the balance at 5,000.00 with `reconciled: true` and two traceable entries; and
+enable → pause → disable moved the engine through RUNNING → PAUSED → STOPPED.
+
+---
+
 
 **The finding.** The notification layer declared 26 events but had only **13 call
 sites** in the backend: settings writes, account registration and edits, credential

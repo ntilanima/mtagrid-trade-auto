@@ -283,6 +283,32 @@ class Settings(BaseSettings):
     backtest_spread_pips: float = 1.0
     backtest_commission_per_lot: float = 3.5
 
+    # --- paper execution simulation -----------------------------------
+    #: Adverse slippage applied to every simulated fill, in pips.  Zero is a
+    #: valid, explicitly configured assumption; it is never inferred from data.
+    paper_slippage_pips: float = 0.0
+    #: Simulated financing charged per lot per day (account currency).  A
+    #: position held for part of a day is charged pro rata; the ledger records
+    #: what it charged instead of hiding it inside P&L.
+    paper_swap_per_lot_per_day: float = 0.0
+    #: Leverage used for margin when the account row did not declare one.
+    #: ``0`` on the account row would otherwise make margin undefined.
+    paper_default_leverage: float = 100.0
+    #: Free margin below this percentage of used margin refuses a new entry.
+    paper_margin_call_level_pct: float = 100.0
+    #: Free margin below this percentage triggers a forced liquidation.
+    paper_stop_out_level_pct: float = 50.0
+    #: Simulated order acknowledgement delay.  Recorded as latency on the
+    #: order/fill rather than sleeping the engine thread.
+    paper_execution_latency_ms: int = 0
+    #: Whether a limit/stop order may fill in several parts.  Off by default:
+    #: a partial fill that no liquidity model produced would be invented.
+    paper_partial_fills: bool = False
+    #: The largest single virtual deposit, withdrawal or adjustment a paper
+    #: wallet accepts.  These are simulated funds, so the limit is a typo guard
+    #: (a misplaced key press) rather than a payment-provider rule.
+    paper_wallet_max_amount: float = 10_000_000.0
+
     # --- economic calendar (SCOUT / SKEPTIC event awareness) -----------
     #: ``fmp`` is the real feed (Financial Modeling Prep). ``synthetic`` is deterministic
     #: demo data, labelled as such. ``none`` disables event awareness without
@@ -1076,7 +1102,12 @@ class Settings(BaseSettings):
 
     @property
     def paper_starting_balance(self) -> float:
-        """Balance used when the simulated paper account is first created."""
+        """Balance used when a simulated paper account is first created.
+
+        It is the explicitly configured ``ACCOUNT_BALANCE`` (or its KES alias),
+        never a literal in the ledger.  A per-account
+        ``settings.paper_starting_balance`` can override it.
+        """
 
         return float(self.account_balance)
 

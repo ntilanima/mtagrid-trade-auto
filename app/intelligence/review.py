@@ -224,6 +224,7 @@ class AgentReviewer:
             store=self.store,
             output_model=output_model,
         )
+        self._publish(context, run)
         if run.status == "BLOCKED":
             return AgentReviewResult(
                 role=run.agent,
@@ -253,6 +254,67 @@ class AgentReviewer:
                 ),
             )
         return AgentReviewResult(role=run.agent, run=run, blocked=False)
+
+    def _publish(self, context: AgentContext, run: AgentRun) -> None:
+        """Publish the agent's actual structured output to the live room.
+
+        The event carries the run's own output, code and reasons. The room never
+        renders a reasoning paragraph an agent did not produce: if the run has no
+        output, the detail says so and the UI shows nothing beyond the status.
+        """
+
+        role = str(run.agent).upper()
+        if role == "SCOUT":
+            event_type = (
+                "MARKET_CONDITION_DETECTED"
+                if run.status in ("OK", "SKIPPED")
+                else "SIGNAL_REJECTED"
+            )
+        elif role == "ANALYST":
+            event_type = "ANALYST_APPROVED" if run.status == "OK" else "SIGNAL_REJECTED"
+        elif role == "SKEPTIC":
+            if run.status == "BLOCKED":
+                event_type = "SKEPTIC_VETOED"
+            elif run.status == "OK":
+                event_type = "SKEPTIC_APPROVED"
+            else:
+                event_type = "SIGNAL_REJECTED"
+        else:  # pragma: no cover - contracts only allow the three roles
+            event_type = "SIGNAL_REJECTED"
+        try:
+            from app.live.events import publish_event
+
+            signal_id = context.observations.get("signal_id") or ""
+            publish_event(
+                event_type,
+                account_id=context.account_id,
+                engine_id=str(context.observations.get("engine_id") or "") or None,
+                symbol=context.instrument,
+                timeframe=context.timeframe,
+                source=role,
+                message=run.message
+                or (run.code and f"{role}: {run.code}")
+                or f"{role} {run.status}",
+                detail={
+                    "agent": role,
+                    "status": run.status,
+                    "code": run.code,
+                    "reasons": list(run.observations),
+                    "output": run.output,
+                    "run": run.to_dict(),
+                    "cycle_id": context.cycle_id,
+                    "plan_id": context.cycle_id,
+                    "signal_id": signal_id,
+                    "environment": context.environment,
+                    "broker": context.broker,
+                    "instrument": context.instrument,
+                    "timeframe": context.timeframe,
+                },
+                plan_id=context.cycle_id,
+                signal_id=signal_id or None,
+            )
+        except Exception:  # noqa: BLE001 - the decision is already taken
+            return
 
     def latest(self, limit: int = 20) -> list[dict]:
         return [run.to_dict() for run in self.store.latest(limit)]

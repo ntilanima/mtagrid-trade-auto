@@ -20,6 +20,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    event,
     true,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -144,6 +145,11 @@ class BacktestTrade(Base):
 
 class PaperAccount(Base):
     __tablename__ = "paper_accounts"
+    __table_args__ = (
+        #: Many NULLs (the deployment sandbox) but only one ledger per registered
+        #: account: two engines can never trade the same simulated money.
+        Index("ix_paper_accounts_trading_account", "trading_account_id", unique=True),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     #: The trading account this ledger belongs to. ``NULL`` is the deployment
@@ -154,6 +160,11 @@ class PaperAccount(Base):
     starting_balance: Mapped[float] = mapped_column(Float)
     balance: Mapped[float] = mapped_column(Float)
     label: Mapped[str] = mapped_column(String(16), default="PAPER")
+    #: Last deposit, withdrawal, fill or settlement that touched this ledger.
+    #: ``NULL`` means the ledger has never been active, not "now".
+    last_activity_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utc_now
     )
@@ -187,6 +198,14 @@ class PaperPosition(Base):
     )
     status: Mapped[str] = mapped_column(String(16), default="OPEN")
     label: Mapped[str] = mapped_column(String(16), default="PAPER")
+    #: Simulated costs attributed to this position. They are stored, not
+    #: reconstructed at read time, so a trade can be audited after settings
+    #: change.
+    commission: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
+    swap: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
+    slippage: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
+    margin_used: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
+    initial_lots: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
 
 
 class PaperTrade(Base):
@@ -216,6 +235,134 @@ class PaperTrade(Base):
     exit_reason: Mapped[str] = mapped_column(String(24))
     label: Mapped[str] = mapped_column(String(16), default="PAPER")
     note: Mapped[str] = mapped_column(Text, default="Simulated fill; no broker involved.")
+    commission: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
+    swap: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
+    slippage: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
+
+
+class PaperOrder(Base):
+    """A simulated pending order (limit or stop) on one paper account.
+
+    The row is the book: :meth:`app.paper.ledger.PaperLedger.settle` sweeps it
+    against stored bars.  It is never sent to a broker, and its status values
+    use the same vocabulary as :class:`app.broker.models.OrderStatus`.
+    """
+
+    __tablename__ = "paper_orders"
+    __table_args__ = (
+        UniqueConstraint(
+            "account_id", "client_order_id", name="uq_paper_order_client_id"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    account_id: Mapped[int] = mapped_column(
+        ForeignKey("paper_accounts.id", ondelete="CASCADE"), index=True
+    )
+    client_order_id: Mapped[str] = mapped_column(String(128), index=True)
+    signal_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    strategy: Mapped[str] = mapped_column(String(64), default="")
+    symbol: Mapped[str] = mapped_column(String(16), index=True)
+    timeframe: Mapped[str] = mapped_column(String(8))
+    direction: Mapped[str] = mapped_column(String(8))
+    order_type: Mapped[str] = mapped_column(String(12))
+    volume: Mapped[float] = mapped_column(Float)
+    requested_price: Mapped[float] = mapped_column(Float)
+    stop_price: Mapped[float] = mapped_column(Float, default=0.0)
+    target_price: Mapped[float] = mapped_column(Float, default=0.0)
+    risk_amount: Mapped[float] = mapped_column(Float, default=0.0)
+    status: Mapped[str] = mapped_column(String(16), default="PENDING")
+    position_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now
+    )
+    triggered_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    label: Mapped[str] = mapped_column(String(16), default="PAPER")
+
+
+class PaperTransaction(Base):
+    """One immutable entry in a paper account's virtual financial ledger.
+
+    The wallet is the only writer of deposits, withdrawals and adjustments; the
+    paper execution ledger writes the P&L, commission and swap components of a
+    closed trade.  Every entry carries the balance before and after it, so the
+    account's balance is always reproducible from the ledger alone:
+
+        balance == starting_balance + SUM(amount of completed entries)
+
+    The row is append-only.  ``before_update``/``before_delete`` raising is a
+    structural guard, not a convention: a correction is a new ``ADJUSTMENT`` or
+    ``CORRECTION`` row, never an edit of a completed one.
+    """
+
+    __tablename__ = "paper_transactions"
+    __table_args__ = (
+        UniqueConstraint(
+            "account_id", "reference", name="uq_paper_transaction_reference"
+        ),
+        UniqueConstraint(
+            "account_id", "idempotency_key", name="uq_paper_transaction_idempotency"
+        ),
+        Index("ix_paper_transactions_lookup", "account_id", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    transaction_id: Mapped[str] = mapped_column(String(36), unique=True, index=True)
+    #: Human-readable, unique within the account: ``PTX-20261211-1A2B3C4D``.
+    reference: Mapped[str] = mapped_column(String(48), index=True)
+    account_id: Mapped[int] = mapped_column(
+        ForeignKey("paper_accounts.id", ondelete="RESTRICT"), index=True
+    )
+    #: ``INITIAL_CAPITAL`` | ``DEPOSIT`` | ``WITHDRAWAL`` | ``ADJUSTMENT`` |
+    #: ``CORRECTION`` | ``TRADE_PNL`` | ``COMMISSION`` | ``SWAP``.
+    transaction_type: Mapped[str] = mapped_column(String(24), index=True)
+    #: Signed in the account currency: credits positive, debits negative.
+    amount: Mapped[float] = mapped_column(Float)
+    currency: Mapped[str] = mapped_column(String(8), default="USD")
+    previous_balance: Mapped[float] = mapped_column(Float)
+    resulting_balance: Mapped[float] = mapped_column(Float)
+    status: Mapped[str] = mapped_column(String(16), default="COMPLETED")
+    initiated_by: Mapped[str] = mapped_column(String(64), default="operator")
+    description: Mapped[str] = mapped_column(Text, default="")
+    #: Optional operator-supplied key making a double-submitted form idempotent.
+    idempotency_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    #: Links the P&L/commission/swap entries a single close produced.
+    group_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    related_position_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    related_trade_id: Mapped[int | None] = mapped_column(
+        ForeignKey("paper_trades.id", ondelete="SET NULL"), nullable=True
+    )
+    detail: Mapped[dict] = mapped_column(JSON, default=dict)
+    label: Mapped[str] = mapped_column(String(16), default="PAPER")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, index=True
+    )
+
+
+class ImmutableLedgerError(RuntimeError):
+    """A completed financial ledger entry was about to be changed or deleted."""
+
+
+@event.listens_for(PaperTransaction, "before_update")
+def _paper_transaction_is_append_only(  # noqa: ANN001 - SQLAlchemy signature
+    _mapper, _connection, target: PaperTransaction
+) -> None:
+    raise ImmutableLedgerError(
+        f"paper transaction {target.reference or target.transaction_id} is immutable: "
+        "record an ADJUSTMENT or CORRECTION entry instead of editing it"
+    )
+
+
+@event.listens_for(PaperTransaction, "before_delete")
+def _paper_transaction_cannot_be_deleted(  # noqa: ANN001 - SQLAlchemy signature
+    _mapper, _connection, target: PaperTransaction
+) -> None:
+    raise ImmutableLedgerError(
+        f"paper transaction {target.reference or target.transaction_id} is immutable: "
+        "a completed financial entry is never deleted"
+    )
 
 
 class ExecutionRecord(Base):
@@ -1023,6 +1170,51 @@ class AuthVerification(Base):
     consumed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now
+    )
+
+
+class LiveEventRecord(Base):
+    """One durable lifecycle event for the Live Trading Room.
+
+    The row is written by the service that performed the transition — an engine
+    scan, a risk decision, an order submission, a fill, a position change — not by
+    the browser asking for an update. ``id`` is the stream cursor: it is global,
+    monotonic and shared by every process, so a reconnecting client asks for
+    ``id > cursor`` and receives exactly the events it missed.
+
+    ``detail`` is scrubbed JSON. Credentials, tokens and secrets never reach it:
+    the payload is cleaned before the insert, not on read.
+    """
+
+    __tablename__ = "live_trading_events"
+    __table_args__ = (
+        Index("ix_live_event_account_id", "account_id", "id"),
+        Index("ix_live_event_engine_id", "engine_id", "id"),
+        Index("ix_live_event_type_id", "event_type", "id"),
+        Index("ix_live_event_symbol_id", "symbol", "id"),
+        Index("ix_live_event_occurred", "occurred_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    event_id: Mapped[str] = mapped_column(String(36), unique=True, index=True)
+    occurred_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, index=True
+    )
+    account_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    engine_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    symbol: Mapped[str | None] = mapped_column(String(16), nullable=True, index=True)
+    timeframe: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    event_type: Mapped[str] = mapped_column(String(40), index=True)
+    severity: Mapped[str] = mapped_column(String(12), default="info", index=True)
+    source: Mapped[str] = mapped_column(String(32), default="engine")
+    message: Mapped[str] = mapped_column(Text, default="")
+    detail: Mapped[dict] = mapped_column(JSON, default=dict)
+    signal_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    plan_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    order_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    position_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utc_now
     )

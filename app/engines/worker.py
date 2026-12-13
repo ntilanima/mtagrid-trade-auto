@@ -15,13 +15,13 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping
 
 import pandas as pd
 
 from app.broker.base import BrokerAdapter
-from app.broker.errors import BrokerError
+from app.broker.errors import BrokerConnectionError, BrokerError
 from app.config import Settings, settings
 from app.engines.context import build_context, summarise_positions
 from app.engines.policies import PolicyAction, evaluate_policies
@@ -119,6 +119,11 @@ class EngineWorker:
         agent_reviewer: Any | None = None,
         universe: Any | None = None,
         universe_source: Any | None = None,
+        strategy_selector: Any | None = None,
+        strategy_instances: Mapping[str, Strategy] | None = None,
+        strategy_specs: Mapping[str, Any] | None = None,
+        strategy_mode: str = "manual",
+        strategy_config: Mapping[str, Any] | None = None,
     ) -> None:
 
         self.engine = dict(engine)
@@ -126,6 +131,21 @@ class EngineWorker:
         self.engine_id = str(engine.get("engine_id") or "")
         self.account_id = str(account.get("id") or "")
         self.strategy = strategy
+        #: Autonomous strategy intelligence. ``None`` keeps the single-strategy path
+        #: untouched, so an account with intelligence disabled behaves as before.
+        self.strategy_selector = strategy_selector
+        self.strategy_instances = dict(strategy_instances or {})
+        self.strategy_specs = dict(strategy_specs or {})
+        self.strategy_mode = (strategy_mode or "manual").strip().lower()
+        self.strategy_config = dict(strategy_config or {})
+        self.last_selection_decisions: dict[str, dict[str, Any]] = {}
+        if self.strategy_selector is not None and self.strategy_instances:
+            self.strategy_history = max(
+                int(getattr(instance, "required_history", 1) or 1)
+                for instance in self.strategy_instances.values()
+            )
+        else:
+            self.strategy_history = int(getattr(strategy, "required_history", 1) or 1)
         self.market_data = market_data
         self.service = service
         self.adapter = adapter
@@ -164,6 +184,10 @@ class EngineWorker:
         self.daily_state: dict[str, Any] | None = None
         self.data_failures = 0
         self.last_facts: dict[str, Any] = {}
+        self._last_quotes: dict[str, dict[str, Any]] = {}
+        self.last_account_balance: float | None = None
+        self.last_account_equity: float | None = None
+        self.last_bar_age_minutes: float | None = None
 
         self.symbols = [str(item).upper() for item in engine.get("symbols") or []]
         self.timeframes = [str(item).upper() for item in engine.get("timeframes") or []]
@@ -172,6 +196,49 @@ class EngineWorker:
         self.block_reason = ""
         self.peak_equity: float | None = engine.get("peak_equity")
         self.started = False
+
+    def _publish_live(
+        self,
+        event_type: str,
+        *,
+        symbol: str | None = None,
+        timeframe: str | None = None,
+        message: str = "",
+        detail: dict[str, Any] | None = None,
+        signal_id: str | None = None,
+        plan_id: str | None = None,
+        order_id: str | None = None,
+        position_id: str | None = None,
+    ) -> None:
+        """Publish a lifecycle event from the engine that produced it."""
+
+        try:
+            from app.live.events import publish_event
+
+            publish_event(
+                event_type,
+                account_id=self.account_id,
+                engine_id=self.engine_id,
+                symbol=symbol,
+                timeframe=timeframe,
+                source="ENGINE",
+                message=message,
+                detail={"mode": self.mode, **dict(detail or {})},
+                signal_id=signal_id,
+                plan_id=plan_id,
+                order_id=order_id,
+                position_id=position_id,
+            )
+        except Exception:  # noqa: BLE001 - the loop must survive a store outage
+            logger.warning(
+                "Engine live event failed",
+                extra={
+                    "event": "engine_live_event_failed",
+                    "type": event_type,
+                    "engine": self.engine_id,
+                },
+            )
+
 
     @property
     def executes(self) -> bool:
@@ -215,6 +282,14 @@ class EngineWorker:
 
         if self.adapter is not None and not self.adapter.is_connected:
             self.adapter.connect()
+            if self.adapter.name != "paper":
+                self._publish_live(
+                    "BROKER_RECONNECTED",
+                    message=(
+                        f"{self.adapter.name} session attached for {self.mode} account"
+                    ),
+                    detail={"broker": self.adapter.name, "environment": self.mode},
+                )
         positions = []
         equity: float | None = None
         if self.adapter is not None:
@@ -248,6 +323,8 @@ class EngineWorker:
         elif self.snapshot is not None:
             balance = self.snapshot().get("balance")
         if equity is not None or balance is not None:
+            self.last_account_balance = balance
+            self.last_account_equity = equity
             self.daily_state = self.state_service.observe(
                 self.account_id, balance=balance, equity=equity
             )
@@ -263,6 +340,17 @@ class EngineWorker:
                 "account": self.account_id,
                 "mode": self.mode,
                 "entries_blocked": self.entries_blocked,
+            },
+        )
+        self._publish_live(
+            "ENGINE_STARTED",
+            message=f"engine started in {self.mode} mode",
+            detail={
+                "equity": equity,
+                "open_positions": summary["open_positions"],
+                "entries_blocked": self.entries_blocked,
+                "block_reason": self.block_reason,
+                "broker": getattr(self.adapter, "name", None),
             },
         )
         return {
@@ -289,6 +377,11 @@ class EngineWorker:
                     "Engine adapter disconnect failed",
                     extra={"event": "engine_disconnect_failed", "engine": self.engine_id},
                 )
+        self._publish_live(
+            "ENGINE_STOPPED",
+            message=f"engine stopped in {self.mode} mode",
+            detail={"broker": getattr(self.adapter, "name", None)},
+        )
         self.started = False
 
     # --- the loop body -------------------------------------------------
@@ -298,13 +391,29 @@ class EngineWorker:
         summary = TickSummary(engine_id=self.engine_id)
         if not self.started:
             self.startup()
+        self._last_quotes = {}
+        self._publish_live(
+            "MARKET_SCAN_STARTED",
+            message=(
+                f"scanning {len(self.symbols)} symbol(s) across "
+                f"{len(self.timeframes)} timeframe(s)"
+            ),
+            detail={
+                "symbols": list(self.symbols),
+                "timeframes": list(self.timeframes),
+                "strategy_mode": self.strategy_mode,
+                "universe": self.universe is not None,
+            },
+        )
         # Position management is not the scheduler's job: an engine process must
         # protect, trail and time out its own book even when no global cycle runs.
         self._maintain(summary)
+        self._publish_position_marks()
 
         if not self.timeframes:
             summary.notes.append("NO_TIMEFRAMES: the engine has no timeframe")
             self.service.heartbeat(self.engine_id, tick=True)
+            self._scan_completed(summary, "NO_TIMEFRAMES")
             return summary.to_dict()
 
         active_symbols = self._active_symbols()
@@ -318,6 +427,7 @@ class EngineWorker:
                 else "NO_INSTRUMENTS: the engine has no symbol/timeframe"
             )
             self.service.heartbeat(self.engine_id, tick=True)
+            self._scan_completed(summary, "NO_INSTRUMENTS")
             return summary.to_dict()
 
         for symbol in active_symbols:
@@ -339,7 +449,99 @@ class EngineWorker:
             self.state_service.set_policy(
                 self.account_id, action.code, action.message
             )
+        self._scan_completed(summary)
         return summary.to_dict()
+
+    def _scan_completed(self, summary: TickSummary, reason: str = "") -> None:
+        self._publish_live(
+            "MARKET_SCAN_COMPLETED",
+            message=(
+                f"scan complete: {summary.ticks} evaluated, "
+                f"{summary.signals} signal(s), {summary.submitted} submitted"
+                + (f" ({reason})" if reason else "")
+            ),
+            detail={
+                "ticks": summary.ticks,
+                "signals": summary.signals,
+                "submitted": summary.submitted,
+                "rejected": summary.rejected,
+                "notes": list(summary.notes),
+                "equity": summary.equity,
+                "market_data": summary.market_data,
+                "policy_stop": summary.policy_stop,
+                "quotes": dict(self._last_quotes),
+                "account_balance": self.last_account_balance,
+                "account_equity": self.last_account_equity,
+                "reason": reason,
+            },
+        )
+
+
+    def _publish_position_marks(self) -> None:
+        """Publish a live mark for each open position.
+
+        This is the event that lets the room move a current price and floating
+        P&L without reloading the page. It is a real quote from this account's
+        adapter; a quote failure leaves the field absent rather than inventing one.
+        """
+
+        if not self.executes or self.adapter is None or not self.adapter.is_connected:
+            return
+        try:
+            positions = self.adapter.positions()
+        except BrokerConnectionError as exc:
+            self._publish_live(
+                "BROKER_DISCONNECTED",
+                message=f"{self.adapter.name} positions unreadable: {exc}",
+                detail={"error": str(exc), "broker": self.adapter.name},
+            )
+            return
+        except Exception:  # noqa: BLE001 - a mark failure is not a crash
+            return
+        for position in positions:
+            try:
+                timeframe = str(
+                    (getattr(position, "raw", None) or {}).get("timeframe") or ""
+                )
+                quote_for = getattr(self.adapter, "quote_for", None)
+                quote = (
+                    quote_for(position.symbol, timeframe)
+                    if callable(quote_for) and timeframe
+                    else self.adapter.quote(position.symbol)
+                )
+                current = (
+                    quote.bid
+                    if str(getattr(position.side, "value", position.side)).lower() == "buy"
+                    else quote.ask
+                )
+                spread = round(float(quote.ask) - float(quote.bid), 8)
+            except Exception:  # noqa: BLE001 - no quote means no price field
+                current = None
+                spread = None
+            self._publish_live(
+                "POSITION_UPDATED",
+                symbol=position.symbol,
+                position_id=str(position.position_id),
+                message=(
+                    f"{position.symbol} marked at "
+                    f"{current if current is not None else 'unavailable'}"
+                ),
+                detail={
+                    "side": str(getattr(position.side, "value", position.side)).upper(),
+                    "volume": float(position.volume),
+                    "entry_price": float(position.entry_price),
+                    "current_price": current,
+                    "unrealised_pnl": None
+                    if getattr(position, "unrealised_pnl", None) is None
+                    else float(position.unrealised_pnl),
+                    "stop_price": position.stop_price,
+                    "target_price": position.target_price,
+                    "spread": spread,
+                    "opened_at": position.opened_at.isoformat()
+                    if getattr(position, "opened_at", None)
+                    else None,
+                },
+            )
 
     def _active_symbols(self) -> list[str]:
         """The instruments to evaluate this tick.
@@ -455,6 +657,12 @@ class EngineWorker:
             message = f"maintenance failed: {type(exc).__name__}"
             summary.notes.append(message)
             self.service.heartbeat(self.engine_id, tick=False, error=message)
+            if "connection" in type(exc).__name__.lower() or "broker" in type(exc).__name__.lower():
+                self._publish_live(
+                    "BROKER_DISCONNECTED",
+                    message=f"{self.adapter.name} maintenance failed: {exc}",
+                    detail={"error": str(exc), "broker": getattr(self.adapter, "name", None)},
+                )
             logger.warning(
                 "Engine position maintenance failed",
                 extra={
@@ -468,6 +676,21 @@ class EngineWorker:
             summary.notes.append(
                 "maintenance: " + ", ".join(f"{item.action}" for item in actions)
             )
+            for action in actions:
+                event_type = "POSITION_UPDATED"
+                if action.action in ("BREAK_EVEN", "TRAILING_STOP"):
+                    event_type = "STOP_LOSS_UPDATED"
+                elif action.action == "PARTIAL_PROFIT" and not action.broker == "paper":
+                    event_type = "POSITION_PARTIALLY_CLOSED"
+                elif action.action == "TIME_EXIT" and not action.broker == "paper":
+                    event_type = "POSITION_CLOSED"
+                self._publish_live(
+                    event_type,
+                    symbol=None,
+                    message=f"{action.broker} {action.action}: {action.detail}",
+                    detail=action.to_dict(),
+                    position_id=action.position_id,
+                )
         if report["closed_ledger_rows"]:
             summary.notes.append(
                 f"reconciled {len(report['closed_ledger_rows'])} closed ledger row(s)"
@@ -491,6 +714,8 @@ class EngineWorker:
             payload = self.snapshot()
             equity, balance = payload.get("equity"), payload.get("balance")
         if equity is not None or balance is not None:
+            self.last_account_balance = balance
+            self.last_account_equity = equity
             self.daily_state = self.state_service.observe(
                 self.account_id, balance=balance, equity=equity
             )
@@ -531,48 +756,137 @@ class EngineWorker:
         except BrokerError as exc:
             self.data_failures += 1
             summary.notes.append(f"{symbol} {timeframe}: DATA_UNAVAILABLE ({exc.code})")
+            self._publish_live(
+                "MARKET_DATA_STALE",
+                symbol=symbol,
+                timeframe=timeframe,
+                message=f"{symbol} {timeframe}: data unavailable ({exc.code})",
+                detail={"code": exc.code, "reason": "unavailable"},
+            )
             return
         except Exception as exc:  # noqa: BLE001 - a provider failure is data, not a crash
             self.data_failures += 1
             summary.notes.append(
                 f"{symbol} {timeframe}: DATA_ERROR ({type(exc).__name__})"
             )
+            self._publish_live(
+                "MARKET_DATA_STALE",
+                symbol=symbol,
+                timeframe=timeframe,
+                message=f"{symbol} {timeframe}: data error ({type(exc).__name__})",
+                detail={"reason": type(exc).__name__},
+            )
             return
         self.data_failures = 0
         frame = frame_from_rows(rows, symbol=symbol, timeframe=timeframe)
-        if len(frame) < getattr(self.strategy, "required_history", 1):
+        if len(frame) < self.strategy_history:
             summary.notes.append(f"{symbol} {timeframe}: NOT_ENOUGH_HISTORY")
             return
 
         # --- M5: one verdict about this bar series -----------------------------
-        # Structural integrity is always judged. Staleness is judged only when the
-        # deployment turns it on (DATA_GUARD_STALENESS), because a backfill or a replay
-        # legitimately carries old bars and would otherwise be refused every tick.
+        # Structural integrity and freshness are always judged on the engine path.
+        # A backfill or replay that legitimately carries old bars belongs in the
+        # backtester, not in an executable plan.
         from datetime import datetime as _datetime
         from datetime import timezone as _timezone
 
+        now = _datetime.now(_timezone.utc)
         verdict = self.data_guard.evaluate(
             symbol=symbol,
             timeframe=timeframe,
             frame=frame,
-            now=(
-                _datetime.now(_timezone.utc)
-                if getattr(self.config, "data_guard_staleness_enabled", False)
-                else None
-            ),
+            now=now,
         )
         self.last_data_verdict = verdict
+        try:
+            from app.market_data.instruments import timeframe_minutes as _tf_minutes
+
+            last_bar = frame["timestamp"].max()
+            last_dt = (
+                last_bar.to_pydatetime()
+                if hasattr(last_bar, "to_pydatetime")
+                else last_bar
+            )
+            if last_dt.tzinfo is None:
+                last_dt = last_dt.replace(tzinfo=_timezone.utc)
+            bar_close = last_dt + timedelta(minutes=_tf_minutes(timeframe))
+            self.last_bar_age_minutes = max(
+                0.0, (now - bar_close).total_seconds() / 60.0
+            )
+        except Exception:  # noqa: BLE001 - risk context can omit an unreadable age
+            self.last_bar_age_minutes = None
         if not verdict.ok:
             summary.notes.append(
                 f"{symbol} {timeframe}: {verdict.code} ({verdict.message})"
             )
+            if "STALE" in str(verdict.code).upper() or "stale" in str(
+                verdict.message
+            ).lower():
+                self._publish_live(
+                    "MARKET_DATA_STALE",
+                    symbol=symbol,
+                    timeframe=timeframe,
+                    message=f"{symbol} {timeframe}: {verdict.message}",
+                    detail={"code": verdict.code},
+                )
             return
 
         summary.market_data = True
+        try:
+            from app.market_data.instruments import get_instrument
 
-        prepared = self.strategy.prepare(frame)
-        signal = self.strategy.evaluate(prepared, len(prepared) - 1)
+            close = float(frame["close"].iloc[-1])
+            half = (
+                float(self.config.backtest_spread_pips)
+                * get_instrument(symbol).pip_size
+                / 2.0
+            )
+            self._last_quotes[symbol] = {
+                "price": round(close, 6),
+                "bid": round(close - half, 6),
+                "ask": round(close + half, 6),
+                "timeframe": timeframe,
+                "bar_time": str(frame["timestamp"].iloc[-1]),
+            }
+        except Exception:  # noqa: BLE001 - a missing quote does not stop evaluation
+            pass
+
         summary.ticks += 1
+        if self.strategy_selector is not None and self.strategy_instances:
+            signal = self._select_signal(frame, symbol, timeframe, summary)
+        else:
+            try:
+                from app.indicators.technical import add_indicators
+                from app.strategy_intelligence.regime import detect_regime
+
+                regime = detect_regime(add_indicators(frame))
+                regime_body = regime.to_dict() if hasattr(regime, "to_dict") else {}
+            except Exception:  # noqa: BLE001 - a regime fault is not a trading fault
+                regime_body = {"primary": "unknown"}
+            prepared = self.strategy.prepare(frame)
+            signal = self.strategy.evaluate(prepared, len(prepared) - 1)
+            if signal is not None:
+                self._publish_live(
+                    "MARKET_CONDITION_DETECTED",
+                    symbol=symbol,
+                    timeframe=timeframe,
+                    message=(
+                        f"{symbol} {timeframe} regime "
+                        f"{regime_body.get('primary', 'unknown')}"
+                    ),
+                    detail={"regime": regime_body, "strategy_mode": "manual"},
+                )
+                self._publish_live(
+                    "STRATEGY_SELECTED",
+                    symbol=symbol,
+                    timeframe=timeframe,
+                    message=f"{symbol} {timeframe}: {self.strategy.name} signaled",
+                    detail={
+                        "strategy": self.strategy.name,
+                        "strategy_mode": "manual",
+                        "regime": regime_body,
+                    },
+                )
         if signal is None:
             return
         from app.execution.signals import enrich_signal
@@ -581,8 +895,129 @@ class EngineWorker:
             signal, account_id=self.account_id, timeframe=timeframe
         )
         self._persist_signal(signal)
+        self._publish_live(
+            "SIGNAL_GENERATED",
+            symbol=symbol,
+            timeframe=timeframe,
+            signal_id=(
+                signal.signal_id
+                or f"{signal.symbol}-{timeframe}-{getattr(signal, 'bar_time', '')}"
+            ),
+            message=(
+                f"{signal.direction} {signal.symbol} signal from {signal.strategy} "
+                f"(R:R {getattr(signal, 'reward_risk', 0):.2f})"
+            ),
+            detail={
+                "strategy": signal.strategy,
+                "direction": signal.direction,
+                "entry_price": signal.entry_price,
+                "stop_price": signal.stop_price,
+                "target_price": signal.target_price,
+                "reward_risk": getattr(signal, "reward_risk", None),
+                "confidence": getattr(signal, "confidence", None),
+                "bar_time": str(getattr(signal, "bar_time", "")),
+            },
+        )
         summary.signals += 1
         summary.outcomes.append(self._act(signal, symbol, timeframe, summary))
+
+    def _select_signal(
+        self, frame: pd.DataFrame, symbol: str, timeframe: str, summary: TickSummary
+    ) -> TradeSignal | None:
+        """Evaluate every eligible strategy and return the selected signal, if any.
+
+        The decision (chosen plus every rejection reason) is recorded on the worker
+        so the console can explain why a strategy was selected, why another was
+        rejected, and why the engine decided not to trade. The regime is read from
+        the same bars the strategies see; each strategy prepares its own frame.
+        """
+
+        from dataclasses import replace
+
+        from app.indicators.technical import add_indicators
+        from app.strategy_intelligence.regime import detect_regime
+
+        try:
+            regime = detect_regime(add_indicators(frame))
+        except Exception:  # noqa: BLE001 - a regime failure must not stop the engine
+            regime = detect_regime(frame)
+        try:
+            decision = self.strategy_selector.evaluate(
+                frame=frame,
+                instrument=symbol,
+                timeframe=timeframe,
+                regime=regime,
+                instances=self.strategy_instances,
+                specs=self.strategy_specs,
+            )
+        except Exception as exc:  # noqa: BLE001 - a selector fault is a no-trade
+            summary.notes.append(
+                f"{symbol} {timeframe}: SELECTOR_ERROR ({type(exc).__name__})"
+            )
+            return None
+        self._record_decision(decision)
+        if decision.chosen is None:
+            reason = "; ".join(decision.reasons) or "no candidate"
+            summary.notes.append(f"{symbol} {timeframe}: NO_TRADE ({reason})")
+            return None
+        chosen = decision.chosen
+        self._publish_live(
+            "MARKET_CONDITION_DETECTED",
+            symbol=symbol,
+            timeframe=timeframe,
+            message=(
+                f"{symbol} {timeframe} regime {getattr(regime, 'primary', 'unknown')}"
+            ),
+            detail={
+                "regime": regime.to_dict()
+                if hasattr(regime, "to_dict")
+                else {"primary": str(getattr(regime, "primary", "unknown"))},
+                "strategy_mode": self.strategy_mode,
+            },
+        )
+        self._publish_live(
+            "STRATEGY_SELECTED",
+            symbol=symbol,
+            timeframe=timeframe,
+            message=(
+                f"{symbol} {timeframe}: selected {chosen.key} "
+                f"(confidence {chosen.confidence:.2f}, regime "
+                f"{getattr(regime, 'primary', 'unknown')})"
+            ),
+            detail={
+                "strategy": chosen.key,
+                "strategy_name": chosen.strategy_name,
+                "confidence": chosen.confidence,
+                "regime_match": chosen.regime_match,
+                "direction": chosen.signal.direction,
+                "reasons": list(chosen.reasons),
+                "candidates": [candidate.to_dict() for candidate in decision.candidates],
+                "rejected": dict(decision.rejected),
+                "regime": regime.to_dict()
+                if hasattr(regime, "to_dict")
+                else {"primary": str(getattr(regime, "primary", "unknown"))},
+            },
+        )
+        summary.notes.append(
+            f"{symbol} {timeframe}: selected {chosen.key} "
+            f"(confidence {chosen.confidence:.2f}, regime {regime.primary})"
+        )
+        return replace(chosen.signal, confidence=round(chosen.confidence, 3))
+
+    def _record_decision(self, decision: Any) -> None:
+        key = f"{decision.instrument}:{decision.timeframe}"
+        self.last_selection_decisions[key] = decision.to_dict()
+        while len(self.last_selection_decisions) > 64:
+            self.last_selection_decisions.pop(next(iter(self.last_selection_decisions)))
+
+    def selection_snapshot(self) -> dict[str, Any]:
+        """The most recent selection decision per instrument/timeframe."""
+
+        return {
+            "mode": self.strategy_mode,
+            "eligible": list(self.strategy_instances),
+            "decisions": dict(self.last_selection_decisions),
+        }
 
     def _act(
         self,
@@ -599,8 +1034,22 @@ class EngineWorker:
         if self.session_check is not None:
             allowed, reason = self.session_check()
             if not allowed:
+                self._publish_live(
+                    "SIGNAL_REJECTED",
+                    symbol=symbol,
+                    timeframe=timeframe,
+                    message=f"{symbol} blocked by session: {reason}",
+                    detail={"code": "SESSION", "reason": reason},
+                )
                 return {**base, "status": "blocked", "code": "SESSION", "message": reason}
         if self.entries_blocked:
+            self._publish_live(
+                "SIGNAL_REJECTED",
+                symbol=symbol,
+                timeframe=timeframe,
+                message=f"{symbol} blocked: {self.block_reason}",
+                detail={"code": "ENTRIES_BLOCKED", "reason": self.block_reason},
+            )
             return {
                 **base,
                 "status": "blocked",
@@ -622,7 +1071,23 @@ class EngineWorker:
                 ),
             }
 
+        attach = getattr(self.adapter, "attach_order_context", None)
+        if callable(attach):
+            attach(timeframe=timeframe, strategy=self.execution.strategy)
+        #: A paper ledger is local state, not a remote session. If something
+        #: detached it between startup and this order, reattach rather than
+        #: rejecting an already-approved plan for a local bookkeeping flag.
+        if getattr(self.adapter, "name", "") == "paper" and not self.adapter.is_connected:
+            self.adapter.connect()
         quote = self.adapter.quote(symbol)
+        quote_time = getattr(quote, "time", None)
+        quote_age_minutes: float | None = None
+        if isinstance(quote_time, datetime):
+            if quote_time.tzinfo is None:
+                quote_time = quote_time.replace(tzinfo=timezone.utc)
+            quote_age_minutes = max(
+                0.0, (datetime.now(timezone.utc) - quote_time).total_seconds() / 60.0
+            )
         context, facts = build_context(
             self.adapter,
             symbol=symbol,
@@ -630,6 +1095,8 @@ class EngineWorker:
             peak_equity=self.peak_equity,
             config=self.config,
             daily_state=self.daily_state,
+            bar_age_minutes=self.last_bar_age_minutes,
+            quote_age_minutes=quote_age_minutes,
         )
         summary.equity = facts["equity"]
         self.last_facts = facts
@@ -656,7 +1123,9 @@ class EngineWorker:
         if self.cycle_supervisor is not None:
             supervised = self._act_supervised(signal, symbol, timeframe, context, summary)
             if supervised is not None:
-                return {**base, **supervised}
+                result = {**base, **supervised}
+                self._publish_outcome(signal, symbol, timeframe, result)
+                return result
 
         outcome = self.execution.execute(
             signal, context=context, timeframe=timeframe
@@ -665,7 +1134,80 @@ class EngineWorker:
             summary.submitted += 1
         elif outcome.status == "rejected":
             summary.rejected += 1
-        return {**base, **outcome.to_dict()}
+        result = {**base, **outcome.to_dict()}
+        self._publish_outcome(signal, symbol, timeframe, result)
+        return result
+
+    def _publish_outcome(
+        self,
+        signal: TradeSignal,
+        symbol: str,
+        timeframe: str,
+        result: Mapping[str, Any],
+    ) -> None:
+        """Record the risk verdict and the final signal outcome, once each."""
+
+        decision = result.get("decision") if isinstance(result.get("decision"), Mapping) else None
+        status = str(result.get("status") or "")
+        code = str(result.get("code") or "")
+        cycle = result.get("cycle") if isinstance(result.get("cycle"), Mapping) else None
+        signal_id = str(getattr(signal, "signal_id", "") or "")
+        plan_id = str(
+            result.get("cycle_id")
+            or (cycle or {}).get("cycle_id")
+            or ""
+        )
+        if decision is not None:
+            approved = bool(decision.get("approved"))
+            self._publish_live(
+                "RISK_APPROVED" if approved else "RISK_REJECTED",
+                symbol=symbol,
+                timeframe=timeframe,
+                signal_id=signal_id,
+                plan_id=plan_id,
+                message=(
+                    f"{symbol} risk {'approved' if approved else 'rejected'}"
+                    + (f": {decision.get('display_code')}" if not approved else "")
+                ),
+                detail={
+                    "decision": decision,
+                    "sizing": decision.get("sizing"),
+                    "reasons": decision.get("reasons"),
+                    "cycle": cycle,
+                    "signal_id": signal_id,
+                    "plan_id": plan_id,
+                },
+            )
+        elif status in ("filled", "submitted", "placed"):
+            self._publish_live(
+                "RISK_APPROVED",
+                symbol=symbol,
+                timeframe=timeframe,
+                signal_id=signal_id,
+                plan_id=plan_id,
+                message=f"{symbol} risk approved (the executor reported {status})",
+                detail={"status": status, "code": code, "signal_id": signal_id},
+            )
+        if status in ("blocked", "rejected", "duplicate"):
+            self._publish_live(
+                "SIGNAL_REJECTED",
+                symbol=symbol,
+                timeframe=timeframe,
+                signal_id=signal_id,
+                plan_id=plan_id,
+                message=(
+                    f"{symbol} did not become an order: {result.get('message') or code}"
+                ),
+                detail={
+                    "code": code,
+                    "status": status,
+                    "decision": decision,
+                    "cycle": cycle,
+                    "order": result.get("order"),
+                    "signal_id": signal_id,
+                    "plan_id": plan_id,
+                },
+            )
 
     def _act_supervised(
         self,
@@ -773,7 +1315,13 @@ class EngineWorker:
             analyst=agent_stages.get("analyst"),
             skeptic=agent_stages.get("skeptic"),
         )
-        detail = {"cycle": cycle.to_dict(), "decision": decision.to_dict()}
+        detail = {
+            "cycle": cycle.to_dict(),
+            "decision": decision.to_dict(),
+            "cycle_id": str(
+                request.evidence.get("cycle_id") or request.client_order_id
+            ),
+        }
         if cycle.status != "executed":
             summary.rejected += 1
             #: A blocked, timed-out or errored cycle reports the cycle's vocabulary:
@@ -844,6 +1392,8 @@ class EngineWorker:
             "quote_age_minutes": getattr(context, "quote_age_minutes", None),
             "account_id": self.account_id,
             "engine_id": self.engine_id,
+            "signal_id": signal.signal_id,
+            "bar_time": bar_time.isoformat() if bar_time else None,
         }
         return reviewer.stages(
             cycle_id=str(request.evidence.get("cycle_id") or request.client_order_id),

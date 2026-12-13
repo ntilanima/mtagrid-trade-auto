@@ -133,9 +133,11 @@ class AccountExecutionEngine:
         config: Settings | None = None,
         strategy: str | None = None,
         mode: str = "demo",
+        engine_id: str | None = None,
     ) -> None:
         self.adapter = adapter
         self.account_id = account_id
+        self.engine_id = str(engine_id or "") or None
         self.store = store or DatabaseExecutionStore()
         self.control = control or DatabaseExecutionControl()
         self.config = config or settings
@@ -162,7 +164,58 @@ class AccountExecutionEngine:
         self.portfolio: Any | None = None
 
 
-    # --- guards --------------------------------------------------------
+    def _publish_live(
+        self,
+        event_type: str,
+        *,
+        symbol: str | None = None,
+        timeframe: str | None = None,
+        message: str = "",
+        detail: dict[str, Any] | None = None,
+        order_id: str | None = None,
+        signal_id: str | None = None,
+        position_id: str | None = None,
+    ) -> None:
+        """Publish an executor event. Monitoring never blocks an order."""
+
+        simulated = self.adapter.name == "paper"
+        label = "PAPER / SIMULATED" if simulated else (
+            "MT5 DEMO" if self.adapter.name == "mt5" else "cTRADER DEMO"
+        )
+        payload = {
+            "mode": self.mode,
+            "broker": self.adapter.name,
+            "label": label,
+            "simulated": simulated,
+        }
+        payload.update(detail or {})
+        try:
+            from app.live.events import publish_event
+
+            publish_event(
+                event_type,
+                account_id=self.account_id,
+                engine_id=self.engine_id,
+                symbol=symbol,
+                timeframe=timeframe,
+                source="EXECUTOR",
+                message=message,
+                detail=payload,
+                order_id=order_id,
+                signal_id=signal_id,
+                position_id=position_id,
+            )
+        except Exception:  # noqa: BLE001 - the order path is already decided
+            logger.warning(
+                "Executor live event failed",
+                extra={
+                    "event": "executor_live_event_failed",
+                    "type": event_type,
+                    "account": self.account_id,
+                },
+            )
+
+
     @property
     def account_scope(self) -> str:
         """The durable halt scope that belongs to this account alone."""
@@ -213,6 +266,13 @@ class AccountExecutionEngine:
         slippage: float | None = None
         try:
             side = OrderSide.BUY if signal.direction.upper() == "BUY" else OrderSide.SELL
+            #: A paper adapter quotes its active context. Set the timeframe before
+            #: asking, or an H1/D1 entry is compared with an M1 close and the
+            #: resulting "slippage" is a different instrument's timeframe, not a
+            #: market move.
+            attach = getattr(self.adapter, "attach_order_context", None)
+            if callable(attach):
+                attach(timeframe=signal.timeframe, strategy=self.strategy)
             quote = self.adapter.quote(signal.symbol)
             slippage = abs(
                 float(quote.entry_price(side)) - float(signal.entry_price)
@@ -332,7 +392,8 @@ class AccountExecutionEngine:
         try:
             request = OrderRequest(
                 client_order_id=client_order_id,
-                signal_id=f"{signal.symbol}-{timeframe}-{getattr(signal, 'bar_time', '')}",
+                signal_id=signal.signal_id
+                or f"{signal.symbol}-{timeframe}-{getattr(signal, 'bar_time', '')}",
                 symbol=signal.symbol,
                 side=side,
                 volume=lots,
@@ -495,6 +556,15 @@ class AccountExecutionEngine:
                     symbol=signal.symbol,
                     code=verdict.code,
                 )
+                self._publish_live(
+                    "ORDER_REJECTED",
+                    symbol=signal.symbol,
+                    timeframe=timeframe,
+                    order_id=client_order_id,
+                    signal_id=request.signal_id,
+                    message=f"{signal.symbol} refused before submission: {verdict.message}",
+                    detail={"code": verdict.code, "volume": float(request.volume)},
+                )
                 return ExecutionOutcome(
                     status="blocked",
                     code=verdict.code,
@@ -515,6 +585,43 @@ class AccountExecutionEngine:
                     risk_amount=float(decision.risk_amount),
                     bar_time=getattr(signal, "bar_time", None),
                 )
+            self._publish_live(
+                "ORDER_PREPARED",
+                symbol=signal.symbol,
+                timeframe=timeframe,
+                order_id=client_order_id,
+                signal_id=request.signal_id,
+                message=f"{signal.symbol} order prepared for adapter submission",
+                detail={
+                    "side": side.value.upper(),
+                    "volume": float(request.volume),
+                    "order_type": request.order_type.value,
+                    "reference_price": reference,
+                    "stop_price": signal.stop_price,
+                    "target_price": signal.target_price,
+                    "strategy": self.strategy,
+                },
+            )
+            self._publish_live(
+                "ORDER_SUBMITTED",
+                symbol=signal.symbol,
+                timeframe=timeframe,
+                order_id=client_order_id,
+                signal_id=request.signal_id,
+                message=(
+                    f"{side.value.upper()} {request.volume} {signal.symbol} "
+                    f"submitted at {reference}"
+                ),
+                detail={
+                    "side": side.value.upper(),
+                    "volume": float(request.volume),
+                    "order_type": request.order_type.value,
+                    "reference_price": reference,
+                    "stop_price": signal.stop_price,
+                    "target_price": signal.target_price,
+                    "strategy": self.strategy,
+                },
+            )
             result = self.adapter.submit_order(request)
         except BrokerError as exc:
             # The broker refused before any fill could exist.  The ledger keeps
@@ -538,6 +645,19 @@ class AccountExecutionEngine:
                 symbol=signal.symbol,
                 code=getattr(exc, "code", type(exc).__name__),
             )
+            self._publish_live(
+                "ORDER_REJECTED",
+                symbol=signal.symbol,
+                timeframe=timeframe,
+                order_id=client_order_id,
+                signal_id=request.signal_id,
+                message=f"{signal.symbol} rejected by the broker: {exc}",
+                detail={
+                    "code": getattr(exc, "code", type(exc).__name__),
+                    "error": str(exc),
+                    "volume": float(request.volume),
+                },
+            )
             return ExecutionOutcome(
                 status="rejected",
                 code=getattr(exc, "code", type(exc).__name__),
@@ -548,6 +668,85 @@ class AccountExecutionEngine:
 
         self.store.update(entry.with_result(result))
         self.submissions += 1
+        raw = dict(getattr(result, "raw", None) or {})
+        fill_detail = {
+            "status": result.status.value,
+            "filled_volume": float(result.filled_volume or 0.0),
+            "average_price": result.average_price,
+            "commission": result.commission,
+            "swap": result.swap,
+            "profit": result.profit,
+            "broker_order_id": result.broker_order_id,
+            "position_id": raw.get("position_id") or result.broker_order_id,
+            "code": result.code,
+            "message": result.message,
+            "slippage": raw.get("slippage"),
+            "latency_ms": raw.get("latency_ms"),
+            "spread": raw.get("spread"),
+        }
+        if result.accepted:
+            self._publish_live(
+                "ORDER_ACCEPTED",
+                symbol=signal.symbol,
+                timeframe=timeframe,
+                order_id=client_order_id,
+                signal_id=request.signal_id,
+                position_id=str(raw.get("position_id") or result.broker_order_id or ""),
+                message=(
+                    f"{signal.symbol} accepted by {self.adapter.name}: "
+                    f"{status_label(result)}"
+                ),
+                detail=fill_detail,
+            )
+        if result.status.value == "filled":
+            self._publish_live(
+                "ORDER_FILLED",
+                symbol=signal.symbol,
+                timeframe=timeframe,
+                order_id=client_order_id,
+                signal_id=request.signal_id,
+                position_id=str(raw.get("position_id") or result.broker_order_id or ""),
+                message=(
+                    f"{result.filled_volume or request.volume} {signal.symbol} filled "
+                    f"at {result.average_price}"
+                ),
+                detail=fill_detail,
+            )
+            if self.adapter.name != "paper":
+                self._publish_live(
+                    "POSITION_OPENED",
+                    symbol=signal.symbol,
+                    timeframe=timeframe,
+                    order_id=client_order_id,
+                    signal_id=request.signal_id,
+                    position_id=str(result.broker_order_id or ""),
+                    message=(
+                        f"{side.value.upper()} {result.filled_volume or request.volume} "
+                        f"{signal.symbol} opened on {self.adapter.name} demo"
+                    ),
+                    detail={
+                        "side": side.value.upper(),
+                        "volume": float(result.filled_volume or request.volume),
+                        "entry_price": result.average_price,
+                        "stop_price": signal.stop_price,
+                        "target_price": signal.target_price,
+                        "strategy": self.strategy,
+                        "risk_amount": float(decision.risk_amount),
+                    },
+                )
+        elif not result.accepted:
+            self._publish_live(
+                "ORDER_REJECTED",
+                symbol=signal.symbol,
+                timeframe=timeframe,
+                order_id=client_order_id,
+                signal_id=request.signal_id,
+                message=(
+                    f"{signal.symbol} was not accepted: "
+                    f"{result.code or 'no code'}"
+                ),
+                detail=fill_detail,
+            )
         notifications.notify_async(
             "order_submitted",
             f"{signal.symbol} {side.value.upper()} {decision.lots} lots: {status_label(result)}",
@@ -611,7 +810,15 @@ class AccountExecutionEngine:
             if risk <= 0:
                 continue
 
-            quote = adapter.quote(position.symbol)
+            quote_for = getattr(adapter, "quote_for", None)
+            timeframe = str(
+                (getattr(position, "raw", None) or {}).get("timeframe") or ""
+            )
+            quote = (
+                quote_for(position.symbol, timeframe)
+                if callable(quote_for) and timeframe
+                else adapter.quote(position.symbol)
+            )
             price = quote.bid if position.side is OrderSide.BUY else quote.ask
             sign = position.side.sign
             r_multiple = (price - position.entry_price) * sign / risk

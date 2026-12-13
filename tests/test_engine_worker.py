@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -38,10 +38,13 @@ def settings(**overrides) -> Settings:
 
 
 def rows(count: int = 12) -> list[dict]:
-    start = datetime(2026, 1, 5, tzinfo=timezone.utc).timestamp()
+    #: End at the most recent close. The worker now refuses a stale series, so a
+    #: fixture pinned to 2026-01-05 would (correctly) produce no signal.
+    latest = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    start = latest - timedelta(hours=count)
     return [
         {
-            "timestamp": datetime.fromtimestamp(start + index * 3600, tz=timezone.utc),
+            "timestamp": start + timedelta(hours=index),
             "open": 1.1 + index * 0.0001,
             "high": 1.1005 + index * 0.0001,
             "low": 1.0995 + index * 0.0001,
@@ -522,7 +525,7 @@ def test_every_tick_manages_and_reconciles_the_account_book(clean_db):
 def test_account_engine_closes_only_its_own_gone_ledger_rows(clean_db):
     """Reconciliation is account-scoped, even when two accounts share a broker."""
 
-    from datetime import datetime, timezone
+    from datetime import datetime, timedelta, timezone
 
     from app.execution.state import LedgerEntry
 

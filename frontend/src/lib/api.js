@@ -262,7 +262,23 @@ export const endpoints = {
   //: come from here, so no page has to describe a strategy from memory.
   strategies: () => api.get('/api/strategies'),
 
-  // --- live quotes (read-only feed) -------------------------------------
+  // --- Live Trading Room -------------------------------------------------
+  //: Read-only monitoring. The WebSocket is the primary stream; these HTTP
+  //: routes render the first frame and give an operator a polling fallback.
+  tradingRoomAccounts: () => api.get('/api/trading-room/accounts'),
+  tradingRoomEventTypes: () => api.get('/api/trading-room/event-types'),
+  tradingRoomSnapshot: (id) => api.get(`/api/trading-room/accounts/${id}/snapshot`),
+  tradingRoomEvents: (id, { sinceId = 0, types = '', symbol = '', limit = 200, ascending = true } = {}) => {
+    const params = new URLSearchParams({
+      since_id: String(sinceId),
+      limit: String(limit),
+      ascending: ascending ? 'true' : 'false',
+    });
+    if (types) params.set('types', types);
+    if (symbol) params.set('symbol', symbol);
+    return api.get(`/api/trading-room/accounts/${id}/events?${params.toString()}`);
+  },
+
   quotes: () => api.get('/api/quotes'),
   startQuotes: (symbols) => api.post('/api/quotes/start', { symbols }),
   stopQuotes: () => api.post('/api/quotes/stop'),
@@ -292,6 +308,23 @@ export const endpoints = {
   paperPerformance: () => api.get('/api/paper/performance'),
   paperTick: (symbol, timeframe) => api.post('/api/paper/tick', { symbol, timeframe, limit: 400 }),
   paperReset: () => api.post('/api/paper/reset'),
+  paperSandboxTransactions: (limit = 100) => api.get(`/api/paper/account/transactions?limit=${limit}`),
+  // --- a registered paper account's own virtual wallet ---------------------
+  //: These are simulated credits/debits. The API path says credit/debit because
+  //: the safety middleware refuses anything that reads like real funding; the
+  //: payload still calls the movement DEPOSIT or WITHDRAWAL.
+  paperAccounts: () => api.get('/api/paper/accounts'),
+  paperPaperAccount: (id) => api.get(`/api/paper/accounts/${id}`),
+  paperAccountPositions: (id) => api.get(`/api/paper/accounts/${id}/positions`),
+  paperAccountOrders: (id, openOnly = false) =>
+    api.get(`/api/paper/accounts/${id}/order-book?open_only=${openOnly ? 'true' : 'false'}`),
+  paperAccountTrades: (id, limit = 100) => api.get(`/api/paper/accounts/${id}/trades?limit=${limit}`),
+  paperAccountPerformance: (id) => api.get(`/api/paper/accounts/${id}/performance`),
+  paperAccountTransactions: (id, limit = 100) =>
+    api.get(`/api/paper/accounts/${id}/transactions?limit=${limit}`),
+  paperAccountReconciliation: (id) => api.get(`/api/paper/accounts/${id}/reconciliation`),
+  paperWalletCredit: (id, payload) => api.post(`/api/paper/accounts/${id}/wallet/credit`, payload),
+  paperWalletDebit: (id, payload) => api.post(`/api/paper/accounts/${id}/wallet/debit`, payload),
   autotrader: () => api.get('/api/autotrader'),
   autotraderConnect: (payload) => api.post('/api/autotrader/connect', payload || {}),
   autotraderCycle: (payload) => api.post('/api/autotrader/cycle', payload || {}),

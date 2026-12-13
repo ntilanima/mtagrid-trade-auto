@@ -4,7 +4,7 @@ import { Cable, Info, Lock, Plug, PlugZap, ShieldAlert, Unplug } from 'lucide-re
 import { Badge, Button, Callout, Card, ErrorNote, Loading, StatTile } from '../../components/ui.jsx';
 import { endpoints } from '../../lib/api.js';
 import { useApi } from '../../lib/hooks.js';
-import { money, timestamp } from '../../lib/format.js';
+import { money, signedMoney, timestamp } from '../../lib/format.js';
 
 export function BrokersPanel({ document, notify }) {
   const [results, setResults] = useState({});
@@ -130,10 +130,12 @@ export function AccountsPanel({ notify, navigate, status }) {
             <div className="grid grid-cols-2 gap-2 text-[11px] font-mono">
               <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">balance {money(paper.data.balance, paper.data.currency)}</div>
               <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">equity {money(paper.data.equity, paper.data.currency)}</div>
-              <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">open risk {money(paper.data.open_risk, paper.data.currency)}</div>
+              <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">free {money(paper.data.free_margin, paper.data.currency)}</div>
+              <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">used {money(paper.data.used_margin, paper.data.currency)}</div>
+              <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">floating {signedMoney(paper.data.floating_pnl ?? 0, paper.data.currency)}</div>
               <div className="p-2 rounded bg-[#0B0D12] border border-[#1E2230]">positions {paper.data.open_positions}</div>
             </div>
-            <p className="text-[11px] text-muted">Starting balance {money(paper.data.starting_balance, paper.data.currency)} · simulated only</p>
+            <p className="text-[11px] text-muted">Starting capital {money(paper.data.starting_balance, paper.data.currency)} · simulated only</p>
           </Card>
         ) : (
           <Card className="p-4"><Loading label="Loading paper account…" /></Card>

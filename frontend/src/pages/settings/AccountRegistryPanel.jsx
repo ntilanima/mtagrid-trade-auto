@@ -33,6 +33,7 @@ const EMPTY_FORM = {
   risk_profile: 'default',
   symbols: 'EURUSD,GBPUSD',
   timeframes: 'H1',
+  paper_starting_balance: '',
 };
 
 const splitList = (value) =>
@@ -54,8 +55,27 @@ function CreateAccountForm({ options, onCreated, notify }) {
   const [errors, setErrors] = useState({});
   const [error, setError] = useState(null);
 
-  const set = (key, value) => setForm((prev) => ({ ...prev, [key]: value }));
+  const set = (key, value) =>
+    setForm((prev) => {
+      const next = { ...prev, [key]: value };
+      //: A paper account has no broker side: choosing the PAPER broker fixes the
+      //: environment to demo and the execution mode to paper, and leaving it
+      //: clears a paper-only mode that the next broker cannot run.
+      if (key === 'broker') {
+        if (value === 'paper') {
+          next.environment = 'demo';
+          next.execution_mode = 'paper';
+        } else if (prev.broker === 'paper') {
+          next.execution_mode = 'disabled';
+        }
+      }
+      if (key === 'environment' && next.broker === 'paper') {
+        next.environment = 'demo';
+      }
+      return next;
+    });
   const modes = (options?.execution_modes || ['disabled', 'paper']).filter((mode) => {
+    if (form.broker === 'paper') return mode === 'paper' || mode === 'disabled';
     if (form.environment === 'demo') return mode !== 'live';
     return mode !== 'demo';
   });
@@ -70,6 +90,10 @@ function CreateAccountForm({ options, onCreated, notify }) {
         symbols: splitList(form.symbols),
         timeframes: splitList(form.timeframes),
         leverage: 0,
+        settings:
+          form.execution_mode === 'paper' && form.paper_starting_balance !== ''
+            ? { paper_starting_balance: Number(form.paper_starting_balance) }
+            : {},
       });
       notify(`Account ${created.name} created${created.engine ? ' · engine registered (STOPPED)' : ''}`);
       setForm(EMPTY_FORM);
@@ -108,8 +132,13 @@ function CreateAccountForm({ options, onCreated, notify }) {
             ))}
           </select>
         </Field>
-        <Field label="Environment" hint={errors.environment}>
-          <select className={inputClass} value={form.environment} onChange={(e) => set('environment', e.target.value)}>
+        <Field label="Environment" hint={errors.environment || (form.broker === 'paper' ? 'paper is always demo' : '')}>
+          <select
+            className={inputClass}
+            value={form.environment}
+            disabled={form.broker === 'paper'}
+            onChange={(e) => set('environment', e.target.value)}
+          >
             {(options?.environments || ['demo', 'live']).map((env) => (
               <option key={env} value={env}>{env.toUpperCase()}</option>
             ))}
@@ -148,7 +177,27 @@ function CreateAccountForm({ options, onCreated, notify }) {
         <Field label="Timeframes" hint={errors.timeframes || 'comma separated'}>
           <input className={`${inputClass} font-mono`} value={form.timeframes} onChange={(e) => set('timeframes', e.target.value)} />
         </Field>
+        {form.execution_mode === 'paper' ? (
+          <Field label="Starting paper capital" hint={errors.paper_starting_balance || 'explicit simulated capital' }>
+            <input
+              type="number"
+              min="0"
+              step="0.01"
+              className={`${inputClass} font-mono`}
+              value={form.paper_starting_balance}
+              onChange={(e) => set('paper_starting_balance', e.target.value)}
+              placeholder="e.g. 5000"
+            />
+          </Field>
+        ) : null}
       </div>
+      {form.broker === 'paper' ? (
+        <Callout tone="info" title="PAPER is an internal virtual broker">
+          The account gets its own virtual capital, immutable ledger, positions and autonomous engine. No credentials are
+          needed, no session is opened, and no order can ever leave the platform. It can be funded and defunded from the
+          Accounts page with simulated credits and debits only.
+        </Callout>
+      ) : null}
       <ErrorNote error={error} />
       <div className="flex flex-wrap items-center justify-between gap-2">
         <p className="text-[11px] text-muted">
@@ -556,6 +605,8 @@ function AccountEditForm({ account, options, onSaved, notify }) {
     timeframes: (account.timeframes || []).join(','),
     execution_mode: account.execution_mode || 'disabled',
     is_enabled: Boolean(account.is_enabled),
+    paper_starting_balance:
+      account.settings?.paper_starting_balance ?? '',
   }));
   const [busy, setBusy] = useState(false);
   const [errors, setErrors] = useState({});
@@ -596,6 +647,16 @@ function AccountEditForm({ account, options, onSaved, notify }) {
     }
     if (Boolean(form.is_enabled) !== Boolean(account.is_enabled)) {
       patch.is_enabled = Boolean(form.is_enabled);
+    }
+    if (
+      form.paper_starting_balance !== '' &&
+      Number(form.paper_starting_balance) !==
+        Number(account.settings?.paper_starting_balance ?? 0)
+    ) {
+      patch.settings = {
+        ...(account.settings || {}),
+        paper_starting_balance: Number(form.paper_starting_balance),
+      };
     }
 
     if (!Object.keys(patch).length) {
@@ -724,6 +785,21 @@ function AccountEditForm({ account, options, onSaved, notify }) {
             onChange={(e) => set('timeframes', e.target.value)}
           />
         </Field>
+        {form.execution_mode === 'paper' ? (
+          <Field
+            label="Starting paper capital"
+            hint={errors.paper_starting_balance || 'locked once the ledger has trades'}
+          >
+            <input
+              type="number"
+              min="0"
+              step="0.01"
+              className={`${inputClass} font-mono`}
+              value={form.paper_starting_balance}
+              onChange={(e) => set('paper_starting_balance', e.target.value)}
+            />
+          </Field>
+        ) : null}
       </div>
 
       {account.environment === 'live' ? (

@@ -253,7 +253,10 @@ class MarketDataService:
         last = stored["timestamp"].max()
         last_dt = last.to_pydatetime() if hasattr(last, "to_pydatetime") else last
         age_minutes = (datetime.now(timezone.utc) - last_dt).total_seconds() / 60.0
-        return age_minutes > timeframe_minutes(timeframe) * 2
+        #: The strategy needs the newest closed bar. Leave a quarter-bar grace
+        #: for the provider to publish the close, then sync; the old 2x rule let
+        #: a whole H1 close be missing before any fetch was attempted.
+        return age_minutes > timeframe_minutes(timeframe) * 1.25
 
     def health(self) -> dict:
         info = self.provider.health()

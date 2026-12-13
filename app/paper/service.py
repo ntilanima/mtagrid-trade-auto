@@ -18,10 +18,11 @@ from sqlalchemy.orm import Session
 
 from app.backtest.engine import _exit_for_bar
 from app.config import Settings, settings
-from app.db.models import PaperAccount, PaperPosition, PaperTrade, SignalRecord
+from app.db.models import PaperAccount, PaperPosition, PaperTrade, PaperTransaction, SignalRecord
 from app.market_data.base import MarketDataProvider
 from app.market_data.instruments import get_instrument, normalise_symbol, normalise_timeframe
 from app.market_data.service import MarketDataService
+from app.paper.transactions import accounting_totals, money, new_transaction
 from app.risk.gate import RiskContext, evaluate_signal
 from app.risk.sizing import quote_to_account_rate
 from app.observability import metrics
@@ -86,7 +87,16 @@ class PaperTradingService:
                             PaperTrade.account_id == extra.id
                         )
                     ).scalar_one()
-                    if not positions and not trades:
+                    #: A ledger row now carries immutable financial entries. An
+                    #: "empty" duplicate is only empty if it has none of those
+                    #: either: deleting one would either fail the FK or destroy
+                    #: evidence of money that moved.
+                    entries = self.session.execute(
+                        select(func.count(PaperTransaction.id)).where(
+                            PaperTransaction.account_id == extra.id
+                        )
+                    ).scalar_one()
+                    if not positions and not trades and not entries:
                         self.session.delete(extra)
                         removed.append(extra.id)
                 if removed:
@@ -115,6 +125,22 @@ class PaperTradingService:
             label=PAPER,
         )
         self.session.add(account)
+        self.session.flush()
+        if money(starting) > 0:
+            self.session.add(
+                new_transaction(
+                    account_id=account.id,
+                    transaction_type="INITIAL_CAPITAL",
+                    amount=money(starting),
+                    currency=account.currency,
+                    previous_balance=0.0,
+                    resulting_balance=money(starting),
+                    initiated_by="ledger",
+                    description=(
+                        "initial virtual capital for the deployment paper sandbox"
+                    ),
+                )
+            )
         self.session.commit()
         return account
 
@@ -150,7 +176,7 @@ class PaperTradingService:
                 (mark - position.entry_price)
                 * sign
                 * position.lots
-                * self.config.contract_size
+                * get_instrument(position.symbol).contract_size
                 * conversion
             )
         return round(equity, 2)
@@ -287,10 +313,10 @@ class PaperTradingService:
             (exit_price - position.entry_price)
             * sign
             * position.lots
-            * self.config.contract_size
+            * get_instrument(position.symbol).contract_size
             * conversion
         )
-        pnl = gross - fees
+        pnl = round(gross - fees, 2)
         planned_risk = float(position.risk_amount)
         trade = PaperTrade(
             account_id=account.id,
@@ -310,12 +336,73 @@ class PaperTradingService:
             exit_reason=exit_reason,
             label=PAPER,
             note=SIMULATION_NOTE,
+            commission=round(fees, 4),
+            swap=0.0,
+            slippage=0.0,
         )
         position.status = "CLOSED"
-        account.balance = round(float(account.balance) + pnl, 2)
-        account.updated_at = datetime.now(timezone.utc)
+        previous = money(account.balance)
+        resulting = money(previous + pnl)
         self.session.add(trade)
         self.session.flush()
+        group = f"TRD-{trade.id}-{position.id}"
+        running = previous
+        for transaction_type, amount, description in (
+            (
+                "TRADE_PNL",
+                money(pnl + fees),
+                f"realised trading P&L on {position.symbol} {position.direction} "
+                f"({exit_reason})",
+            ),
+            (
+                "COMMISSION",
+                money(-fees),
+                f"simulated commission on {position.symbol} {position.direction}",
+            ),
+        ):
+            if abs(amount) < 0.005:
+                continue
+            before = running
+            running = money(running + amount)
+            self.session.add(
+                new_transaction(
+                    account_id=account.id,
+                    transaction_type=transaction_type,
+                    amount=amount,
+                    currency=account.currency,
+                    previous_balance=before,
+                    resulting_balance=running,
+                    initiated_by="paper-sandbox",
+                    description=description,
+                    group_id=group,
+                    related_position_id=position.id,
+                    related_trade_id=trade.id,
+                    detail={"virtual": True, "symbol": position.symbol},
+                    reference_prefix="PTR",
+                )
+            )
+        residual = money(resulting - running)
+        if abs(residual) >= 0.005:
+            self.session.add(
+                new_transaction(
+                    account_id=account.id,
+                    transaction_type="ADJUSTMENT",
+                    amount=residual,
+                    currency=account.currency,
+                    previous_balance=running,
+                    resulting_balance=resulting,
+                    initiated_by="paper-sandbox",
+                    description=f"rounding reconciliation for trade {trade.id}",
+                    group_id=group,
+                    related_position_id=position.id,
+                    related_trade_id=trade.id,
+                    detail={"virtual": True, "rounding": True},
+                    reference_prefix="PTR",
+                )
+            )
+        account.balance = resulting
+        account.updated_at = datetime.now(timezone.utc)
+        account.last_activity_at = datetime.now(timezone.utc)
         return trade
 
     def _manage_positions(
@@ -538,7 +625,7 @@ class PaperTradingService:
                 (mark - position.entry_price)
                 * sign
                 * position.lots
-                * self.config.contract_size
+                * get_instrument(position.symbol).contract_size
                 * conversion
             )
         return {
@@ -564,22 +651,66 @@ class PaperTradingService:
     def account_summary(self, account: PaperAccount | None = None) -> dict:
         account = account or self.get_account()
         positions = self.open_positions(account)
+        equity = self.equity(account)
+        floating = round(equity - float(account.balance), 2)
+        leverage = float(self.config.paper_default_leverage)
+        used_margin = 0.0
+        for position in positions:
+            conversion = quote_to_account_rate(position.symbol, self.config)
+            used_margin += (
+                float(position.lots)
+                * float(get_instrument(position.symbol).contract_size)
+                * float(position.entry_price)
+                * float(conversion)
+                / max(leverage, 1e-9)
+            )
+        used_margin = round(used_margin, 2)
+        realised = self.session.execute(
+            select(func.coalesce(func.sum(PaperTrade.pnl), 0.0)).where(
+                PaperTrade.account_id == account.id
+            )
+        ).scalar_one()
+        totals = accounting_totals(self.session, account.id)
+        ledger_total = totals["ledger_total"]
         return {
             "id": account.id,
             "currency": account.currency,
             "starting_balance": account.starting_balance,
             "balance": account.balance,
-            "equity": self.equity(account),
+            "equity": equity,
+            "floating_pnl": floating,
+            #: Trading P&L only; capital movements are separate totals.
+            "realised_pnl": round(float(realised or 0.0), 2),
+            "used_margin": used_margin,
+            "free_margin": round(equity - used_margin, 2),
+            "margin_level": (
+                None if used_margin <= 0 else round(equity / used_margin * 100.0, 2)
+            ),
+            "leverage": leverage,
+            "pending_orders": 0,
             "open_positions": len(positions),
             "open_risk": round(sum(float(position.risk_amount) for position in positions), 2),
             "risk_budget_per_trade": round(
                 self.equity(account) * self.config.risk_per_trade_pct / 100.0, 2
             ),
+            "deposits_total": totals["deposits_total"],
+            "withdrawals_total": totals["withdrawals_total"],
+            "adjustments_total": totals["adjustments_total"],
+            "trading_pnl": totals["trading_pnl"],
+            "commissions_total": totals["commissions_total"],
+            "swaps_total": totals["swaps_total"],
+            "ledger_total": ledger_total,
+            "ledger_reconciled": abs(ledger_total - float(account.balance)) < 0.01,
             "label": account.label,
             "simulated": True,
+            "is_broker_balance": False,
+            "status": "SIMULATED",
             # Backtests keep their own ledger and starting balance; nothing a
             # backtest does can move this balance.
             "ledger": "paper_accounts/paper_positions/paper_trades",
+            "ledger_tables": (
+                "paper_accounts/paper_positions/paper_trades/paper_transactions"
+            ),
             "backtests_affect_this_balance": False,
             "note": SIMULATION_NOTE,
         }
@@ -651,14 +782,35 @@ class PaperTradingService:
 
     def reset(self) -> dict:
         account = self.get_account()
+        previous = money(account.balance)
+        target = money(account.starting_balance)
+        difference = money(target - previous)
+        if abs(difference) >= 0.005:
+            self.session.add(
+                new_transaction(
+                    account_id=account.id,
+                    transaction_type="ADJUSTMENT",
+                    amount=difference,
+                    currency=account.currency,
+                    previous_balance=previous,
+                    resulting_balance=target,
+                    initiated_by="operator",
+                    description=(
+                        "operator reset of the deployment paper sandbox; completed "
+                        "financial ledger entries are retained"
+                    ),
+                    detail={"virtual": True, "reset": True},
+                )
+            )
         self.session.execute(
             delete(PaperTrade).where(PaperTrade.account_id == account.id)
         )
         self.session.execute(
             delete(PaperPosition).where(PaperPosition.account_id == account.id)
         )
-        account.balance = account.starting_balance
+        account.balance = target
         account.updated_at = datetime.now(timezone.utc)
+        account.last_activity_at = datetime.now(timezone.utc)
         self.session.commit()
         logger.info("Paper account reset", extra={"event": "paper_reset"})
         return self.account_summary(account)

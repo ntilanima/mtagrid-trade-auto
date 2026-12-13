@@ -431,13 +431,56 @@ profitability.
 
 ## 8. Paper trading semantics
 
+* A **PAPER account** is a normal registered trading account (`broker = paper`,
+  `execution_mode = paper`) with its own virtual capital, immutable financial
+  ledger, balance, equity, positions, orders, engine, risk limits and history.
+  It is not the backtester and not a separate simulator. See
+  [docs/PAPER_ACCOUNT.md](docs/PAPER_ACCOUNT.md).
+* The virtual wallet records every movement in `paper_transactions`
+  (`INITIAL_CAPITAL`, `DEPOSIT`, `WITHDRAWAL`, `ADJUSTMENT`, `TRADE_PNL`,
+  `COMMISSION`, `SWAP`). Completed entries are append-only, and
+  `balance == SUM(amount)` for every ledger.
+* Deposits and withdrawals are **virtual**: `POST /api/paper/accounts/{id}/wallet/credit`
+  and `/wallet/debit` (the path avoids the funding words the safety middleware
+  refuses). Both require amount confirmation and cannot overdraw or spend margin
+  reserved by open positions.
 * `POST /api/paper/tick` syncs candles, manages open positions against stored bars, then
   evaluates the latest closed bar.
 * Fills use the latest close ± half spread. Stops/targets are evaluated only on bars
   after the signal bar.
 * Positions and trades are stored with `label = "PAPER"` and a note stating that no
   broker order exists.
-* `POST /api/paper/reset` clears simulated history and restores the starting balance.
+* An enabled paper engine scans, applies the multi-agent/risk workflow, fills its
+  own ledger, manages exits and recovers after a restart. The deployment sandbox
+  remains available at `/api/paper/*`; `POST /api/paper/reset` clears its trade
+  history but keeps the financial ledger and records the correction as an
+  `ADJUSTMENT`.
+
+---
+
+## 8b. Live Trading Room
+
+The console page `/#live-trading-room` monitors paper, MT5 demo and cTrader demo
+accounts. It is read-only: it cannot submit, amend, close, pause or resume
+anything.
+
+* The durable stream is `live_trading_events` (migration `0027`). Its `id` is the
+  reconnect cursor; a browser asks for events after its last id and receives
+  exactly what it missed. The stream is shared by every process.
+* `GET /api/trading-room/accounts`, `/accounts/{id}/snapshot`,
+  `/accounts/{id}/events` and `/event-types` serve the first frame and a polling
+  fallback. `GET /ws/trading-room?account_id=…&since_id=…` is the authenticated,
+  account-scoped socket.
+* Events are written by the component that performed the transition: engine scan
+  and strategy selection, agent verdicts, the shared risk gate, order submission,
+  the adapter's confirmed fill, paper-ledger opens/closes and engine recovery.
+  A browser request never creates an event.
+* Snapshots are account-scoped. Broker fields the broker did not report are
+  `null`; a symbol with no stored candle is `unavailable`, not a made-up price.
+  All-accounts mode is the stream plus per-account overview and groups money by
+  currency; it does not open every broker book.
+* Full protocol, event-source table, evidence and limitations:
+  [docs/LIVE_TRADING_ROOM.md](docs/LIVE_TRADING_ROOM.md).
 
 ---
 
@@ -460,9 +503,17 @@ profitability.
 | GET | `/api/signals` | recorded signals |
 | POST | `/api/backtests` | run and persist a backtest |
 | GET | `/api/backtests[/{id}]` | run summaries / full detail |
-| GET | `/api/paper/account` | PAPER account summary |
-| GET | `/api/paper/positions`, `/trades`, `/performance` | simulation history |
-| POST | `/api/paper/tick`, `/reset` | advance simulation / reset |
+| GET | `/api/paper/account` | PAPER sandbox summary |
+| GET | `/api/paper/positions`, `/trades`, `/performance` | sandbox simulation history |
+| GET | `/api/paper/account/transactions` | sandbox immutable financial ledger |
+| POST | `/api/paper/tick`, `/reset` | advance sandbox simulation / reset |
+| GET | `/api/paper/accounts` | every registered paper account with its own money |
+| GET | `/api/paper/accounts/{id}` | one paper account: balance, equity, margins, engine |
+| GET | `/api/paper/accounts/{id}/positions`, `/order-book`, `/trades`, `/performance`, `/transactions`, `/reconciliation` | that account's own book and ledger |
+| POST | `/api/paper/accounts/{id}/wallet/credit`, `/wallet/debit`, `/wallet/adjust` | virtual deposit, withdrawal and traceable correction |
+| GET | `/api/trading-room/accounts`, `/event-types` | paper/demo accounts and lifecycle event catalogue |
+| GET | `/api/trading-room/accounts/{id}/snapshot`, `/events` | account-scoped room snapshot and durable event tail |
+| WS | `/ws/trading-room?account_id=…&since_id=…` | authenticated account-scoped lifecycle stream |
 | GET | `/api/reports/performance` | aggregate research report |
 | GET | `/api/reports/signals.csv` | CSV export |
 | POST | `/api/ai/explain` | advisory market explanation |

@@ -58,11 +58,24 @@ def test_risk_state_is_not_found_for_an_unknown_account(client):
 
 
 def test_exposure_reports_the_session_error_instead_of_inventing_a_book(client):
-    account = _account()
+    account = _account(mode="disabled")
     response = client.get(f"/api/accounts/{account['id']}/exposure")
     # No credentials are stored, so there is no broker book to measure.
     assert response.status_code == 409
     assert response.json()["detail"]["code"] == "SESSION_UNAVAILABLE"
+
+
+def test_exposure_of_a_paper_account_measures_its_own_ledger(client):
+    account = _account(mode="paper")
+    response = client.get(f"/api/accounts/{account['id']}/exposure")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["account_id"] == account["id"]
+    assert body["exposure"]["positions"] == [] or isinstance(
+        body["exposure"]["positions"], list
+    )
+    assert "equity" in body["exposure"]
 
 
 

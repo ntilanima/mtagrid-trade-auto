@@ -55,6 +55,19 @@ EMA_TREND = StrategySpec(
     supported_timeframes=("M15", "M30", "H1", "H4", "D1"),
     min_history=260,
     tags=("trend", "pullback"),
+    category="trend",
+    required_indicators=("ema", "rsi", "adx", "atr"),
+    entry_conditions=(
+        "fast EMA above slow EMA",
+        "close reclaims the fast EMA after a pullback",
+        "RSI inside the buy band",
+        "ADX at or above the strength floor",
+    ),
+    exit_conditions=("protective stop hit", "target hit", "EMA stack flips"),
+    stop_logic="stop = entry -/+ atr_stop_mult x ATR(14)",
+    take_profit_logic="target = entry +/- reward_risk_target x risk",
+    invalidations=("fast EMA crosses back below slow EMA", "ADX falls below the floor"),
+    suitable_regimes=("trending",),
 )
 
 EMA_CROSS = StrategySpec(
@@ -78,6 +91,17 @@ EMA_CROSS = StrategySpec(
     supported_timeframes=("M5", "M15", "M30", "H1", "H4", "D1"),
     min_history=220,
     tags=("trend", "crossover"),
+    category="trend",
+    required_indicators=("ema", "atr"),
+    entry_conditions=(
+        "fast EMA crosses above/below slow EMA",
+        "close confirms on the same side of the slow EMA",
+    ),
+    exit_conditions=("protective stop hit", "target hit", "an opposite cross forms"),
+    stop_logic="stop = entry -/+ atr_stop_mult x ATR(14)",
+    take_profit_logic="target = entry +/- reward_risk_target x risk",
+    invalidations=("the cross reverses",),
+    suitable_regimes=("trending", "momentum"),
 )
 
 
@@ -103,6 +127,17 @@ RSI_REVERSAL = StrategySpec(
     supported_timeframes=("M15", "M30", "H1", "H4", "D1"),
     min_history=220,
     tags=("mean-reversion", "range"),
+    category="mean_reversion",
+    required_indicators=("rsi", "adx", "atr"),
+    entry_conditions=(
+        "RSI crosses back up through oversold (buy) or down through overbought (sell)",
+        "ADX below the ceiling, so the market is ranging",
+    ),
+    exit_conditions=("protective stop hit", "target hit", "ADX surges (trend begins)"),
+    stop_logic="stop = entry -/+ atr_stop_mult x ATR(14)",
+    take_profit_logic="target = entry +/- reward_risk_target x risk",
+    invalidations=("ADX rises above the ceiling", "the extreme continues without reclaim"),
+    suitable_regimes=("ranging", "low_vol"),
 )
 
 MACD_MOMENTUM = StrategySpec(
@@ -127,6 +162,17 @@ MACD_MOMENTUM = StrategySpec(
     supported_timeframes=("M15", "M30", "H1", "H4", "D1"),
     min_history=240,
     tags=("momentum", "macd"),
+    category="momentum",
+    required_indicators=("macd", "ema", "atr"),
+    entry_conditions=(
+        "MACD histogram crosses zero",
+        "the direction agrees with the slow EMA",
+    ),
+    exit_conditions=("protective stop hit", "target hit", "the histogram flips"),
+    stop_logic="stop = entry -/+ atr_stop_mult x ATR(14)",
+    take_profit_logic="target = entry +/- reward_risk_target x risk",
+    invalidations=("the histogram flips against the position",),
+    suitable_regimes=("trending", "momentum"),
 )
 
 
@@ -151,6 +197,17 @@ BREAKOUT = StrategySpec(
     supported_timeframes=("M15", "M30", "H1", "H4", "D1"),
     min_history=260,
     tags=("volatility", "breakout"),
+    category="breakout",
+    required_indicators=("bollinger", "atr"),
+    entry_conditions=(
+        "recent bandwidth in the tightest quantile (a squeeze)",
+        "close breaks the prior N-bar high (buy) or low (sell)",
+    ),
+    exit_conditions=("protective stop hit", "target hit", "the breakout fails back inside the range"),
+    stop_logic="stop = entry -/+ atr_stop_mult x ATR(14)",
+    take_profit_logic="target = entry +/- reward_risk_target x risk",
+    invalidations=("close returns inside the prior range", "the squeeze resolves without a break"),
+    suitable_regimes=("breakout", "high_vol", "low_vol"),
 )
 
 MULTI_CONFIRMATION = StrategySpec(
@@ -182,6 +239,18 @@ MULTI_CONFIRMATION = StrategySpec(
     supported_timeframes=("M15", "M30", "H1", "H4", "D1"),
     min_history=260,
     tags=("trend", "confirmation"),
+    category="trend",
+    required_indicators=("ema", "rsi", "macd", "adx", "atr"),
+    entry_conditions=(
+        "EMA stack and close agree",
+        "RSI in band and MACD histogram signed and expanding",
+        "ADX above the floor",
+    ),
+    exit_conditions=("protective stop hit", "target hit", "confirmation breaks down"),
+    stop_logic="stop = entry -/+ atr_stop_mult x ATR(14)",
+    take_profit_logic="target = entry +/- reward_risk_target x risk",
+    invalidations=("the EMA stack or MACD sign flips",),
+    suitable_regimes=("trending", "momentum"),
 )
 
 HYBRID_REGIME = StrategySpec(
@@ -209,6 +278,17 @@ HYBRID_REGIME = StrategySpec(
     supported_timeframes=("M15", "M30", "H1", "H4", "D1"),
     min_history=240,
     tags=("hybrid", "regime"),
+    category="hybrid",
+    required_indicators=("adx", "ema", "rsi", "atr"),
+    entry_conditions=(
+        "ADX at or above the split: follow the EMA stack (trending branch)",
+        "ADX below the split: fade an RSI extreme (ranging branch)",
+    ),
+    exit_conditions=("protective stop hit", "target hit", "the active branch invalidates"),
+    stop_logic="stop = entry -/+ atr_stop_mult x ATR(14)",
+    take_profit_logic="target = entry +/- reward_risk_target x risk",
+    invalidations=("the regime flips against the position",),
+    suitable_regimes=("trending", "ranging", "momentum"),
 )
 
 

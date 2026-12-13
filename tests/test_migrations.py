@@ -211,10 +211,12 @@ def test_audit_chain_migration_is_reversible(tmp_path, monkeypatch):
         assert {"incidents", "recovery_actions", "agent_runs"} <= tables
         command.upgrade(config, "head")
         assert "audit_chain" in inspect(engine).get_table_names()
+        assert "paper_transactions" in inspect(engine).get_table_names()
+        assert "live_trading_events" in inspect(engine).get_table_names()
         with engine.connect() as connection:
             assert connection.execute(
                 text("SELECT version_num FROM alembic_version")
-            ).scalar_one() == "0024"
+            ).scalar_one() == "0027"
     finally:
         engine.dispose()
 

@@ -75,6 +75,7 @@ def scoped_settings(
     resolved: dict[str, dict] = {
         "risk": {},
         "strategy": {},
+        "strategy_intelligence": {},
         "sessions": {},
         "market_data": {},
         "market_universe": {},
@@ -145,6 +146,74 @@ def _default_strategy() -> str:
     from app.strategies import DEFAULT_STRATEGY
 
     return DEFAULT_STRATEGY
+
+
+def _strategy_intelligence(resolved: dict[str, dict], fallback_key: str) -> dict[str, Any]:
+    """Build the account's autonomous selection: mode, pool, instances, selector.
+
+    A strategy whose own parameters are invalid is excluded from the selection set
+    rather than breaking the engine: it simply cannot be chosen, and the failure is
+    visible in the library. The selector itself never widens a risk limit — the risk
+    gate still runs on whatever signal it selects.
+    """
+
+    from app.runtime_config.schema import StrategyIntelligenceSettings
+    from app.strategies import register_builtins
+    from app.strategies.registry import registry
+    from app.strategy_intelligence.selector import StrategySelector, resolve_eligible_keys
+
+    register_builtins()
+    try:
+        config = StrategyIntelligenceSettings.model_validate(
+            dict(resolved.get("strategy_intelligence") or {})
+        )
+    except Exception:  # noqa: BLE001 - an invalid section falls back to defaults
+        config = StrategyIntelligenceSettings()
+
+    mode = config.mode
+    eligible = resolve_eligible_keys(
+        mode=mode,
+        approved=config.approved_strategies,
+        disabled=config.disabled_strategies,
+        registered=registry.keys(),
+        fallback_key=fallback_key,
+    )
+    instances: dict[str, Any] = {}
+    specs: dict[str, Any] = {}
+    for key in eligible:
+        spec = registry.get(key)
+        try:
+            instances[key] = _strategy(resolved, key)
+        except Exception as exc:  # noqa: BLE001 - a bad strategy is not selectable
+            logger.warning(
+                "Strategy excluded from autonomous selection: %s (invalid parameters)",
+                key,
+                extra={
+                    "event": "strategy_intelligence_excluded",
+                    "strategy": key,
+                    "reason": type(exc).__name__,
+                },
+            )
+            continue
+        specs[key] = spec
+
+    #: MANUAL is explicit operator choice, so a regime mismatch must not veto it and
+    #: the confidence floor is left at zero; the risk gate still applies. AUTOMATIC
+    #: and HYBRID select by regime with the configured floor.
+    automatic = mode in ("automatic", "hybrid")
+    selector = StrategySelector(
+        min_confidence=float(config.min_confidence) if automatic else 0.0,
+        require_regime_match=bool(config.require_regime_match) if automatic else False,
+        allow_opposing=bool(config.allow_opposing_signals),
+    )
+    return {
+        "mode": mode,
+        "eligible": eligible,
+        "instances": instances,
+        "specs": specs,
+        "selector": selector,
+        "config": config.model_dump(),
+    }
 
 
 def build_execution_adapter(
@@ -381,6 +450,10 @@ def build_worker(engine: dict, account: dict, service: EngineService) -> EngineW
             ),
             mode=mode,
         )
+        #: Attach the engine identity without changing the constructor contract
+        #: every injected test double already implements.
+        if execution is not None:
+            execution.engine_id = str(engine.get("engine_id") or "") or None
 
     history_limit = int(resolved.get("market_data", {}).get("history_bars", 400))
     #: Autonomous market-universe selection. The scanner is always built so the
@@ -429,10 +502,14 @@ def build_worker(engine: dict, account: dict, service: EngineService) -> EngineW
         agent_reviewer = AgentReviewer(
             config, events_provider=build_events_provider(config)
         )
+    default_strategy_key = (
+        engine.get("strategy_key") or account.get("strategy_key") or _default_strategy()
+    )
+    intelligence = _strategy_intelligence(resolved, default_strategy_key)
     return EngineWorker(
         engine=engine,
         account=account,
-        strategy=_strategy(resolved, account.get("strategy_key")),
+        strategy=_strategy(resolved, default_strategy_key),
         market_data=market_data,
         service=service,
         adapter=adapter,
@@ -446,5 +523,12 @@ def build_worker(engine: dict, account: dict, service: EngineService) -> EngineW
         agent_reviewer=agent_reviewer,
         universe=universe_scanner,
         universe_source=universe_source,
+        strategy_selector=(
+            intelligence["selector"] if intelligence["instances"] else None
+        ),
+        strategy_instances=intelligence["instances"],
+        strategy_specs=intelligence["specs"],
+        strategy_mode=intelligence["mode"],
+        strategy_config=intelligence["config"],
     )
 

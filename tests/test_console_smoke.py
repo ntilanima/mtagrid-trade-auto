@@ -102,7 +102,7 @@ def test_the_built_console_renders_without_a_runtime_error(served_console):
             "--url",
             served_console,
             "--routes",
-            "overview,risk,engines,accounts,brokers,automation,intelligence-desk,trading-pipeline,system-health,failure-recovery",
+            "overview,risk,engines,accounts,brokers,automation,intelligence-desk,trading-pipeline,system-health,failure-recovery,live-trading-room",
             "--port",
             str(_free_port()),
         ],
@@ -116,6 +116,7 @@ def test_the_built_console_renders_without_a_runtime_error(served_console):
     # Every route must have mounted and named its page, not merely returned 200.
     assert 'h1="Overview"' in result.stdout, result.stdout
     assert 'h1="Risk management"' in result.stdout, result.stdout
+    assert 'h1="Live Trading Room"' in result.stdout, result.stdout
     #: The four operations pages must mount even when the backend refuses a read.
     assert 'h1="Intelligence desk"' in result.stdout, result.stdout
     assert 'h1="Trading pipeline"' in result.stdout, result.stdout

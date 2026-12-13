@@ -90,9 +90,10 @@ def test_the_account_identity_comes_from_the_registry_row(clean_db):
     assert info.currency == account["currency"]
     assert info.leverage == pytest.approx(30.0)
     assert info.server == "paper ledger"
-    # A ledger has no margin model; "not reported" is not zero.
-    assert info.margin_available is None
-    assert info.margin_used is None
+    # Margin is simulated from this ledger's own book and leverage, not borrowed
+    # from a broker and not a fabricated zero.
+    assert info.margin_available == pytest.approx(info.equity)
+    assert info.margin_used == pytest.approx(0.0)
 
 
 def test_the_specs_come_from_the_instrument_table_and_settings(clean_db):
@@ -177,23 +178,29 @@ def test_closing_through_the_adapter_records_the_realised_result(clean_db):
     assert closed.status is OrderStatus.FILLED
     assert closed.code == "PAPER_CLOSE"
     assert closed.profit is not None
+    assert closed.commission is not None
     assert adapter.positions() == []
     assert len(adapter.trade_history(days=1)) == 1
     assert adapter.trade_history(days=1)[0].closed is True
 
 
-def test_a_partial_close_is_refused_by_the_adapter(clean_db):
+def test_a_partial_close_is_recorded_by_the_adapter(clean_db):
     _store([1.1000] * 6)
     adapter = _adapter()
     adapter.connect()
     opened = adapter.submit_market_order(_request())
 
-    with pytest.raises(BrokerRejected) as refused:
-        adapter.close_position(opened.broker_order_id, volume=0.05)
-    assert refused.value.code == "PARTIAL_CLOSE_UNSUPPORTED"
+    closed = adapter.close_position(opened.broker_order_id, volume=0.05)
+
+    assert closed.status is OrderStatus.PARTIAL
+    assert closed.code == "PAPER_PARTIAL_CLOSE"
+    assert closed.filled_volume == pytest.approx(0.05)
+    positions = adapter.positions()
+    assert len(positions) == 1
+    assert positions[0].volume == pytest.approx(0.05)
 
 
-def test_a_pending_order_is_refused_because_nothing_sweeps_the_book(clean_db):
+def test_a_pending_order_is_placed_on_the_ledger_book(clean_db):
     _store([1.1000] * 6)
     adapter = _adapter()
     adapter.connect()
@@ -202,9 +209,17 @@ def test_a_pending_order_is_refused_because_nothing_sweeps_the_book(clean_db):
         price=1.0990,
     )
 
-    with pytest.raises(BrokerRejected) as refused:
-        adapter.submit_pending_order(request)
-    assert refused.value.code == "PENDING_ORDER_UNSUPPORTED"
+    result = adapter.submit_pending_order(request)
+
+    assert result.status is OrderStatus.SUBMITTED
+    assert result.code == "PAPER_PENDING"
+    pending = adapter.pending_orders()
+    assert len(pending) == 1
+    assert pending[0].price == pytest.approx(1.0990)
+    assert adapter.order_result(request.client_order_id).code == "PAPER_PENDING"
+    cancelled = adapter.cancel_order(pending[0].order_id)
+    assert cancelled.status is OrderStatus.CANCELLED
+    assert adapter.pending_orders() == []
 
 
 def test_health_reports_a_ledger_and_never_a_broker(clean_db):

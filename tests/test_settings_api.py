@@ -103,6 +103,7 @@ def test_settings_document_is_typed_and_complete(client):
         "market_data",
         "market_universe",
         "sessions",
+        "strategy_intelligence",
         "routing",
         "notifications",
         "restrictions",

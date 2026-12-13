@@ -359,6 +359,19 @@ class AutonomousTradingService:
                             "reason": reason,
                         }
                     )
+                    try:
+                        from app.live.events import publish_event
+
+                        publish_event(
+                            "ENGINE_RECOVERED",
+                            account_id=account_id,
+                            engine_id=engine_id,
+                            source="AUTONOMOUS",
+                            message=f"engine recovered: {reason}",
+                            detail={"state_before": state, "reason": reason},
+                        )
+                    except Exception:  # noqa: BLE001 - recovery already happened
+                        pass
                     logger.warning(
                         "Autonomous service recovered engine",
                         extra={
