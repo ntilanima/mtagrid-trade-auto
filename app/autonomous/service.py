@@ -36,6 +36,7 @@ from app.config import Settings, settings
 from app.engines.service import EngineService
 from app.engines.state import EngineState
 from app.engines.supervisor import EngineSupervisor, SupervisorError
+from app.engines.wiring import is_blocked_start
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +118,7 @@ class AutonomousTradingService:
             "started": [],
             "already_running": [],
             "skipped": [],
+            "blocked": [],
             "failed": [],
         }
         if self.supervisor is None:
@@ -197,14 +199,28 @@ class AutonomousTradingService:
                     },
                 )
             except SupervisorError as exc:
-                report["failed"].append(
-                    {
-                        "engine_id": engine_id,
-                        "account_id": account_id,
-                        "reason": str(exc),
-                        "code": exc.code,
-                    }
-                )
+                entry = {
+                    "engine_id": engine_id,
+                    "account_id": account_id,
+                    "reason": str(exc),
+                    "code": exc.code,
+                }
+                if getattr(exc, "blocked", False):
+                    #: The deployment cannot build this account's adapter yet: a
+                    #: missing approval, bridge or credential.  That is a
+                    #: configuration answer for the operator, not a service
+                    #: failure, and retrying it inside this window cannot help.
+                    report["blocked"].append(entry)
+                    logger.warning(
+                        "Autonomous service left an engine blocked by configuration",
+                        extra={
+                            "event": "autonomous_engine_blocked",
+                            "engine": engine_id,
+                            "code": exc.code,
+                        },
+                    )
+                    continue
+                report["failed"].append(entry)
                 logger.warning(
                     "Autonomous service could not start engine",
                     extra={
@@ -291,6 +307,7 @@ class AutonomousTradingService:
         report: dict[str, Any] = {
             "restarted": [],
             "failed_left": [],
+            "blocked_left": [],
             "checked": 0,
         }
         if self.supervisor is None:
@@ -318,6 +335,22 @@ class AutonomousTradingService:
                 EngineState.STOPPING,
             ):
                 # Transitional; the supervisor or worker owns it.
+                continue
+
+            if state == EngineState.STOPPED and is_blocked_start(
+                engine.get("pause_reason")
+            ):
+                #: The supervisor already refused this start for a configuration
+                #: reason.  Re-running it every tick would spam the log and spend
+                #: the recovery budget on an answer only the operator can change.
+                #: A deliberate Start (or a restart, which reconciles once) retries.
+                report["blocked_left"].append(
+                    {
+                        "engine_id": engine_id,
+                        "account_id": account_id,
+                        "reason": engine.get("pause_reason") or "",
+                    }
+                )
                 continue
 
             if state in (EngineState.ERROR, EngineState.STOPPED):
@@ -455,6 +488,8 @@ class AutonomousTradingService:
                     "stale": bool(engine.get("error_state")) and not is_live,
                     "error_state": engine.get("error_state"),
                     "last_error": engine.get("last_error"),
+                    "pause_reason": engine.get("pause_reason"),
+                    "blocked": is_blocked_start(engine.get("pause_reason")),
                     "seconds_since_tick": None,
                     "heartbeat_at": engine.get("heartbeat_at"),
                 }

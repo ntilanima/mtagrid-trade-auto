@@ -72,6 +72,9 @@ function engineRow(engine) {
     submitted: engine.orders_submitted ?? 0,
     rejected: engine.orders_rejected ?? 0,
     lastError: engine.last_error || engine.error_state || '',
+    //: A start refused by configuration (missing approval, bridge or credential)
+    //: is recorded as a STOPPED engine with a "blocked: CODE: why" pause reason.
+    blocked: String(engine.pause_reason || '').startsWith('blocked: '),
   };
 }
 
@@ -476,6 +479,11 @@ export default function Engines({ notify, navigate }) {
                   <td className={`${TD} text-zinc-300`}>{row.strategy}</td>
                   <td className={TD}>
                     <Badge variant={STATE_TONE[row.state] || 'neutral'}>{row.state}</Badge>
+                    {row.blocked ? (
+                      <Badge variant="warning" className="ml-1" title={row.lastError}>
+                        BLOCKED
+                      </Badge>
+                    ) : null}
                     {row.stale ? (
                       <Badge variant="danger" className="ml-1">
                         NO BEAT

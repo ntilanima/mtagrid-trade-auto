@@ -34,6 +34,10 @@ from app.engines.state import (
     EngineStateError,
     EngineTransitionError,
 )
+from app.engines.wiring import (
+    BLOCKED_START_PREFIX,
+    is_configuration_refusal,
+)
 from app.observability import notifications
 
 __all__ = ["EngineSupervisor", "SupervisorError", "supervisor"]
@@ -42,17 +46,31 @@ logger = logging.getLogger(__name__)
 
 
 class SupervisorError(RuntimeError):
-    """A control request cannot be honoured."""
+    """A control request cannot be honoured.
+
+    ``blocked`` distinguishes a start refused by the deployment's configuration
+    (a missing approval, bridge or credential) from a genuine engine failure.
+    The autonomous service must not spend its crash-recovery budget re-trying
+    the former: no retry can supply a setting or a stored secret.
+    """
 
     code = "ENGINE_CONTROL_REFUSED"
     status_code = 409
 
-    def __init__(self, message: str, *, code: str | None = None, status_code: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str | None = None,
+        status_code: int | None = None,
+        blocked: bool = False,
+    ) -> None:
         super().__init__(message)
         if code:
             self.code = code
         if status_code is not None:
             self.status_code = status_code
+        self.blocked = bool(blocked)
 
 
 WorkerFactory = Callable[[dict, dict, EngineService], Any]
@@ -196,12 +214,46 @@ class EngineSupervisor:
             min_interval=self._min_interval,
         )
         self.service.transition(
-            engine_id, EngineState.STARTING, desired=EngineState.RUNNING, touch_started=True
+            engine_id,
+            EngineState.STARTING,
+            desired=EngineState.RUNNING,
+            touch_started=True,
+            #: A deliberate start clears the previous block marker.  If the same
+            #: gap is still there, the handler below records it again.
+            pause_reason="",
         )
         try:
             worker = self._factory(engine, account, self.service)
             startup = worker.startup()
         except Exception as exc:  # noqa: BLE001 - report, do not leave STARTING
+            if is_configuration_refusal(exc):
+                #: A missing approval, bridge or credential is not a crash.  No
+                #: retry supplies one, so the record is left STOPPED with the
+                #: reason and the operator's intent intact -- never ERROR, and
+                #: never a notification that reads like a broker outage.
+                code = str(getattr(exc, "code", type(exc).__name__))
+                self.service.transition(
+                    engine_id,
+                    EngineState.STOPPED,
+                    desired=EngineState.RUNNING,
+                    error=str(exc)[:240],
+                    pause_reason=f"{BLOCKED_START_PREFIX}{code}: {exc}"[:200],
+                    release_owner=True,
+                    touch_stopped=True,
+                )
+                logger.warning(
+                    "Engine start blocked by configuration",
+                    extra={
+                        "event": "engine_start_blocked",
+                        "engine": engine_id,
+                        "code": code,
+                    },
+                )
+                raise SupervisorError(
+                    f"the engine cannot start: {exc}",
+                    code=code,
+                    blocked=True,
+                ) from exc
             self.service.transition(
                 engine_id,
                 EngineState.ERROR,
@@ -237,7 +289,12 @@ class EngineSupervisor:
             self._running[engine_id] = _Running(worker, stop_event, thread)
         thread.start()
         self.service.transition(
-            engine_id, EngineState.RUNNING, desired=EngineState.RUNNING
+            engine_id,
+            EngineState.RUNNING,
+            desired=EngineState.RUNNING,
+            #: The engine is healthy again: a stale "blocked" / operator pause
+            #: reason must not outlive the state it described.
+            pause_reason="",
         )
         logger.info(
             "Engine started",
@@ -582,7 +639,10 @@ class EngineSupervisor:
         current = engine["state"]
         if current == EngineState.PAUSED:
             self.service.transition(
-                engine_id, EngineState.STARTING, desired=EngineState.RUNNING
+                engine_id,
+                EngineState.STARTING,
+                desired=EngineState.RUNNING,
+                pause_reason="",
             )
         else:
             self.service.transition(
@@ -590,6 +650,7 @@ class EngineSupervisor:
                 EngineState.STARTING,
                 desired=EngineState.RUNNING,
                 touch_started=True,
+                pause_reason="",
             )
         # The child owns the record; the API process must not hold the claim.
         self.service.clear_owner(engine_id)

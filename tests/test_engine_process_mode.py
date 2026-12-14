@@ -7,6 +7,7 @@ import threading
 import pytest
 
 from app.accounts import AccountService
+from app.broker.errors import BrokerNotConfigured
 from app.engines import runner
 from app.engines.process import ProcessHandle
 from app.engines.service import EngineService
@@ -376,6 +377,38 @@ def test_the_runner_marks_error_and_closes_the_session_on_a_failure(clean_db):
     assert record["state"] == EngineState.ERROR
     assert "data provider died" in record["last_error"]
     assert worker.shutdowns == 1
+
+
+def test_the_runner_leaves_a_configuration_block_stopped_not_errored(clean_db):
+    """A missing approval is a configuration answer, not a dead worker.
+
+    The child must not record ``worker failed``: no retry can supply the
+    Spotware orders-scope approval, so the record stays STOPPED with the reason
+    and the operator's intent, and the API's process watcher sees a clean stop.
+    """
+
+    engine = _ready_engine()
+
+    def refusing_factory(*_args):
+        raise BrokerNotConfigured(
+            "cTrader execution is disabled. It needs a separate Spotware "
+            "approval for the orders scope and CTRADER_EXECUTION_ENABLED=true.",
+            code="CTRADER_EXECUTION_DISABLED",
+        )
+
+    code = runner.run(
+        engine["engine_id"],
+        service=EngineService(owner="child:1"),
+        factory=refusing_factory,
+    )
+
+    assert code == runner.EXIT_BLOCKED
+    record = EngineService().get(engine["engine_id"])
+    assert record["state"] == EngineState.STOPPED
+    assert record["desired_state"] == EngineState.RUNNING
+    assert record["pause_reason"].startswith("blocked: CTRADER_EXECUTION_DISABLED:")
+    assert "cTrader execution is disabled" in record["last_error"]
+    assert record["owner"] == ""
 
 
 def test_the_runner_reports_a_missing_record(clean_db):

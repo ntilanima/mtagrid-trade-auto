@@ -501,11 +501,13 @@ class CTraderExecutionAdapter(BrokerAdapter):
         if not self.config.ctrader_execution_enabled:
             raise BrokerNotConfigured(
                 "cTrader execution is disabled. It needs a separate Spotware "
-                "approval for the orders scope and CTRADER_EXECUTION_ENABLED=true."
+                "approval for the orders scope and CTRADER_EXECUTION_ENABLED=true.",
+                code="CTRADER_EXECUTION_DISABLED",
             )
         if not self.config.ctrader_api_approved:
             raise BrokerNotConfigured(
-                "cTrader execution needs CTRADER_API_APPROVED=true as well"
+                "cTrader execution needs CTRADER_API_APPROVED=true as well",
+                code="CTRADER_API_NOT_APPROVED",
             )
         if not self.config.ctrader_is_demo:
             raise LiveTradingRefused(

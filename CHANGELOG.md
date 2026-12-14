@@ -5,6 +5,52 @@ where something is unproven it says so.
 
 ---
 
+## [Unreleased] — Engine starts blocked by configuration
+
+**The defect.** With `CTRADER_EXECUTION_ENABLED=false` (the documented default)
+and a demo cTrader account whose engine `desired_state` was `RUNNING`, the
+supervisor built no adapter, recorded `state=ERROR`, `last_error="startup failed:
+BrokerNotConfigured: cTrader execution is disabled…"`, sent an `engine_error`
+notification, logged a full traceback, and the autonomous monitor repeated the
+attempt every interval until the five-attempt budget was spent. The API process
+itself stayed up; the engine was misreported as broken.
+
+**What changed.** A start refused by *configuration* — `BrokerNotConfigured`
+(missing orders-scope approval, bridge, credential or symbol map),
+`BrokerUnavailable`, `LiveTradingRefused`, or an `AccountError` from the registry
+— is now classified as **blocked**, not failed:
+
+* the supervisor and the process runner leave the record `STOPPED` with
+  `desired_state` intact, `pause_reason = "blocked: CODE: reason"`, the message in
+  `last_error`, and the owner claim released;
+* no `engine_error` notification is sent and the refusal is logged once, as a
+  warning (`engine_start_blocked` / `engine_process_blocked`);
+* `EngineSupervisor` raises `SupervisorError(blocked=True, code=<broker code>)`,
+  so `POST /api/engines/{id}/start` answers 409 with the reason;
+* the autonomous service reports the engine under `reconcile()["blocked"]`, not
+  `failed`, and `health_check()` skips a blocked STOPPED record
+  (`blocked_left`) instead of spending its recovery budget or clearing intent;
+* `CTraderExecutionAdapter` names its two refusals `CTRADER_EXECUTION_DISABLED`
+  and `CTRADER_API_NOT_APPROVED`; the process runner exits `5` for a blocked
+  start; the Engines table labels the row `BLOCKED`.
+
+A `BrokerConnectionError` is deliberately still a failed start: an unreachable
+broker can come back and is worth retrying. A successful start clears the marker.
+
+**Observed.** Reproduced against a copy of the staging database (thread runner,
+`CTRADER_EXECUTION_ENABLED=false`, `BROKER_ROUTING=ctrader_only`, cTrader demo
+engine wanted RUNNING): boot logged one `engine_start_blocked` warning, the
+record read `STOPPED` / want `RUNNING` / `blocked: CTRADER_EXECUTION_DISABLED: …`,
+and a 30-second run produced no second attempt, no traceback and no `ERROR`.
+
+**Tests.** `test_engine_supervisor` (a configuration refusal leaves STOPPED and
+releases the claim; a later successful start clears the marker),
+`test_autonomous_service` (blocked bucket, and no health-check retry),
+`test_engine_process_mode` (exit 5 with a STOPPED record). Full backend suite
+green.
+
+---
+
 ## [Unreleased] — Live Trading Room diagnostic repair
 
 **Root causes fixed.** Signal expiry was one bar too early (`bar_time` is the

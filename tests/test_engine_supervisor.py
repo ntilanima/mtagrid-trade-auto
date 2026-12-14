@@ -7,9 +7,11 @@ import threading
 import pytest
 
 from app.accounts import AccountService
+from app.broker.errors import BrokerNotConfigured
 from app.engines.service import EngineService
 from app.engines.state import EngineState
 from app.engines.supervisor import EngineSupervisor, SupervisorError
+from app.engines.wiring import BLOCKED_START_PREFIX
 
 
 class ManualThread:
@@ -150,6 +152,59 @@ def test_a_failed_startup_leaves_error_and_no_thread(clean_db):
     assert record["state"] == EngineState.ERROR
     assert "the gateway is down" in record["last_error"]
     assert supervisor.live(engine["engine_id"]) is False
+
+
+def test_a_configuration_refusal_leaves_the_engine_stopped_and_blocked(clean_db):
+    """A missing approval is not a crash and must not consume the retry budget.
+
+    ``CTRADER_EXECUTION_ENABLED=false`` is the deployment's default: a demo
+    cTrader engine whose adapter cannot be built is *blocked*, not broken.  The
+    record keeps the operator's intent, names the reason, and releases the claim
+    so a corrected deployment can start it.
+    """
+
+    engine = _engine(mode="demo")
+    factory = Workers()
+    factory.fail_startup = BrokerNotConfigured(
+        "cTrader execution is disabled. It needs a separate Spotware approval "
+        "for the orders scope and CTRADER_EXECUTION_ENABLED=true.",
+        code="CTRADER_EXECUTION_DISABLED",
+    )
+    supervisor = _supervisor(factory)
+
+    with pytest.raises(SupervisorError) as excinfo:
+        supervisor.start_engine(engine["engine_id"])
+
+    assert excinfo.value.code == "CTRADER_EXECUTION_DISABLED"
+    assert excinfo.value.blocked is True
+    record = EngineService().get(engine["engine_id"])
+    assert record["state"] == EngineState.STOPPED
+    assert record["desired_state"] == EngineState.RUNNING
+    assert record["pause_reason"].startswith(
+        f"{BLOCKED_START_PREFIX}CTRADER_EXECUTION_DISABLED:"
+    )
+    assert "cTrader execution is disabled" in record["pause_reason"]
+    assert "cTrader execution is disabled" in record["last_error"]
+    assert record["owner"] == ""
+    assert supervisor.live(engine["engine_id"]) is False
+
+
+def test_a_deliberate_start_clears_a_previous_block(clean_db):
+    engine = _engine(mode="demo")
+    factory = Workers()
+    supervisor = _supervisor(factory)
+    factory.fail_startup = BrokerNotConfigured(
+        "the MT5 bridge is not configured", code="BROKER_NOT_CONFIGURED"
+    )
+    with pytest.raises(SupervisorError):
+        supervisor.start_engine(engine["engine_id"])
+
+    factory.fail_startup = None
+    started = supervisor.start_engine(engine["engine_id"])
+
+    assert started["state"] == EngineState.RUNNING
+    assert started["pause_reason"] == ""
+    assert started["last_error"] == ""
 
 
 def test_pause_stops_the_loop_and_resume_starts_a_fresh_one(clean_db):

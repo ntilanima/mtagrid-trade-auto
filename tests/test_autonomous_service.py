@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from app.autonomous.service import AutonomousTradingService
 from app.engines.service import EngineService
 from app.engines.state import EngineState
+from app.engines.supervisor import SupervisorError
+from app.engines.wiring import BLOCKED_START_PREFIX
 
 
 @dataclass
@@ -28,13 +30,19 @@ class FakeSupervisor:
     fail_start: str | None = None
     fail_stop: str | None = None
     fail_restart: str | None = None
+    #: Whether ``fail_start`` means a configuration block or a real failure.
+    block_start: bool = False
 
     def live(self, engine_id: str) -> bool:
         return bool(self.alive.get(engine_id, False))
 
     def start_engine(self, engine_id: str) -> None:
         if self.fail_start == engine_id:
-            raise RuntimeError(f"cannot start {engine_id}")
+            raise SupervisorError(
+                "the engine cannot start: cTrader execution is disabled",
+                code="CTRADER_EXECUTION_DISABLED",
+                blocked=self.block_start,
+            )
         self.started.append(engine_id)
         self.alive[engine_id] = True
 
@@ -161,6 +169,48 @@ def test_reconcile_skips_disabled_account(clean_db):
     #: correctly says "this account cannot trade".
     assert "disabled" in report["skipped"][0]["reason"]
 
+
+
+def test_reconcile_reports_a_configuration_block_separately(clean_db):
+    """A missing approval is reported as blocked, never as a service failure."""
+
+    supervisor = FakeSupervisor(block_start=True)
+    service = _make_service(supervisor)
+    engine_id = _register_engine(service, "acc-1", desired_state=EngineState.RUNNING)
+    supervisor.fail_start = engine_id
+
+    report = service.reconcile()
+
+    assert [row["engine_id"] for row in report["blocked"]] == [engine_id]
+    assert report["failed"] == []
+    assert report["started"] == []
+    assert supervisor.started == []
+
+
+def test_health_check_does_not_retry_a_blocked_engine(clean_db):
+    supervisor = FakeSupervisor()
+    service = _make_service(supervisor)
+    engine_id = _register_engine(service, "acc-1", desired_state=EngineState.RUNNING)
+    service.service.transition(
+        engine_id, EngineState.STARTING, desired=EngineState.RUNNING
+    )
+    service.service.transition(
+        engine_id,
+        EngineState.STOPPED,
+        desired=EngineState.RUNNING,
+        pause_reason=(
+            f"{BLOCKED_START_PREFIX}CTRADER_EXECUTION_DISABLED: cTrader execution "
+            "is disabled"
+        ),
+        release_owner=True,
+    )
+
+    report = service.health_check()
+
+    assert report["restarted"] == []
+    assert [row["engine_id"] for row in report["blocked_left"]] == [engine_id]
+    assert supervisor.started == []
+    assert supervisor.restarted == []
 
 
 def test_enable_account_starts_the_engine(clean_db):

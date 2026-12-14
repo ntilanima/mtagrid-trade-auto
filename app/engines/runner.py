@@ -17,7 +17,8 @@ and it owns exactly that engine until the operator stops it:
    position.
 
 Exit codes: ``0`` stopped as requested, ``2`` refused to start (not requested or
-already owned), ``3`` the worker failed, ``4`` the engine record disappeared.
+already owned), ``3`` the worker failed, ``4`` the engine record disappeared,
+``5`` the start was blocked by configuration (no retry can fix it).
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ from typing import Any
 from app.engines.control import apply_policy_stop
 from app.engines.service import EngineService, default_owner
 from app.engines.state import EngineState, EngineStateError, EngineTransitionError
+from app.engines.wiring import BLOCKED_START_PREFIX, is_configuration_refusal
 
 __all__ = ["run", "main"]
 
@@ -43,6 +45,7 @@ EXIT_OK = 0
 EXIT_REFUSED = 2
 EXIT_WORKER_FAILED = 3
 EXIT_RECORD_GONE = 4
+EXIT_BLOCKED = 5
 
 
 def run(
@@ -99,9 +102,11 @@ def run(
 
     account = claimed.get("account") or {}
     worker = None
+    started = False
     try:
         worker = factory(claimed, account, service)
         startup = worker.startup()
+        started = True
         logger.info(
             "Engine process started",
             extra={
@@ -112,7 +117,12 @@ def run(
             },
         )
         try:
-            service.transition(engine_id, EngineState.RUNNING, desired=EngineState.RUNNING)
+            service.transition(
+                engine_id,
+                EngineState.RUNNING,
+                desired=EngineState.RUNNING,
+                pause_reason="",
+            )
         except EngineTransitionError:
             # The supervisor may have marked it RUNNING already; that is fine.
             pass
@@ -146,6 +156,33 @@ def run(
                 break
         return EXIT_OK
     except Exception as exc:  # noqa: BLE001 - a worker failure is this engine's
+        if not started and is_configuration_refusal(exc):
+            #: A missing approval, bridge or credential is not a crash.  The
+            #: child leaves the record STOPPED with the reason and the intent
+            #: intact, so the API process does not report a dead process and the
+            #: autonomous service does not spend its recovery budget on it.
+            code = str(getattr(exc, "code", type(exc).__name__))
+            logger.warning(
+                "Engine process blocked by configuration",
+                extra={
+                    "event": "engine_process_blocked",
+                    "engine": engine_id,
+                    "code": code,
+                },
+            )
+            try:
+                service.transition(
+                    engine_id,
+                    EngineState.STOPPED,
+                    desired=EngineState.RUNNING,
+                    error=str(exc)[:240],
+                    pause_reason=f"{BLOCKED_START_PREFIX}{code}: {exc}"[:200],
+                    release_owner=True,
+                    touch_stopped=True,
+                )
+            except EngineTransitionError:
+                pass
+            return EXIT_BLOCKED
         logger.exception(
             "Engine process failed",
             extra={"event": "engine_process_failed", "engine": engine_id},

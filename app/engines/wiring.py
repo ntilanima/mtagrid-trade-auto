@@ -34,12 +34,21 @@ from collections.abc import Mapping
 from typing import Any
 
 __all__ = [
+    "BLOCKED_START_PREFIX",
     "BROKER_MODES",
     "EXECUTION_MODES",
     "LEDGER_MODES",
     "engine_wiring",
+    "is_blocked_start",
+    "is_configuration_refusal",
     "normalise_mode",
 ]
+
+#: The ``pause_reason`` prefix that records a start refused by *configuration*.
+#: The supervisor and the process runner write it; the autonomous service reads
+#: it so a missing approval, bridge or credential does not spend the crash
+#: recovery budget on a refusal no retry can fix.
+BLOCKED_START_PREFIX = "blocked: "
 
 #: The execution modes whose engines are wired to a per-account broker adapter.
 BROKER_MODES: tuple[str, ...] = ("demo", "live")
@@ -99,3 +108,33 @@ def engine_wiring(account: Mapping[str, Any]) -> dict[str, Any]:
         "detail": detail,
     }
 
+
+def is_blocked_start(pause_reason: str | None) -> bool:
+    """Whether a recorded ``pause_reason`` is a start blocked by configuration."""
+
+    return str(pause_reason or "").startswith(BLOCKED_START_PREFIX)
+
+
+def is_configuration_refusal(exc: BaseException) -> bool:
+    """Whether a worker-start failure is a configuration refusal, not a crash.
+
+    ``BrokerNotConfigured`` (an approval, bridge, credential or registry gap),
+    ``BrokerUnavailable`` (this host cannot offer the integration) and
+    ``LiveTradingRefused`` (an authorisation gate) all say the same thing:
+    nothing is broken that a retry could repair.  An ``AccountError`` is the
+    registry's half of the same answer — no stored credential, no account.
+
+    A ``BrokerConnectionError`` is deliberately **not** here.  An unreachable
+    broker can come back, so it remains a failed start worth retrying.
+    """
+
+    from app.accounts import AccountError
+    from app.broker.errors import (
+        BrokerNotConfigured,
+        BrokerUnavailable,
+        LiveTradingRefused,
+    )
+
+    return isinstance(
+        exc, (AccountError, BrokerNotConfigured, BrokerUnavailable, LiveTradingRefused)
+    )

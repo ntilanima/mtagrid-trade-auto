@@ -59,6 +59,7 @@ and the next start will come up halted.
 | `kill_switch.available=false` | database/table | `alembic upgrade head`; the engine is halted by design while the state is unknown |
 | Broker shows disconnected | `/api/autotrader` → `brokers` | `POST /api/autotrader/connect`; check credentials/approval; a failed connect never falls back to another account |
 | Orders rejected `RISK_LIMIT_BREACHED` | `/api/autotrader` → `risk`, `history` | Expected behaviour; see which limit in the ledger `message` |
+| Engine row reads `BLOCKED` (state `STOPPED`, want `RUNNING`) | `pause_reason` code and `/api/accounts/{id}/readiness` | Fix the named gate — Spotware orders-scope approval (`CTRADER_EXECUTION_ENABLED`), the MT5 bridge, or stored credentials — then press Start (or restart after changing deployment settings). No retry is attempted automatically and no order path is affected |
 | `RATE_LIMITED` responses | client behaviour | Back off; the dashboard is not designed for polling loops |
 | Repeated `IntegrityError` in logs | should be fixed | Verify the conflict-safe insert is deployed (post-remediation builds) |
 | Notifications silent | `notifications.enabled` in `/api/status` | Unset token/chat id is a valid state; test with a deliberate kill switch |
