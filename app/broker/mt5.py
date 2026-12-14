@@ -29,8 +29,8 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Mapping
-from datetime import datetime, timedelta, timezone
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 from app.broker.base import BrokerAdapter
@@ -145,7 +145,7 @@ def _as_datetime(value: Any) -> datetime | None:
     if not value:
         return None
     try:
-        return datetime.fromtimestamp(float(value), tz=timezone.utc)
+        return datetime.fromtimestamp(float(value), tz=UTC)
     except (TypeError, ValueError, OSError):  # pragma: no cover - defensive
         return None
 
@@ -313,7 +313,7 @@ class SimulatedMT5Backend:
         return {
             "bid": round(bid, int(record["digits"])),
             "ask": round(bid + pip, int(record["digits"])),
-            "time": datetime.now(timezone.utc).timestamp(),
+            "time": datetime.now(UTC).timestamp(),
         }
 
     def positions(self) -> list[Mapping[str, Any]]:
@@ -355,7 +355,7 @@ class SimulatedMT5Backend:
                     "price_open": float(payload["price"]),
                     "sl": float(payload["sl"]),
                     "tp": None if payload.get("tp") is None else float(payload["tp"]),
-                    "time_setup": datetime.now(timezone.utc).timestamp(),
+                    "time_setup": datetime.now(UTC).timestamp(),
                     "comment": str(payload.get("client_order_id", ""))[:31],
                 }
                 raw = {
@@ -379,7 +379,7 @@ class SimulatedMT5Backend:
                     "price_open": price,
                     "sl": float(payload["sl"]),
                     "tp": None if payload.get("tp") is None else float(payload["tp"]),
-                    "time": datetime.now(timezone.utc).timestamp(),
+                    "time": datetime.now(UTC).timestamp(),
                     "profit": 0.0,
                     "comment": str(payload.get("client_order_id", ""))[:31],
                 }
@@ -448,7 +448,7 @@ class SimulatedMT5Backend:
                     "fee": 0.0,
                     # MT5 deal entry: 1 = out, i.e. this deal closed the position.
                     "entry": 1,
-                    "time": datetime.now(timezone.utc).timestamp(),
+                    "time": datetime.now(UTC).timestamp(),
                     "comment": "simulated close",
                 }
             )
@@ -478,7 +478,7 @@ class SimulatedMT5Backend:
         return self._results.get(client_order_id)
 
     def history(self, days: int) -> list[Mapping[str, Any]]:
-        cutoff = datetime.now(timezone.utc).timestamp() - max(1, int(days)) * 86_400
+        cutoff = datetime.now(UTC).timestamp() - max(1, int(days)) * 86_400
         with self._lock:
             return [dict(deal) for deal in self._deals if float(deal["time"]) >= cutoff]
 
@@ -867,7 +867,7 @@ class MT5PythonBackend:
 
     def history(self, days: int) -> list[Mapping[str, Any]]:
         mt5 = self._module()
-        end = datetime.now(timezone.utc)
+        end = datetime.now(UTC)
         start = end - timedelta(days=max(1, int(days)))
         deals = mt5.history_deals_get(start, end) or []
         return [record._asdict() for record in deals]
@@ -1167,7 +1167,7 @@ class MT5Adapter(BrokerAdapter):
                 symbol=key,
                 bid=float(raw["bid"]),
                 ask=float(raw["ask"]),
-                time=_as_datetime(raw.get("time")) or datetime.now(timezone.utc),
+                time=_as_datetime(raw.get("time")) or datetime.now(UTC),
             )
         return result
 

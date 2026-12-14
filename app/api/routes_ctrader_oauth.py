@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 import secrets
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -174,7 +174,7 @@ def authorisation_link(
         "state": state,
         "url": url,
         "expires_at": (
-            datetime.now(timezone.utc) + timedelta(seconds=PENDING_TTL_SECONDS)
+            datetime.now(UTC) + timedelta(seconds=PENDING_TTL_SECONDS)
         ).isoformat(),
         "note": (
             "Open the URL, approve access, then exchange the returned code with "

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 
@@ -89,7 +89,7 @@ def test_exposure_measures_positions_and_caps(client, monkeypatch):
             "currency": "USD",
             "balance": 10_000.0,
             "equity": 10_100.0,
-            "captured_at": datetime.now(timezone.utc).isoformat(),
+            "captured_at": datetime.now(UTC).isoformat(),
             "positions": [
                 {
                     "symbol": "EURUSD",

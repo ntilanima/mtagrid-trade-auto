@@ -20,8 +20,9 @@ import socket
 import ssl
 import threading
 import time
-from datetime import datetime, timezone
-from typing import Callable, Protocol
+from collections.abc import Callable
+from datetime import UTC, datetime
+from typing import Protocol
 
 from app.broker.ctrader_protocol import (
     PAYLOAD_TYPE_ERROR,
@@ -64,7 +65,7 @@ class SocketConnection:
         self._socket = sock
 
     @classmethod
-    def connect(cls, host: str, port: int, timeout: float) -> "SocketConnection":
+    def connect(cls, host: str, port: int, timeout: float) -> SocketConnection:
         context = ssl.create_default_context()
         raw = socket.create_connection((host, int(port)), timeout=timeout)
         try:
@@ -280,9 +281,9 @@ class CTraderJSONTransport:
         if limit < 1:
             raise ValueError("limit must be at least 1")
         period = trendbar_period(timeframe)
-        moment = end or datetime.now(timezone.utc)
+        moment = end or datetime.now(UTC)
         if moment.tzinfo is None:
-            moment = moment.replace(tzinfo=timezone.utc)
+            moment = moment.replace(tzinfo=UTC)
 
         payload = {
             "ctidTraderAccountId": self.account_id,
@@ -307,7 +308,7 @@ class CTraderJSONTransport:
         with self._lock:
             self._drop_connection()
 
-    def __enter__(self) -> "CTraderJSONTransport":
+    def __enter__(self) -> CTraderJSONTransport:
         return self
 
     def __exit__(self, *exc_info) -> None:

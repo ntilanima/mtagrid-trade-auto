@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 
@@ -8,7 +8,6 @@ from app.config import Settings
 from app.market_data.quality import quality_report
 from app.market_data.service import MarketDataBundle
 from app.paper.service import PAPER, PaperTradingService
-from app.strategies import EmaTrendStrategy
 
 
 def make_config(**overrides) -> Settings:
@@ -84,7 +83,7 @@ def test_closing_a_position_records_a_paper_trade_and_updates_balance(
         else position.entry_price - 0.0020
     )
     trade = service._close_position(
-        account, position, exit_price, "TAKE_PROFIT", datetime.now(timezone.utc)
+        account, position, exit_price, "TAKE_PROFIT", datetime.now(UTC)
     )
     session.commit()
 
@@ -101,7 +100,7 @@ def test_reset_clears_simulated_history(session, clean_db, first_signal_frame):
     account = service.get_account()
     position = service.open_positions(account)[0]
     service._close_position(
-        account, position, position.entry_price, "END_OF_DATA", datetime.now(timezone.utc)
+        account, position, position.entry_price, "END_OF_DATA", datetime.now(UTC)
     )
     session.commit()
     assert service.trades()

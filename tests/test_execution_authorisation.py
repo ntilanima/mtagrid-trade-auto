@@ -12,7 +12,7 @@ nothing is refused, and no input turns a refusal into a submission.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -27,7 +27,7 @@ from app.execution.authorisation_token import (
     verify_authorisation,
 )
 
-NOW = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+NOW = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
 ACCOUNT = "11111111-2222-3333-4444-555555555555"
 
 
@@ -313,7 +313,7 @@ def test_an_unavailable_audit_trail_refuses_the_authorisation():
 def test_the_token_carries_the_evidence_references_not_the_decision():
     #: Issued now, so ``describe`` reports liveness against the real clock rather than
     #: against the fixed moment the other tests use.
-    issued = authority().issue(request(), now=datetime.now(timezone.utc))
+    issued = authority().issue(request(), now=datetime.now(UTC))
     described = issued.describe()
 
     assert described["expired"] is False

@@ -8,7 +8,7 @@ a newer revision of it.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pandas as pd
 from sqlalchemy import delete, func, select
@@ -26,8 +26,8 @@ def is_synthetic_source(source: str) -> bool:
 
 def _as_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc)
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
 
 
 def series_source(session: Session, symbol: str, timeframe: str) -> str | None:
@@ -96,7 +96,7 @@ def upsert_candles(
                     "timestamp": timestamp,
                     "source": source,
                     "is_synthetic": synthetic,
-                    "ingested_at": datetime.now(timezone.utc),
+                    "ingested_at": datetime.now(UTC),
                     **payload,
                 }
             )

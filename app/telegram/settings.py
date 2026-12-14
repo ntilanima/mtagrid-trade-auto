@@ -25,8 +25,9 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import datetime, timezone
-from typing import Any, Callable
+from collections.abc import Callable
+from datetime import UTC, datetime
+from typing import Any
 
 from pydantic import SecretStr
 
@@ -215,7 +216,7 @@ class TelegramSettings:
             )
         raw = self._load()
         old = dict(raw)
-        now = datetime.now(timezone.utc).isoformat()
+        now = datetime.now(UTC).isoformat()
 
         if "bot_token" in payload:
             token = str(payload.get("bot_token") or "").strip()

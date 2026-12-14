@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import pytest
 from sqlalchemy import select
 
 from app.accounts import AccountService
@@ -378,7 +377,6 @@ def test_verification_is_audited(clean_db, session):
 
 
 def test_api_verification_returns_the_snapshot(clean_db, client, monkeypatch):
-    from app.accounts import verification as verification_module
 
     class FakeVerifier:
         def verify(self, account, credentials):

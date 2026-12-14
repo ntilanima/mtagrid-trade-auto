@@ -15,11 +15,10 @@ from __future__ import annotations
 
 import json
 import logging
-import threading
 from collections.abc import Sequence
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 
 from app.api.schemas import (
     AutotraderCloseRequest,
@@ -39,15 +38,14 @@ from app.broker.errors import (
 )
 from app.broker.models import Environment, ExecutionMode, Position
 from app.config import Settings, settings
+from app.db.database import SessionLocal
 from app.execution import account_sessions
 from app.execution.authorisation import ExecutionAuthorisation
 from app.execution.autotrade import close_demo_position, run_cycle, submit_ticket
 from app.execution.control import DatabaseExecutionControl
 from app.execution.engine import ExecutionEngine, ManagementRules
-from app.db.database import SessionLocal
 from app.execution.performance import summarise_realised
-from app.execution.state import DatabaseExecutionStore
-from app.execution.runtime import RUNTIME, engine_state
+from app.execution.runtime import RUNTIME
 from app.execution.runtime import reset_runtime as _reset_runtime
 from app.execution.tracker import PositionTracker, load_equity_series
 from app.execution.validation import compare_paper_and_broker
@@ -204,6 +202,7 @@ def _require_broker(engine: ExecutionEngine, broker: str | None) -> str:
 
 
 def _history(limit: int = 20) -> tuple[list[dict], bool]:
+    limit = max(1, min(int(limit), 200))
     try:
         return [entry.to_dict() for entry in _RUNTIME.store.recent(limit)], True
     except Exception:  # pragma: no cover - the table may not exist yet
@@ -548,7 +547,7 @@ def autotrader_status() -> dict:
     }
 
     return {
-        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "generated_at": datetime.now(UTC).isoformat(),
         "mode": _mode(authorisation).value,
         "halted": halted or kill_switch["halted"],
         "halt_reason": halt_reason or kill_switch.get("reason") or "",
@@ -736,7 +735,7 @@ def connect_autotrader(payload: AutotraderConnectRequest | None = None) -> dict:
     with _RUNTIME.lock:
         if _RUNTIME.engine is None:
             _RUNTIME.engine = engine
-            _RUNTIME.connected_at = datetime.now(timezone.utc)
+            _RUNTIME.connected_at = datetime.now(UTC)
             _RUNTIME.account_sources = {
                 name: source for name, source in sources.items() if name in connected
             }
@@ -1047,7 +1046,7 @@ def brokers_health() -> dict:
     ``no_registered_account``, not a phantom session.
     """
 
-    generated_at = datetime.now(timezone.utc).isoformat()
+    generated_at = datetime.now(UTC).isoformat()
     engine = _RUNTIME.engine
     connected: dict[str, BrokerAdapter] = dict(engine.adapters) if engine is not None else {}
     registration = account_sessions.registry_report(settings)
@@ -1133,6 +1132,7 @@ BROKER_LABELS = {"mt5": "MT5", "ctrader": "cTrader"}
 def _equity_series(
     broker: str, environment: str, limit: int = 120
 ) -> list[dict]:
+    limit = max(1, min(int(limit), 500))
     """Observed equity readings for one account, oldest first.
 
     An unreadable table degrades to an empty series: the console then says no
@@ -1292,7 +1292,7 @@ def broker_performance() -> dict:
         }
 
     return {
-        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "generated_at": datetime.now(UTC).isoformat(),
         "environment": authorisation.environment.value,
         "live_allowed": authorisation.live_allowed,
         "kill_switch": _kill_switch_snapshot(),
@@ -1310,7 +1310,7 @@ def broker_performance() -> dict:
 
 @router.get("/executions")
 def executions(
-    limit: int = 25,
+    limit: int = Query(default=25, ge=1, le=500),
     broker: str | None = None,
     status: str | None = None,
 ) -> dict:
@@ -1403,7 +1403,7 @@ def executions(
     selected = timelines[:window]
 
     return {
-        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "generated_at": datetime.now(UTC).isoformat(),
         "count": len(selected),
         "limit": window,
         "broker": broker_key,
@@ -1466,7 +1466,7 @@ def trade_history(days: int = 7, include_raw: bool = False) -> dict:
 
     trades.sort(key=lambda row: str(row.get("closed_at") or ""), reverse=True)
     return {
-        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "generated_at": datetime.now(UTC).isoformat(),
         "days": window,
         "count": len(trades),
         "brokers": brokers,

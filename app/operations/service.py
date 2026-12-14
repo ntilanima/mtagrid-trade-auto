@@ -16,9 +16,10 @@ row says ``not_recorded`` or ``unavailable`` and names why.
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timedelta, timezone
+from collections.abc import Iterable
+from datetime import UTC, datetime, timedelta
 from threading import Lock
-from typing import Any, Iterable
+from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -174,7 +175,7 @@ def _iso(value: datetime | None) -> str | None:
 
 
 def _now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _rows(db: Session, model, *, order, limit: int) -> list:
@@ -684,8 +685,8 @@ def health_snapshot(db: Session) -> dict[str, Any]:
         _kill_switch_state,
         _market_data_state,
     )
-    from app.execution.scheduler import scheduler
     from app.engines.supervisor import supervisor
+    from app.execution.scheduler import scheduler
     from app.observability import metrics
     from app.observability.notifications import get_notifier
 

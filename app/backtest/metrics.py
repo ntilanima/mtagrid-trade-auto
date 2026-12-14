@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from datetime import datetime
-from typing import Sequence
 
 BARS_PER_YEAR = {
     "M5": 74_880,
@@ -46,7 +46,7 @@ def _sharpe(equity_values: Sequence[float], periods_per_year: int) -> float | No
     if len(equity_values) < 3:
         return None
     returns = []
-    for previous, current in zip(equity_values, equity_values[1:]):
+    for previous, current in zip(equity_values, equity_values[1:], strict=False):
         if previous > 0:
             returns.append((current - previous) / previous)
     if len(returns) < 2:

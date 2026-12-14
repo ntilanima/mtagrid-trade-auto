@@ -16,7 +16,8 @@ Two things are deliberately different from a generic HTTP wrapper:
 from __future__ import annotations
 
 import logging
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 import httpx
 
@@ -123,7 +124,7 @@ class MT5GatewayClient:
         return f"MT5GatewayClient(base_url={self.base_url!r})"
 
     @classmethod
-    def from_settings(cls, config: Settings | None = None) -> "MT5GatewayClient":
+    def from_settings(cls, config: Settings | None = None) -> MT5GatewayClient:
         cfg = config or settings
         return cls(
             cfg.mt5_bridge_url,

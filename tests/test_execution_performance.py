@@ -8,7 +8,7 @@ relies on that distinction to decide between ``—`` and a real zero.
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -19,7 +19,7 @@ from app.execution.state import (
     LedgerEntry,
 )
 
-BASE = datetime(2025, 6, 1, 12, 0, tzinfo=timezone.utc)
+BASE = datetime(2025, 6, 1, 12, 0, tzinfo=UTC)
 
 
 def entry(

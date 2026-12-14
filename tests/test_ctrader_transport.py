@@ -8,7 +8,7 @@ the network.  Failures must surface as errors; candles are never fabricated.
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pandas as pd
 import pytest
@@ -101,7 +101,7 @@ class FakeClock:
 
 
 class FakeConnection:
-    def __init__(self, server: "FakeServer") -> None:
+    def __init__(self, server: FakeServer) -> None:
         self.server = server
         self.buffer = b""
         self.closed = False
@@ -304,7 +304,7 @@ def validate_columns(frame: pd.DataFrame) -> bool:
 
 
 def test_unclosed_candle_is_removed():
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     current = floor_minutes(now, 60)
     previous = current - pd.Timedelta(hours=2)
     frame = build_trendbars_frame(
@@ -370,7 +370,7 @@ def test_transport_paces_every_message():
 
 # --- transport behaviour ------------------------------------------------
 def test_transport_authenticates_and_requests_trendbars():
-    end = datetime(2025, 6, 1, tzinfo=timezone.utc)
+    end = datetime(2025, 6, 1, tzinfo=UTC)
     server = FakeServer([trendbar(pd.Timestamp("2025-01-06T10:00:00Z"))])
     transport = build_transport(server)
 
@@ -490,7 +490,7 @@ def test_provider_returns_labelled_real_candles():
 
 
 def test_provider_drops_the_forming_candle():
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     current = floor_minutes(now, 60)
     previous = current - pd.Timedelta(hours=2)
     provider, _ = make_provider([trendbar(previous), trendbar(current)])
@@ -552,6 +552,6 @@ def test_symbol_map_parsing():
     assert cfg.ctrader_symbol_map == {"EURUSD": 1, "GBPUSD": 2}
 
     with pytest.raises(ValueError):
-        config(ctrader_symbol_ids="EURUSD=x").ctrader_symbol_map
+        _ = config(ctrader_symbol_ids="EURUSD=x").ctrader_symbol_map
     with pytest.raises(ValueError):
-        config(ctrader_symbol_ids="EURUSD=0").ctrader_symbol_map
+        _ = config(ctrader_symbol_ids="EURUSD=0").ctrader_symbol_map

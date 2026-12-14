@@ -7,6 +7,7 @@ the property that lets SCOUT, ANALYST and SKEPTIC be added (M6) without giving t
 way to trade.
 """
 
+from app.agents.analyst import Analyst
 from app.agents.base import (
     AgentOutputError,
     InMemoryAgentRunStore,
@@ -23,7 +24,6 @@ from app.agents.contracts import (
     Proposal,
     Veto,
 )
-from app.agents.analyst import Analyst
 from app.agents.scout import Scout
 from app.agents.skeptic import Skeptic
 

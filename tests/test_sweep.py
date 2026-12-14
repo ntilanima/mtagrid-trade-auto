@@ -9,7 +9,6 @@ import pytest
 
 from app.backtest import (
     DEFAULT_GRID,
-    BacktestError,
     SweepError,
     expand_grid,
     plan_windows,
@@ -149,7 +148,7 @@ def test_windows_advance_without_overlap():
 
     assert windows
     assert windows[0].train_start == 220
-    for previous, current in zip(windows, windows[1:]):
+    for previous, current in zip(windows, windows[1:], strict=False):
         assert previous.test_start == previous.train_end
         assert current.train_start == previous.train_start + 400
         # The schedule rolls one test window per fold: this fold's selection
@@ -168,7 +167,7 @@ def test_windows_can_be_chained_explicitly():
 
     assert windows
     assert windows[0].train_start == 220
-    for previous, current in zip(windows, windows[1:]):
+    for previous, current in zip(windows, windows[1:], strict=False):
         assert previous.test_start == previous.train_end
         assert current.train_start == previous.test_end
         assert current.test_start == current.train_end

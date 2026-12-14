@@ -12,7 +12,7 @@ checked to prove the first cannot touch it.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 
 import pytest
 
@@ -54,7 +54,7 @@ class AlwaysLong(Strategy):
             symbol=SYMBOL,
             timeframe=TIMEFRAME,
             direction="BUY",
-            bar_time=datetime.now(UTC),
+            bar_time=prepared["timestamp"].iloc[index].to_pydatetime(),
             entry_price=close,
             stop_price=round(close - 0.0050, 5),
             target_price=round(close + 0.0100, 5),
@@ -137,7 +137,7 @@ def test_the_complete_autonomous_paper_cycle(clean_db, monkeypatch):
     #    stop above the market so the next read must close the trade.
     with SessionLocal() as session:
         row = session.get(PaperPosition, position_id)
-        row.bar_time = datetime.now(UTC) - timedelta(hours=2)
+        row.bar_time = row.bar_time - timedelta(hours=2)
         row.stop_price = round(float(row.entry_price) + 0.0100, 6)
         session.commit()
 
@@ -199,7 +199,7 @@ def test_the_engine_continues_after_the_exit(clean_db, monkeypatch):
 
     with SessionLocal() as session:
         position = PaperLedger(session, bundle["account"], settings).positions()[0]
-        position.bar_time = datetime.now(UTC) - timedelta(hours=2)
+        position.bar_time = position.bar_time - timedelta(hours=2)
         position.stop_price = round(float(position.entry_price) + 0.0100, 6)
         session.commit()
 

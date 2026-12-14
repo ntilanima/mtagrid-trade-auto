@@ -29,7 +29,7 @@ from __future__ import annotations
 import logging
 import threading
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
@@ -113,7 +113,7 @@ class InMemoryExecutionControl(ExecutionControlStore):
                 scope=scope,
                 halted=True,
                 halt_reason=(reason or "manual")[:200],
-                halted_at=at or datetime.now(timezone.utc),
+                halted_at=at or datetime.now(UTC),
                 trades_today=current.trades_today,
                 day=current.day,
             )
@@ -190,7 +190,7 @@ class DatabaseExecutionControl(ExecutionControlStore):
             session.close()
 
     def halt(self, scope: str, reason: str, at: datetime | None = None) -> ControlRecord:
-        moment = at or datetime.now(timezone.utc)
+        moment = at or datetime.now(UTC)
         session = self._session()
         try:
             row = self._row(session, scope)
@@ -217,7 +217,7 @@ class DatabaseExecutionControl(ExecutionControlStore):
             session.close()
 
     def release(self, scope: str) -> ControlRecord:
-        moment = datetime.now(timezone.utc)
+        moment = datetime.now(UTC)
         session = self._session()
         try:
             row = self._row(session, scope)
@@ -262,7 +262,7 @@ class DatabaseExecutionControl(ExecutionControlStore):
                 row.day = day
                 row.trades_today = 0
             row.trades_today = int(row.trades_today or 0) + 1
-            row.updated_at = datetime.now(timezone.utc)
+            row.updated_at = datetime.now(UTC)
             session.commit()
             return int(row.trades_today)
         except Exception:

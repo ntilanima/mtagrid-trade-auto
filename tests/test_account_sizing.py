@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 
@@ -32,7 +32,7 @@ def signal(symbol="EURUSD", entry=1.1000, stop=1.0950) -> TradeSignal:
         symbol=symbol,
         timeframe="H1",
         direction="BUY",
-        bar_time=datetime(2026, 1, 5, 10, tzinfo=timezone.utc),
+        bar_time=datetime(2026, 1, 5, 10, tzinfo=UTC),
         entry_price=entry,
         stop_price=stop,
         target_price=entry + (entry - stop) * 2,

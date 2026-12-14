@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 
@@ -36,7 +36,7 @@ from app.execution.state import InMemoryExecutionStore
 from app.safety import SafetyViolation, safety_status, validate_safety
 from app.strategies.base import TradeSignal
 
-BAR_TIME = datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc)
+BAR_TIME = datetime(2026, 12, 7, 10, 0, tzinfo=UTC)
 
 
 def _key() -> str:

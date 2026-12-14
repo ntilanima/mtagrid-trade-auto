@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
@@ -68,7 +68,7 @@ def make_signal(direction: str, prepared_frame: pd.DataFrame) -> TradeSignal:
         direction=direction,
         bar_time=pd.Timestamp(row["timestamp"]).to_pydatetime()
         if "timestamp" in prepared_frame.columns
-        else datetime(2025, 6, 2, tzinfo=timezone.utc),
+        else datetime(2025, 6, 2, tzinfo=UTC),
         entry_price=entry,
         stop_price=entry - sign * 1.5 * atr_value,
         target_price=entry + sign * 3.0 * atr_value,

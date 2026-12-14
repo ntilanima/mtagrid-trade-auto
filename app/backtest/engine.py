@@ -13,9 +13,9 @@ Rules that keep results honest:
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
-from typing import Mapping
 
 import pandas as pd
 

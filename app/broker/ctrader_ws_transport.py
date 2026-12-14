@@ -27,8 +27,9 @@ import json
 import logging
 import threading
 import time
-from datetime import datetime, timezone
-from typing import Callable, Protocol
+from collections.abc import Callable
+from datetime import UTC, datetime
+from typing import Protocol
 
 from app.broker.ctrader_protocol import (
     ALLOWED_REQUEST_TYPES,
@@ -103,7 +104,7 @@ class WebSocketClient:
         self._socket = socket
 
     @classmethod
-    def connect(cls, url: str, timeout: float) -> "WebSocketClient":
+    def connect(cls, url: str, timeout: float) -> WebSocketClient:
         try:
             from websockets.exceptions import WebSocketException
             from websockets.sync.client import connect
@@ -379,9 +380,9 @@ class CTraderWebSocketTransport:
         if limit < 1:
             raise ValueError("limit must be at least 1")
         period = trendbar_period(timeframe)
-        moment = end or datetime.now(timezone.utc)
+        moment = end or datetime.now(UTC)
         if moment.tzinfo is None:
-            moment = moment.replace(tzinfo=timezone.utc)
+            moment = moment.replace(tzinfo=UTC)
 
         minutes = TIMEFRAMES.get((timeframe or "").strip().upper())
         if minutes is None:
@@ -417,7 +418,7 @@ class CTraderWebSocketTransport:
         with self._lock:
             self._drop_connection()
 
-    def __enter__(self) -> "CTraderWebSocketTransport":
+    def __enter__(self) -> CTraderWebSocketTransport:
         return self
 
     def __exit__(self, *exc_info) -> None:

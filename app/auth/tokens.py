@@ -23,7 +23,8 @@ import hmac
 import json
 import secrets
 import time
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 __all__ = [
     "CLOCK_SKEW_SECONDS",

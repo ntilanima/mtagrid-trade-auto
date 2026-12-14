@@ -9,7 +9,7 @@ genuine fresh data all agree.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pandas as pd
 import pytest
@@ -151,7 +151,7 @@ def signal():
         symbol="EURUSD",
         timeframe="H1",
         direction="BUY",
-        bar_time=datetime(2025, 6, 2, 10, tzinfo=timezone.utc),
+        bar_time=datetime(2025, 6, 2, 10, tzinfo=UTC),
         entry_price=entry,
         stop_price=entry - 0.0045,
         target_price=entry + 0.0090,

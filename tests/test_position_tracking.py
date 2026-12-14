@@ -8,7 +8,7 @@ broker's own balance movement.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import create_engine
@@ -30,8 +30,8 @@ from app.execution.state import InMemoryExecutionStore
 from app.execution.tracker import PositionTracker, load_equity_series
 from app.strategies.base import TradeSignal
 
-BAR_TIME = datetime(2025, 6, 2, 10, tzinfo=timezone.utc)
-OPENED = datetime(2025, 6, 2, 11, tzinfo=timezone.utc)
+BAR_TIME = datetime(2025, 6, 2, 10, tzinfo=UTC)
+OPENED = datetime(2025, 6, 2, 11, tzinfo=UTC)
 
 
 def make_config(**overrides) -> Settings:

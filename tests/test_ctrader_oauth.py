@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import base64
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -109,7 +108,7 @@ def test_refresh_uses_the_refresh_token_grant():
 
 
 def test_token_set_reports_expiry_and_masks_values():
-    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    now = datetime(2026, 1, 1, tzinfo=UTC)
     token = TokenSet(
         access_token="a" * 32,
         refresh_token="r" * 32,

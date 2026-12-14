@@ -21,7 +21,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from app.config import Settings, settings
@@ -43,7 +43,7 @@ _NO_ORDER_CODES = frozenset(
 
 
 def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def current_readiness(config: Settings | None = None) -> dict[str, Any]:
@@ -211,7 +211,7 @@ class AutotradeScheduler:
             await asyncio.to_thread(self.run_once)
             try:
                 await asyncio.wait_for(self._stopped.wait(), timeout=self._interval)
-            except (asyncio.TimeoutError, TimeoutError):
+            except TimeoutError:
                 continue
 
     def run_once(self) -> dict[str, Any]:

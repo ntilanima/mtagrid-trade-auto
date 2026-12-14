@@ -18,7 +18,7 @@ What these tests hold to account:
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pandas as pd
 import pytest
@@ -30,7 +30,7 @@ from app.market_data.service import MarketDataError
 
 
 def _candles(count: int = 300) -> list[dict]:
-    start = datetime(2025, 6, 2, tzinfo=timezone.utc)
+    start = datetime(2025, 6, 2, tzinfo=UTC)
     rows = []
     price = 1.08
     for index in range(count):

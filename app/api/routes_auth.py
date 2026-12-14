@@ -221,7 +221,7 @@ def login(payload: LoginRequest) -> dict:
                 f"sign-in refused for {payload.email}: {getattr(exc, 'code', 'AUTH_FAILED')}",
                 email=payload.email,
                 code=getattr(exc, "code", ""),
-                device=(payload.device or "")[:80],
+                device=(payload.device_name or payload.device_fingerprint or "")[:80],
             )
         except Exception:  # noqa: BLE001 - never change the answer because of this
             pass
@@ -405,11 +405,17 @@ def register_device(request: Request, payload: DeviceRequest) -> dict:
 
 @router.delete("/devices/{device_id}")
 def revoke_device(request: Request, device_id: str) -> dict:
-    """Revoke one device.  Its refresh sessions die with it, immediately."""
+    """Revoke one device.  Its refresh sessions die with it, immediately.
 
-    _current(request)
+    A person may revoke their own device only: the owner is passed to the
+    service, which refuses a device that belongs to somebody else.  The API key
+    is machine authority and keeps its admin reach.
+    """
+
+    user = _current(request)
+    owner = None if user.get("id") == "api-key" else user.get("id")
     try:
-        return _service().revoke_device(device_id)
+        return _service().revoke_device(device_id, user_id=owner)
     except AuthError as exc:
         raise _http(exc) from exc
 
@@ -438,5 +444,3 @@ def create_user(request: Request, payload: UserRequest) -> dict:
         )
     except AuthError as exc:
         raise _http(exc) from exc
-
-    return user

@@ -11,7 +11,7 @@ The properties that matter:
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from app.agents.contracts import AgentRun
 from app.db.models import ExecutionEvent, ExecutionRecord
@@ -157,8 +157,8 @@ def test_intelligence_uses_a_real_run_record(client):
         status="BLOCKED",
         code="EVENT_RISK",
         message="high-impact event within 24h",
-        started_at=datetime(2026, 1, 5, tzinfo=timezone.utc),
-        ended_at=datetime(2026, 1, 5, 0, 0, 1, tzinfo=timezone.utc),
+        started_at=datetime(2026, 1, 5, tzinfo=UTC),
+        ended_at=datetime(2026, 1, 5, 0, 0, 1, tzinfo=UTC),
         duration_ms=12.5,
         deterministic=True,
     )

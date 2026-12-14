@@ -296,7 +296,7 @@ class ExecutionAuthorisation:
         }
 
     @classmethod
-    def from_settings(cls, config: Settings | None = None) -> "ExecutionAuthorisation":
+    def from_settings(cls, config: Settings | None = None) -> ExecutionAuthorisation:
         cfg = config or settings
         environment = Environment(cfg.execution_environment)
         acknowledgement = cfg.live_trading_acknowledgement.get_secret_value()

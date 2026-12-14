@@ -19,9 +19,10 @@ from __future__ import annotations
 
 import itertools
 import logging
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from statistics import median
-from typing import Any, Iterable, Sequence
+from typing import Any
 
 import pandas as pd
 
@@ -212,7 +213,7 @@ def expand_grid(
     seen: set[tuple] = set()
     rejected: list[str] = []
     for combination in itertools.product(*values_per_name):
-        payload = dict(zip(names, combination))
+        payload = dict(zip(names, combination, strict=False))
         try:
             resolved = spec.validate(payload)
             # Construct it too: the spec's bounds cannot express a cross-field rule

@@ -17,8 +17,9 @@ Three rules, for the same reason the rest of this project has them:
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping
+from typing import Any
 
 from app.strategies.base import Strategy
 

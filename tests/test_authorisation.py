@@ -6,7 +6,7 @@ authorisation, risk and execution code -- no mocks of the safety logic itself.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 from pydantic import ValidationError
@@ -16,9 +16,8 @@ from app.broker.errors import (
     BrokerNotConfigured,
     ExecutionDisabled,
     LiveTradingRefused,
-    RiskLimitBreached,
 )
-from app.broker.models import Environment, ExecutionMode, OrderRequest, OrderSide, OrderType
+from app.broker.models import Environment, ExecutionMode, OrderRequest, OrderSide
 from app.broker.mt5 import MT5Adapter, SimulatedMT5Backend
 from app.config import Settings
 from app.execution.authorisation import ExecutionAuthorisation
@@ -28,7 +27,7 @@ from app.execution.state import InMemoryExecutionStore
 from app.risk.gate import RiskContext, evaluate_signal
 from app.strategies.base import TradeSignal
 
-BAR_TIME = datetime(2025, 6, 2, 10, tzinfo=timezone.utc)
+BAR_TIME = datetime(2025, 6, 2, 10, tzinfo=UTC)
 
 
 def make_config(**overrides) -> Settings:

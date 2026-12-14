@@ -16,7 +16,7 @@ id: the account is always masked by the account transport.
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
@@ -25,7 +25,6 @@ from sqlalchemy.orm import Session
 from app.api.serializers import resolve_instrument
 from app.broker.ctrader import CTraderReadOnlyProvider
 from app.broker.ctrader_account import get_account_monitor, safe_error
-from app.broker.ctrader_execution import CTraderExecutionAdapter
 from app.broker.errors import BrokerError
 from app.config import settings
 from app.db.database import get_db
@@ -66,7 +65,7 @@ class CTraderVerifyRequest(BaseModel):
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def _kill_switch() -> dict:
@@ -241,9 +240,9 @@ def ctrader_verify(payload: CTraderVerifyRequest) -> dict:
             if last_at:
                 last = datetime.fromisoformat(str(last_at))
                 if last.tzinfo is None:
-                    last = last.replace(tzinfo=timezone.utc)
+                    last = last.replace(tzinfo=UTC)
                 age_minutes = round(
-                    (datetime.now(timezone.utc) - last).total_seconds() / 60.0, 1
+                    (datetime.now(UTC) - last).total_seconds() / 60.0, 1
                 )
             limit_minutes = settings.max_bar_age_minutes(timeframe)
             market = {

@@ -29,11 +29,13 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import datetime
-from typing import Any, Mapping
+from datetime import datetime, timedelta
+from typing import Any
 
 from app.config import Settings, settings
+from app.market_clock import weekly_closure
 from app.market_data.instruments import (
     SUPPORTED_SYMBOLS,
     SUPPORTED_TIMEFRAMES,
@@ -312,8 +314,6 @@ class DataGuard:
         that had missed two H1 closes still produce executable plans.
         """
 
-        from datetime import timedelta
-
         from app.market_data.instruments import timeframe_minutes
 
         last = frame["timestamp"].max()
@@ -328,10 +328,18 @@ class DataGuard:
 
         minutes = float(timeframe_minutes(timeframe))
         bar_close = last_dt + timedelta(minutes=minutes)
+        #: The market being closed is not the feed being late. Measure the age at
+        #: the weekly close instead of at the wall clock, so a Friday close still
+        #: passes on Saturday and Sunday. The session policy refuses an entry on
+        #: its own; this check only judges whether the data exists.
+        closure = weekly_closure(now)
+        reference = closure if closure is not None else now.astimezone(last_dt.tzinfo)
         age_minutes = max(
-            0.0, (now.astimezone(last_dt.tzinfo) - bar_close).total_seconds() / 60.0
+            0.0, (reference - bar_close).total_seconds() / 60.0
         )
         allowed = minutes
+        facts["market_closed"] = closure is not None
+        facts["staleness_reference"] = reference.isoformat()
         facts["bar_open_at"] = last_dt.isoformat()
         facts["bar_close_at"] = bar_close.isoformat()
         facts["bar_age_minutes"] = round(age_minutes, 2)

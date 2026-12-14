@@ -561,7 +561,7 @@ source .venv/bin/activate
 pytest
 ```
 
-380 tests. They cover indicator reference values and warm-up behaviour,
+More than 2,000 tests (2,073 collected at the last measurement). They cover indicator reference values and warm-up behaviour,
 no-look-ahead guarantees, data-quality detection, storage source-mixing
 protection and concurrent-sync safety, sizing maths, every risk-gate rule
 (daily/weekly/drawdown/streak/concentration/freshness), backtest determinism and

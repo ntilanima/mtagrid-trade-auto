@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 
@@ -16,7 +16,7 @@ from app.risk.gate import (
 from app.risk.sizing import pip_value_per_lot, quote_to_account_rate, size_position
 from app.strategies.base import TradeSignal
 
-BAR_TIME = datetime(2025, 6, 2, 10, tzinfo=timezone.utc)
+BAR_TIME = datetime(2025, 6, 2, 10, tzinfo=UTC)
 
 
 def make_config(**overrides) -> Settings:

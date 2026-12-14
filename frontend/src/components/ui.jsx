@@ -254,11 +254,77 @@ export function ErrorNote({ error, onRetry }) {
   );
 }
 
+/**
+ * Keyboard and focus behaviour shared by every covering dialog.
+ *
+ * A dialog that covers the page is modal: it must say so, take focus while it
+ * is open, keep Tab inside it, close on Escape and hand focus back. ``Drawer``
+ * already did this by hand; ``Modal`` and ``ConfirmDialog`` did not, so a
+ * keyboard user could tab into the page behind a blocking prompt.
+ */
+function useDialogFocus(open, onClose) {
+  const panelRef = useRef(null);
+  const restoreRef = useRef(null);
+
+  useEffect(() => {
+    if (!open) return undefined;
+    restoreRef.current = document.activeElement;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const panel = panelRef.current;
+    const focusable = () =>
+      panel
+        ? panel.querySelectorAll(
+            'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
+          )
+        : [];
+    const first = focusable()[0];
+    (first || panel)?.focus?.();
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') {
+        event.stopPropagation();
+        onClose?.();
+        return;
+      }
+      if (event.key !== 'Tab' || !panel) return;
+      const nodes = focusable();
+      if (!nodes.length) return;
+      const head = nodes[0];
+      const tail = nodes[nodes.length - 1];
+      if (event.shiftKey && document.activeElement === head) {
+        event.preventDefault();
+        tail.focus();
+      } else if (!event.shiftKey && document.activeElement === tail) {
+        event.preventDefault();
+        head.focus();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      document.body.style.overflow = previousOverflow;
+      if (restoreRef.current && typeof restoreRef.current.focus === 'function') {
+        restoreRef.current.focus();
+      }
+    };
+  }, [open, onClose]);
+
+  return panelRef;
+}
+
 export function ConfirmDialog({ open, title, message, confirmLabel, danger, onConfirm, onCancel }) {
+  const panelRef = useDialogFocus(open, onCancel);
   if (!open) return null;
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
-      <div className="w-full max-w-md bg-[#12151E] border border-[#262B3D] rounded-xl p-5 shadow-2xl space-y-4">
+      <div
+        ref={panelRef}
+        role="alertdialog"
+        aria-modal="true"
+        aria-label={typeof title === 'string' ? title : 'Confirm'}
+        tabIndex={-1}
+        className="w-full max-w-md bg-[#12151E] border border-[#262B3D] rounded-xl p-5 shadow-2xl space-y-4"
+      >
         <div className="flex items-start gap-3">
           <div className={`p-2 rounded-lg ${danger ? 'bg-rose-500/15 text-rose-400' : 'bg-violet-500/15 text-violet-400'}`}>
             <AlertTriangle className="w-5 h-5" />
@@ -282,10 +348,16 @@ export function ConfirmDialog({ open, title, message, confirmLabel, danger, onCo
 }
 
 export function Modal({ open, title, onClose, children, wide = false }) {
+  const panelRef = useDialogFocus(open, onClose);
   if (!open) return null;
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
       <div
+        ref={panelRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={typeof title === 'string' ? title : 'Dialog'}
+        tabIndex={-1}
         className={`w-full ${wide ? 'max-w-2xl' : 'max-w-md'} max-h-[85vh] flex flex-col bg-[#11131A] border border-[#262B3D] rounded-xl shadow-2xl overflow-hidden`}
       >
         <div className="flex items-center justify-between px-4 py-3 border-b border-[#1E2230]">

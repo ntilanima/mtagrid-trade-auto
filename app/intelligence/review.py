@@ -20,9 +20,10 @@ extends to this module.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from typing import Any, Callable, Mapping
+from datetime import UTC, datetime
+from typing import Any
 
 from app.agents.analyst import Analyst
 from app.agents.base import InMemoryAgentRunStore, PersistentAgentRunStore, run_agent
@@ -116,7 +117,7 @@ class AgentReviewer:
         #: Economic events are environment facts, not an agent's invention. Supply them
         #: when the caller did not, so SCOUT and SKEPTIC share one list.
         if "events" not in measured:
-            now = generated_at or datetime.now(timezone.utc)
+            now = generated_at or datetime.now(UTC)
             try:
                 measured["events"] = [
                     {
@@ -148,7 +149,7 @@ class AgentReviewer:
             environment=environment,
             instrument=instrument,
             timeframe=timeframe,
-            generated_at=generated_at or datetime.now(timezone.utc),
+            generated_at=generated_at or datetime.now(UTC),
             evidence=tuple(evidence),
             observations=measured,
             proposal=dict(proposal) if proposal is not None else None,

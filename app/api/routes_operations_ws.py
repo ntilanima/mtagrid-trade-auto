@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from datetime import UTC
 from typing import Any
 from urllib.parse import urlparse
 
@@ -198,7 +199,7 @@ async def _stream(websocket: WebSocket) -> None:
         while True:
             try:
                 message = await asyncio.wait_for(messages.get(), timeout=0.5)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 message = "__timeout__"
             if message is None:
                 return
@@ -289,9 +290,9 @@ async def _stream(websocket: WebSocket) -> None:
 
 
 def _now() -> str:
-    from datetime import datetime, timezone
+    from datetime import datetime
 
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 @router.websocket("/ws/operations")

@@ -9,7 +9,7 @@ module says so by only returning what the platform itself recorded.
 
 from __future__ import annotations
 
-from datetime import datetime, time, timezone
+from datetime import UTC, datetime, time
 from typing import Any
 
 from sqlalchemy import func, select
@@ -119,8 +119,8 @@ def order_counts_today(
 ) -> dict[str, Any]:
     """Counts since 00:00 UTC, by status and by account.  No money is summed."""
 
-    now = day or datetime.now(timezone.utc)
-    start = datetime.combine(now.date(), time.min, tzinfo=timezone.utc)
+    now = day or datetime.now(UTC)
+    start = datetime.combine(now.date(), time.min, tzinfo=UTC)
     db = (session_factory or SessionLocal)()
     try:
         status_rows = db.execute(

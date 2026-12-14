@@ -12,9 +12,7 @@ Two properties are asserted here, and they are deliberately different:
 from __future__ import annotations
 
 import dataclasses
-from datetime import datetime, timezone
-
-import pytest
+from datetime import UTC, datetime
 
 from app.broker.models import ExecutionMode
 from app.broker.mt5 import MT5Adapter
@@ -29,7 +27,7 @@ from app.observability.chain import (
 )
 from app.strategies.base import TradeSignal
 
-BAR_TIME = datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc)
+BAR_TIME = datetime(2026, 12, 7, 10, 0, tzinfo=UTC)
 
 
 def make_signal(bar_time: datetime | None = None) -> TradeSignal:

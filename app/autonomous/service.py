@@ -34,8 +34,8 @@ from typing import Any
 
 from app.config import Settings, settings
 from app.engines.service import EngineService
-from app.engines.supervisor import EngineSupervisor, SupervisorError
 from app.engines.state import EngineState
+from app.engines.supervisor import EngineSupervisor, SupervisorError
 
 logger = logging.getLogger(__name__)
 
@@ -266,7 +266,7 @@ class AutonomousTradingService:
                 await asyncio.wait_for(
                     self._stopped.wait(), timeout=interval
                 )
-            except (asyncio.TimeoutError, TimeoutError):
+            except TimeoutError:
                 pass
             if self._stopped.is_set():
                 break

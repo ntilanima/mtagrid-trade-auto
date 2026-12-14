@@ -199,7 +199,7 @@ class CredentialCipher:
 
     # --- construction -------------------------------------------------
     @classmethod
-    def from_settings(cls, config: Settings | None = None) -> "CredentialCipher":
+    def from_settings(cls, config: Settings | None = None) -> CredentialCipher:
         """Build the cipher from the deployment environment, or refuse."""
 
         cfg = config or settings
@@ -220,7 +220,7 @@ class CredentialCipher:
         return cls(key=key, previous=previous)
 
     @classmethod
-    def for_testing(cls) -> "CredentialCipher":
+    def for_testing(cls) -> CredentialCipher:
         """A throwaway cipher for tests, never for a deployment."""
 
         return cls(key=Fernet.generate_key())

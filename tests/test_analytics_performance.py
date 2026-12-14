@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -21,7 +21,7 @@ def _row(
     age_days: int = 0,
     client_order_id: str | None = None,
 ) -> ExecutionRecord:
-    moment = datetime.now(timezone.utc) - timedelta(days=age_days)
+    moment = datetime.now(UTC) - timedelta(days=age_days)
     row = ExecutionRecord(
         account_id=account_id,
         client_order_id=client_order_id or f"perf-{moment.timestamp()}-{profit}",

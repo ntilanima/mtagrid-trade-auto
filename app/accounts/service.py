@@ -29,8 +29,8 @@ from __future__ import annotations
 import logging
 import re
 import uuid
-from datetime import datetime, timezone
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import func, select
@@ -157,7 +157,7 @@ class EngineActive(AccountError):
 
 
 def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def mask_account_number(value: str) -> str:
@@ -1206,8 +1206,8 @@ class AccountService:
             )
         ledger_row.starting_balance = target
         ledger_row.balance = target
-        ledger_row.last_activity_at = datetime.now(timezone.utc)
-        ledger_row.updated_at = datetime.now(timezone.utc)
+        ledger_row.last_activity_at = datetime.now(UTC)
+        ledger_row.updated_at = datetime.now(UTC)
 
     @staticmethod
     def _validate_paper_capital(settings_payload: dict[str, Any]) -> None:

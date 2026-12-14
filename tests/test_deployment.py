@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import pytest
-
 from app.config import settings
 from app.deployment import preflight
 

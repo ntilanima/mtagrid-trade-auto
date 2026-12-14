@@ -15,7 +15,7 @@ from app.accounts import (
     LiveAuthorisationRefused,
 )
 from app.config import LIVE_ACKNOWLEDGEMENT_PHRASE, Settings
-from app.db.models import AccountCredential, BrokerConnection, TradingAccount
+from app.db.models import AccountCredential, TradingAccount
 
 
 def _service(**overrides) -> AccountService:

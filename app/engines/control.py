@@ -8,9 +8,9 @@ runner would be two chances to disagree, so it lives here.
 
 from __future__ import annotations
 
-from typing import Any, Mapping
-
 import logging
+from collections.abc import Mapping
+from typing import Any
 
 from app.engines.service import EngineService
 from app.engines.state import EngineState, EngineTransitionError

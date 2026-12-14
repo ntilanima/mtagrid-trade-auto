@@ -12,7 +12,7 @@ port (5035) is dropped by the proxy, which is why this transport exists.
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pandas as pd
 import pytest
@@ -98,7 +98,7 @@ class FakeClock:
 class FakeWebSocket:
     """One scripted client socket; replies are queued as JSON text frames."""
 
-    def __init__(self, server: "FakeServer") -> None:
+    def __init__(self, server: FakeServer) -> None:
         self.server = server
         self.buffer: list[str] = []
         self.closed = False
@@ -234,7 +234,7 @@ def test_transport_targets_the_json_websocket_endpoint():
 
 # --- transport behaviour ------------------------------------------------
 def test_transport_authenticates_then_requests_trendbars():
-    end = datetime(2025, 6, 1, tzinfo=timezone.utc)
+    end = datetime(2025, 6, 1, tzinfo=UTC)
     server = FakeServer([trendbar(pd.Timestamp("2025-01-06T10:00:00Z"))])
     transport = build_transport(server)
 
@@ -384,7 +384,7 @@ def test_provider_returns_labelled_real_candles_from_the_websocket_transport():
     ]
     provider = CTraderReadOnlyProvider(config(), transport=build_transport(FakeServer(bars)))
 
-    frame = provider.fetch_candles("EURUSD", "H1", limit=5, end=datetime(2025, 6, 1, tzinfo=timezone.utc))
+    frame = provider.fetch_candles("EURUSD", "H1", limit=5, end=datetime(2025, 6, 1, tzinfo=UTC))
 
     assert len(frame) == 2
     assert frame["source"].unique().tolist() == ["ctrader"]

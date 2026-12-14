@@ -23,8 +23,9 @@ import re
 import secrets
 import threading
 import uuid
-from datetime import datetime, timedelta, timezone
-from typing import Any, Mapping
+from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session, sessionmaker
@@ -77,7 +78,7 @@ class AuthError(RuntimeError):
 
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _hash_refresh(token: str) -> str:
@@ -139,7 +140,7 @@ def as_aware(value: datetime | None) -> datetime | None:
     if value is None:
         return None
     if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
+        return value.replace(tzinfo=UTC)
     return value
 
 
@@ -1186,11 +1187,24 @@ class AuthService:
             ).scalars()
             return [self._describe_device(row) for row in rows]
 
-    def revoke_device(self, device_id: str) -> dict[str, Any]:
-        """Revoke one device *and* every refresh session that belongs to it."""
+    def revoke_device(
+        self, device_id: str, *, user_id: str | None = None
+    ) -> dict[str, Any]:
+        """Revoke one device *and* every refresh session that belongs to it.
+
+        ``user_id`` is the caller's own identity.  When it is given, a device
+        that belongs to another user is reported as absent: the answer must not
+        tell an attacker that the id exists.  ``None`` is machine authority (the
+        deployment API key) and keeps its admin reach.
+        """
 
         with self._session() as session:
-            device = session.get(DeviceRegistration, device_id)
+            query = select(DeviceRegistration).where(
+                DeviceRegistration.id == device_id
+            )
+            if user_id is not None:
+                query = query.where(DeviceRegistration.user_id == user_id)
+            device = session.execute(query).scalars().first()
             if device is None:
                 raise AuthError("no such device", code="DEVICE_NOT_FOUND")
             now = _utcnow()

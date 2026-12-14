@@ -243,7 +243,7 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
         """Verify a user token.  A failure here is a refusal, never a fallback."""
 
         try:
-            from app.auth.service import AuthError, AuthService
+            from app.auth.service import AuthService
 
             return AuthService(settings).verify_access_token(token)
         except Exception as exc:  # noqa: BLE001 - any failure is a refusal
@@ -293,6 +293,12 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             self._redis_available = False
             return None
         if backend == "redis" and not redis_url:
+            #: A configuration error must not pass for a working shared limiter.
+            logger.warning(
+                "RATE_LIMIT_BACKEND=redis but RATE_LIMIT_REDIS_URL is empty; "
+                "the limiter is process-local",
+                extra={"event": "rate_limit_redis_misconfigured"},
+            )
             self._redis_available = False
             return None
         if backend == "auto" and not redis_url:
@@ -307,7 +313,16 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             self._redis = client
             self._redis_available = True
             return self._redis
-        except Exception:  # noqa: BLE001 - Redis outage must not stop the app
+        except Exception as exc:  # noqa: BLE001 - Redis outage must not stop the app
+            #: Falls back rather than stopping the app, but the fallback is weaker
+            #: (workers × budget). It is reported here and in the event log so the
+            #: degradation is visible instead of silent.
+            logger.warning(
+                "Rate limit Redis unavailable; using process-local counters "
+                "(the effective limit scales with the worker count): %s",
+                type(exc).__name__,
+                extra={"event": "rate_limit_redis_unavailable"},
+            )
             self._redis_available = False
             self._redis = None
             return None
@@ -348,7 +363,12 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                         headers={"Retry-After": str(retry_after)},
                     )
                 return await call_next(request)
-            except Exception:  # noqa: BLE001 - Redis failure falls back to local
+            except Exception as exc:  # noqa: BLE001 - Redis failure falls back to local
+                logger.warning(
+                    "Rate limit Redis call failed; process-local counters in use: %s",
+                    type(exc).__name__,
+                    extra={"event": "rate_limit_redis_failed"},
+                )
                 self._redis_available = False
                 self._redis = None
 

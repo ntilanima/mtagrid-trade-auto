@@ -8,7 +8,7 @@ pre-approval flag, and there is no execution path behind it.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 
 from app.config import Settings, settings
 from app.market_data.instruments import (

@@ -23,7 +23,7 @@ import hashlib
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from app.broker.base import BrokerAdapter
@@ -42,7 +42,6 @@ from app.broker.models import (
     OrderRequest,
     OrderResult,
     OrderSide,
-    OrderStatus,
     OrderType,
     PendingOrder,
     Position,
@@ -57,7 +56,6 @@ from app.execution.authorisation_token import (
     InMemoryConsumptionRegistry,
     verify_authorisation,
 )
-
 from app.execution.control import (
     CONTROL_STATE_UNAVAILABLE,
     GLOBAL_SCOPE,
@@ -71,8 +69,6 @@ from app.execution.events import (
     ExecutionEventStore,
     InMemoryExecutionEventStore,
 )
-from app.observability.chain import audit_chain
-
 from app.execution.state import (
     DatabaseExecutionStore,
     ExecutionStore,
@@ -81,6 +77,7 @@ from app.execution.state import (
 )
 from app.execution.tracker import PositionTracker, SyncResult
 from app.observability import metrics
+from app.observability.chain import audit_chain
 from app.observability.notifications import notify
 from app.risk.gate import RiskContext, RiskDecision, evaluate_signal
 from app.risk.sizing import pip_value_per_lot
@@ -518,7 +515,7 @@ class ExecutionEngine:
     def daily_state(self) -> dict[str, dict]:
         """Per-broker day baseline and order count, without side effects."""
 
-        today = datetime.now(timezone.utc).date()
+        today = datetime.now(UTC).date()
         result: dict[str, dict] = {}
         for name, adapter in self.adapters.items():
             if not adapter.is_connected:
@@ -1021,7 +1018,7 @@ class ExecutionEngine:
                 "reasons": list(signal.reasons or ()),
             },
         )
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         reservation = LedgerEntry(
             client_order_id=client_order_id,
             broker=adapter.name,
@@ -1336,7 +1333,7 @@ class ExecutionEngine:
             )
         self._state_for(adapter).trades += 1
         try:
-            self.control.record_trade(adapter.name, datetime.now(timezone.utc).date())
+            self.control.record_trade(adapter.name, datetime.now(UTC).date())
         except Exception as exc:
             # The cap cannot be trusted once the counter fails to persist, so
             # trading stops rather than silently exceeding MAX_DAILY_TRADES.
@@ -1392,7 +1389,7 @@ class ExecutionEngine:
                 status="rejected",
                 code=code,
                 message=message,
-                updated_at=datetime.now(timezone.utc),
+                updated_at=datetime.now(UTC),
             )
         )
         self._event(
@@ -1408,7 +1405,7 @@ class ExecutionEngine:
 
     # --- closing ------------------------------------------------------
     def _state_for(self, adapter: BrokerAdapter) -> _BrokerState:
-        today = datetime.now(timezone.utc).date()
+        today = datetime.now(UTC).date()
         state = self._state.get(adapter.name)
         if state is None or state.day != today:
             account = adapter.account_info()
@@ -1484,10 +1481,10 @@ class ExecutionEngine:
         symbol_open = sum(1 for position in positions if position.symbol == symbol)
         quote_time = quote.time
         if quote_time.tzinfo is None:  # pragma: no cover - defensive
-            quote_time = quote_time.replace(tzinfo=timezone.utc)
+            quote_time = quote_time.replace(tzinfo=UTC)
         quote_age = max(
             0.0,
-            (datetime.now(timezone.utc) - quote_time).total_seconds() / 60.0,
+            (datetime.now(UTC) - quote_time).total_seconds() / 60.0,
         )
         slippage: float | None = None
         if signal is not None:
@@ -1566,7 +1563,7 @@ class ExecutionEngine:
         if adapter is None or not adapter.is_connected:
             raise BrokerConnectionError(f"{broker} is not connected")
         rules = rules or ManagementRules()
-        moment = now or datetime.now(timezone.utc)
+        moment = now or datetime.now(UTC)
         actions: list[ManagementAction] = []
 
         for position in adapter.positions():
@@ -1793,7 +1790,7 @@ class ExecutionEngine:
                             profit=costs["profit"],
                             commission=costs["commission"],
                             swap=costs["swap"],
-                            updated_at=datetime.now(timezone.utc),
+                            updated_at=datetime.now(UTC),
                         )
                     )
                     break
@@ -1909,7 +1906,7 @@ class ExecutionEngine:
                         # A per-position figure is audit only; NULL means the
                         # broker did not report one, never zero.
                         profit=None if closed is None else closed.realised_pnl,
-                        updated_at=datetime.now(timezone.utc),
+                        updated_at=datetime.now(UTC),
                     )
                 )
                 self._event(

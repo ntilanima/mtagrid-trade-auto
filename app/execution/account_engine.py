@@ -25,12 +25,11 @@ from __future__ import annotations
 import hashlib
 import logging
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from app.broker.base import BrokerAdapter
 from app.broker.errors import BrokerConnectionError, BrokerError
-from app.observability import notifications
 from app.broker.models import (
     OrderRequest,
     OrderResult,
@@ -39,14 +38,14 @@ from app.broker.models import (
     OrderType,
 )
 from app.config import Settings, settings
-from app.execution.control import GLOBAL_SCOPE, DatabaseExecutionControl
 from app.execution.authorisation_token import (
     AuthorisationExpectation,
     InMemoryConsumptionRegistry,
     verify_authorisation,
 )
+from app.execution.control import GLOBAL_SCOPE, DatabaseExecutionControl
 from app.execution.state import DatabaseExecutionStore, LedgerEntry, entry_position_id
-
+from app.observability import notifications
 from app.risk.account_sizing import broker_pip_value, size_for_instrument
 from app.risk.exposure import compute_exposure, project_order
 from app.risk.gate import RiskContext, RiskDecision, evaluate_signal
@@ -790,7 +789,7 @@ class AccountExecutionEngine:
         if not adapter.is_connected:
             raise BrokerConnectionError(f"{adapter.name} is not connected")
         rules = rules or ManagementRules()
-        moment = now or datetime.now(timezone.utc)
+        moment = now or datetime.now(UTC)
         actions: list[ManagementAction] = []
 
         for position in adapter.positions():
@@ -925,7 +924,7 @@ class AccountExecutionEngine:
                 replace(
                     entry,
                     status="closed",
-                    updated_at=datetime.now(timezone.utc),
+                    updated_at=datetime.now(UTC),
                 )
             )
             closed.append(entry.client_order_id)

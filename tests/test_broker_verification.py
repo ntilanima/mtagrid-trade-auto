@@ -6,7 +6,6 @@ Mocked tests for MT5 and cTrader broker paths. No real broker connections.
 from __future__ import annotations
 
 import pytest
-from unittest.mock import MagicMock, patch
 
 from app.config import Settings
 
@@ -53,14 +52,16 @@ class TestAgentBoundaryPreserved:
             for name, obj in inspect.getmembers(mod):
                 if isinstance(obj, type) and hasattr(obj, "__module__"):
                     mod_path = obj.__module__
-                    for forbidden in forbidden:
-                        if mod_path == forbidden or mod_path.startswith(forbidden + "."):
+                    for forbidden_module in forbidden:
+                        if mod_path == forbidden_module or mod_path.startswith(
+                            forbidden_module + "."
+                        ):
                             pytest.fail(
                                 f"{mod_name}.{name} imports forbidden module {mod_path}"
                             )
 
     def test_agent_roles_available(self):
-        from app.agents import Scout, Analyst, Skeptic
+        from app.agents import Analyst, Scout, Skeptic
         assert Scout is not None
         assert Analyst is not None
         assert Skeptic is not None

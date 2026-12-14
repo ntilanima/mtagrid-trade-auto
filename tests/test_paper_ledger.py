@@ -16,7 +16,7 @@ starting balance keeps these tests honest.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pandas as pd
 import pytest
@@ -52,7 +52,7 @@ def _account(name: str = "Paper ledger account", **overrides) -> dict:
 def _store_candles(closes: list[float], *, start: datetime | None = None) -> None:
     """Store a run of closed bars ending "now" so settlement can see them."""
 
-    begin = start or (datetime.now(timezone.utc) - timedelta(hours=len(closes)))
+    begin = start or (datetime.now(UTC) - timedelta(hours=len(closes)))
     frame = pd.DataFrame(
         {
             "timestamp": [
@@ -128,7 +128,7 @@ def test_a_fill_records_a_position_at_the_quoted_price(clean_db):
         timeframe=TIMEFRAME,
         strategy="fake",
         risk_amount=50.0,
-        bar_time=datetime.now(timezone.utc) - timedelta(hours=1),
+        bar_time=datetime.now(UTC) - timedelta(hours=1),
         entry_price=ask,
     )
 
@@ -144,7 +144,7 @@ def test_a_fill_records_a_position_at_the_quoted_price(clean_db):
 
 def test_a_target_closes_the_trade_and_moves_the_balance(clean_db):
     account = _account("Target paper")
-    bar_time = datetime.now(timezone.utc) - timedelta(hours=3)
+    bar_time = datetime.now(UTC) - timedelta(hours=3)
     _store_candles([1.1000, 1.1000], start=bar_time)
     position = _ledger(account).open_from(
         _request(side=OrderSide.BUY, stop=1.0950, target=1.1100),
@@ -171,7 +171,7 @@ def test_a_target_closes_the_trade_and_moves_the_balance(clean_db):
 
 def test_a_stop_closes_the_trade_at_a_loss(clean_db):
     account = _account("Stop paper")
-    bar_time = datetime.now(timezone.utc) - timedelta(hours=3)
+    bar_time = datetime.now(UTC) - timedelta(hours=3)
     _store_candles([1.1000, 1.1000], start=bar_time)
     _ledger(account).open_from(
         _request(side=OrderSide.BUY, stop=1.0950, target=1.1100),
@@ -205,7 +205,7 @@ def test_a_partial_close_records_a_piece_and_leaves_the_rest_open(clean_db):
         timeframe=TIMEFRAME,
         strategy="fake",
         risk_amount=50.0,
-        bar_time=datetime.now(timezone.utc) - timedelta(hours=1),
+        bar_time=datetime.now(UTC) - timedelta(hours=1),
         entry_price=1.1000,
     )
 
@@ -231,7 +231,7 @@ def test_publishing_writes_the_ledger_money_onto_the_registry_row(clean_db):
         timeframe=TIMEFRAME,
         strategy="fake",
         risk_amount=50.0,
-        bar_time=datetime.now(timezone.utc) - timedelta(hours=1),
+        bar_time=datetime.now(UTC) - timedelta(hours=1),
         entry_price=1.1000,
     )
     ledger.publish()
@@ -252,7 +252,7 @@ def test_reset_restores_the_starting_balance(clean_db):
         timeframe=TIMEFRAME,
         strategy="fake",
         risk_amount=50.0,
-        bar_time=datetime.now(timezone.utc) - timedelta(hours=1),
+        bar_time=datetime.now(UTC) - timedelta(hours=1),
         entry_price=1.1000,
     )
     ledger.record_close(position, 1.2000, "TARGET")
@@ -273,7 +273,7 @@ def test_margin_and_free_margin_are_calculated_from_open_positions(clean_db):
         timeframe=TIMEFRAME,
         strategy="fake",
         risk_amount=50.0,
-        bar_time=datetime.now(timezone.utc) - timedelta(hours=1),
+        bar_time=datetime.now(UTC) - timedelta(hours=1),
         entry_price=1.1000,
     )
 
@@ -290,7 +290,7 @@ def test_margin_and_free_margin_are_calculated_from_open_positions(clean_db):
 
 
 def test_a_buy_limit_waits_and_then_fills_when_the_bar_trades_through_it(clean_db):
-    start = datetime.now(timezone.utc) - timedelta(hours=3)
+    start = datetime.now(UTC) - timedelta(hours=3)
     _store_candles([1.1000, 1.1000], start=start)
     account = _account("Pending paper")
     ledger = _ledger(account)

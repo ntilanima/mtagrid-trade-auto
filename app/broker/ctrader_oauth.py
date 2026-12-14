@@ -19,9 +19,10 @@ failure is reported with the provider's ``errorCode`` and description only.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Mapping
+from datetime import UTC, datetime, timedelta
+from typing import Any
 from urllib.parse import urlencode
 
 import httpx
@@ -91,7 +92,7 @@ class TokenSet:
     refresh_token: str = field(repr=False)
     token_type: str = "bearer"
     expires_in: int = ACCESS_TOKEN_LIFETIME_SECONDS
-    obtained_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    obtained_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
     def __post_init__(self) -> None:
         if not self.access_token:
@@ -105,15 +106,15 @@ class TokenSet:
     def expires_at(self) -> datetime:
         moment = self.obtained_at
         if moment.tzinfo is None:
-            moment = moment.replace(tzinfo=timezone.utc)
+            moment = moment.replace(tzinfo=UTC)
         return moment + timedelta(seconds=int(self.expires_in))
 
     def is_expired(self, *, leeway_seconds: int = 300, now: datetime | None = None) -> bool:
         """True when the token is expired (or about to be, with ``leeway``)."""
 
-        current = now or datetime.now(timezone.utc)
+        current = now or datetime.now(UTC)
         if current.tzinfo is None:
-            current = current.replace(tzinfo=timezone.utc)
+            current = current.replace(tzinfo=UTC)
         return current >= self.expires_at - timedelta(seconds=max(0, leeway_seconds))
 
     def to_credentials(self) -> dict[str, str]:
@@ -167,7 +168,7 @@ class CTraderOAuth:
         self._client_secret = _clean(client_secret, name="client_secret", limit=256)
         self.redirect_uri = (redirect_uri or "").strip()
         self._timeout = float(timeout)
-        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._clock = clock or (lambda: datetime.now(UTC))
         self._client = client
         self.requests = 0
 
@@ -184,7 +185,7 @@ class CTraderOAuth:
         return {"client_id": self.client_id, "client_secret": self._client_secret}
 
     @classmethod
-    def from_settings(cls, config=None) -> "CTraderOAuth":
+    def from_settings(cls, config=None) -> CTraderOAuth:
         from app.config import settings as deployment
 
         cfg = config or deployment

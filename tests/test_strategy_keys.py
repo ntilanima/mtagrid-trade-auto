@@ -18,7 +18,6 @@ from sqlalchemy import create_engine, text
 
 from app.db import models
 from app.db.bootstrap import LEGACY_STRATEGY_KEY, normalise_strategy_keys
-from app.db.database import Base
 from app.strategies import DEFAULT_STRATEGY
 from app.strategies.registry import registry
 

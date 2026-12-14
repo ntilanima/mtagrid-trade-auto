@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -47,7 +47,7 @@ class FakeOAuth:
             access_token="exchanged-access-token-abc",
             refresh_token="exchanged-refresh-token-abc",
             expires_in=3600,
-            obtained_at=datetime.now(timezone.utc),
+            obtained_at=datetime.now(UTC),
         )
 
     def refresh(self, refresh_token):
@@ -56,7 +56,7 @@ class FakeOAuth:
             access_token="refreshed-access-token-abc",
             refresh_token="refreshed-refresh-token-abc",
             expires_in=3600,
-            obtained_at=datetime.now(timezone.utc),
+            obtained_at=datetime.now(UTC),
         )
 
     def application_credentials(self):
@@ -142,8 +142,8 @@ def test_callback_rejects_an_unknown_state_and_a_missing_code(client, configured
 
 
 def test_manual_exchange_stores_tokens_without_returning_them(client, configured, monkeypatch):
-    from app.api import routes_ctrader_oauth
     from app.accounts import AccountService
+    from app.api import routes_ctrader_oauth
 
     monkeypatch.setattr(routes_ctrader_oauth, "CTraderOAuth", FakeOAuth)
     created = _create_account(client, name="Manual exchange")
@@ -181,8 +181,8 @@ def test_manual_exchange_stores_tokens_without_returning_them(client, configured
 
 
 def test_exchange_into_a_fresh_account_stores_the_application_identity(client, configured, monkeypatch):
-    from app.api import routes_ctrader_oauth
     from app.accounts import AccountService
+    from app.api import routes_ctrader_oauth
 
     monkeypatch.setattr(routes_ctrader_oauth, "CTraderOAuth", FakeOAuth)
     created = _create_account(client, name="Fresh exchange")
@@ -239,7 +239,7 @@ def test_refresh_replaces_the_pair_and_keeps_the_secret(client, configured, monk
             "access_token": "old-access-token",
             "refresh_token": "old-refresh-token",
             "account_id": "998877",
-            "expires_at": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+            "expires_at": (datetime.now(UTC) + timedelta(days=1)).isoformat(),
         },
     )
 

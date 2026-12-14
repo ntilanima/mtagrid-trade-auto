@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from fastapi import FastAPI, Request
@@ -18,34 +18,34 @@ from app.api import (
     routes_auth,
     routes_autonomous,
     routes_autotrader,
+    routes_command_centre,
     routes_config_registry,
     routes_connections,
-    routes_command_centre,
     routes_ctrader,
     routes_ctrader_oauth,
     routes_deployment,
     routes_engines,
     routes_live,
     routes_live_ws,
-    routes_risk,
     routes_market,
-    routes_quotes,
     routes_mt5,
     routes_operations,
     routes_operations_ws,
     routes_paper,
+    routes_quotes,
     routes_research,
-    routes_strategies,
+    routes_risk,
     routes_settings,
+    routes_strategies,
     routes_system,
     routes_telegram,
 )
 from app.api.middleware import SafetyMiddleware
+from app.autonomous.service import autonomous_service
 from app.config import settings
 from app.db.bootstrap import prepare_database
-from app.db.database import SessionLocal, engine
+from app.db.database import engine
 from app.market_data.service import MarketDataService
-from app.autonomous.service import autonomous_service
 from app.observability import configure_logging, metrics
 from app.observability.notifications import notify
 from app.safety import validate_safety
@@ -216,11 +216,10 @@ def create_app() -> FastAPI:
         # The autotrade loop is off unless explicitly enabled, and it re-checks
         # readiness every tick: enabling it never bypasses the kill switch, the
         # opt-in or the risk gate.
-        from app.execution.scheduler import scheduler as autotrade_scheduler
-
         # M4: recover engines left running by a previous process.  They are
         # marked stopped -- a restart never silently re-arms trading.
         from app.engines.supervisor import supervisor as engine_supervisor
+        from app.execution.scheduler import scheduler as autotrade_scheduler
 
         #: The autonomous service owns the decision to re-arm an enabled account
         #: after recovery.  Bind it to this process's supervisor.
@@ -353,13 +352,13 @@ def create_app() -> FastAPI:
     def liveness() -> dict:
         """Liveness probe: the process is running and can answer."""
 
-        return {"status": "ok", "time": datetime.now(timezone.utc).isoformat()}
+        return {"status": "ok", "time": datetime.now(UTC).isoformat()}
 
     @application.get("/healthz", tags=["system"], include_in_schema=False)
     def liveness_alias() -> dict:
         """Alias used by container orchestrators; same body as /livez."""
 
-        return {"status": "ok", "time": datetime.now(timezone.utc).isoformat()}
+        return {"status": "ok", "time": datetime.now(UTC).isoformat()}
 
     @application.get("/health", tags=["system"])
     def health(request: Request) -> dict:
@@ -396,14 +395,16 @@ def create_app() -> FastAPI:
             "version": settings.app_version,
             "mode": settings.trading_mode,
             "environment": settings.app_env,
-            "live_trading_enabled": False,
-            "execution_enabled": False,
+            #: Report what the deployment actually holds. These were literals, so
+            #: a live deployment's probe contradicted /api/status and the log.
+            "live_trading_enabled": bool(safety["live_trading_enabled"]),
+            "execution_enabled": bool(safety["execution_enabled"]),
             "database": database_status,
             "provider": provider,
             "safety": safety,
             "auth_required": settings.auth_required,
             "metrics": metrics.snapshot()["counters"],
-            "checked_at": datetime.now(timezone.utc).isoformat(),
+            "checked_at": datetime.now(UTC).isoformat(),
         }
 
     @application.get("/api", tags=["system"])
@@ -443,7 +444,11 @@ def create_app() -> FastAPI:
                 "/api/config/sections",
                 "/api/config/{scope_type}/{scope_id}/{section}",
             ],
-            "execution": "NONE (research/paper only)",
+            "execution": (
+                "AVAILABLE (gated)"
+                if safety["order_placement_available"]
+                else "NONE (research/paper only)"
+            ),
             "auth_required": settings.auth_required,
         }
 

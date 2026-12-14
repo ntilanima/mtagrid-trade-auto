@@ -16,7 +16,6 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request
 
 from app.autonomous.service import autonomous_service
-from app.engines.service import EngineService
 from app.engines.state import EngineStateError
 
 logger = logging.getLogger(__name__)

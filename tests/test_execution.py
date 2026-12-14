@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 from pydantic import ValidationError
@@ -27,8 +27,6 @@ from app.broker.models import (
     OrderResult,
     OrderSide,
     OrderStatus,
-    OrderType,
-    RoutingMode,
 )
 from app.broker.mt5 import MT5Adapter, SimulatedMT5Backend
 from app.config import LIVE_ACKNOWLEDGEMENT_PHRASE, Settings
@@ -44,7 +42,7 @@ from app.execution.state import (
 from app.safety import validate_safety
 from app.strategies.base import TradeSignal
 
-BAR_TIME = datetime(2025, 6, 2, 10, tzinfo=timezone.utc)
+BAR_TIME = datetime(2025, 6, 2, 10, tzinfo=UTC)
 
 
 @pytest.fixture(autouse=True)
@@ -661,8 +659,8 @@ def test_the_database_ledger_refuses_a_duplicate_reservation():
         broker="mt5",
         symbol="EURUSD",
         signal_id="sig",
-        created_at=datetime.now(timezone.utc),
-        updated_at=datetime.now(timezone.utc),
+        created_at=datetime.now(UTC),
+        updated_at=datetime.now(UTC),
     )
     assert DatabaseExecutionStore(factory).reserve(entry) is True
     # A second store instance is a new process after a restart.
@@ -691,7 +689,7 @@ def test_the_database_ledger_persists_the_sized_volume_and_bracket():
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     store = DatabaseExecutionStore(factory)
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     reserved = LedgerEntry(
         client_order_id="sg-sized",
         broker="ctrader",
@@ -797,7 +795,7 @@ def test_an_expired_signal_is_refused_before_any_reservation():
     engine = make_engine()
     expired = replace(
         make_signal(),
-        expires_at=datetime(2020, 1, 1, tzinfo=timezone.utc),
+        expires_at=datetime(2020, 1, 1, tzinfo=UTC),
     )
 
     report = engine.submit(expired)
@@ -812,14 +810,14 @@ def test_reconcile_closes_a_phantom_ledger_row_absent_from_the_broker(clean_db):
     """The measured incident: rows 21/23 stayed ``submitted`` after the broker
     position was gone, so every scheduler tick reported a mismatch."""
 
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     from app.execution.state import LedgerEntry
     from app.execution.tracker import PositionTracker
 
     engine = make_engine()
     engine.tracker = PositionTracker()
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     engine.store.reserve(
         LedgerEntry(
             client_order_id="sg-phantom",

@@ -200,6 +200,59 @@ def test_device_listing_and_revocation_over_http(client, auth_enabled, clean_db)
     assert client.get("/api/status", headers=headers).status_code == 401
 
 
+def test_a_user_cannot_revoke_another_users_device(client, auth_enabled, clean_db):
+    """Ownership is checked: a guessed id is reported as absent, not revoked."""
+
+    _make_user(email="owner@example.com")
+    owner_tokens = _login(
+        client, email="owner@example.com", device_fingerprint="owner-tab"
+    )
+    owner_devices = client.get(
+        "/api/auth/devices", headers=_bearer(owner_tokens["access_token"])
+    ).json()["devices"]
+
+    _make_user(email="other@example.com")
+    other_tokens = _login(
+        client, email="other@example.com", device_fingerprint="other-tab"
+    )
+    response = client.delete(
+        f"/api/auth/devices/{owner_devices[0]['id']}",
+        headers=_bearer(other_tokens["access_token"]),
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"]["code"] == "DEVICE_NOT_FOUND"
+    # The owner's session is untouched.
+    assert (
+        client.get("/api/status", headers=_bearer(owner_tokens["access_token"])).status_code
+        == 200
+    )
+
+
+def test_a_refused_login_is_reported_to_the_notifier(
+    client, auth_enabled, clean_db, monkeypatch
+):
+    """A password spray must reach the operator, not vanish into an AttributeError."""
+
+    from app.observability import notifications
+
+    calls: list[tuple] = []
+    monkeypatch.setattr(
+        notifications, "notify_async", lambda *args, **kwargs: calls.append((args, kwargs))
+    )
+    _make_user()
+
+    response = client.post(
+        "/api/auth/login",
+        json={"email": "ops@example.com", "password": "wrong-password-value"},
+    )
+
+    assert response.status_code == 401
+    assert calls, "a refused login must notify"
+    assert calls[0][0][0] == "auth_login_failed"
+    assert calls[0][1]["email"] == "ops@example.com"
+
+
 def test_logout_over_http_ends_the_session(client, auth_enabled, clean_db):
     _make_user()
     tokens = _login(client)

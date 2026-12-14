@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from app.config import Settings
 from app.market_data.quality import quality_report
@@ -11,7 +11,7 @@ from app.paper.service import PaperTradingService
 from app.risk.gate import RiskContext, evaluate_signal
 from app.strategies.base import TradeSignal
 
-BAR_TIME = datetime(2025, 6, 2, 10, tzinfo=timezone.utc)
+BAR_TIME = datetime(2025, 6, 2, 10, tzinfo=UTC)
 
 
 def make_config(**overrides) -> Settings:

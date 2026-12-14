@@ -17,14 +17,14 @@ from __future__ import annotations
 import logging
 import os
 import socket
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.db.database import SessionLocal
 from app.config import settings
+from app.db.database import SessionLocal
 from app.db.models import TradingAccount, TradingEngineRecord
 from app.engines.state import (
     ALLOWED_TRANSITIONS,
@@ -46,7 +46,7 @@ def default_owner() -> str:
 
 
 def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _iso(value: datetime | None) -> str | None:

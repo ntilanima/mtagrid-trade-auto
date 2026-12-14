@@ -19,7 +19,7 @@ from __future__ import annotations
 import logging
 import uuid
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 import pandas as pd
@@ -72,7 +72,7 @@ class LedgerError(RuntimeError):
 
 
 def _utc(value: datetime) -> datetime:
-    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    return value if value.tzinfo else value.replace(tzinfo=UTC)
 
 
 class PaperLedger:
@@ -421,8 +421,8 @@ class PaperLedger:
             #: settler reads as absent rather than as a price to hit.
             target_price=round(float(request.target_price or 0.0), 6),
             risk_amount=float(risk_amount or 0.0),
-            bar_time=_utc(bar_time) if bar_time else datetime.now(timezone.utc),
-            opened_at=datetime.now(timezone.utc),
+            bar_time=_utc(bar_time) if bar_time else datetime.now(UTC),
+            opened_at=datetime.now(UTC),
             status="OPEN",
             label=PAPER_LABEL,
             commission=commission,
@@ -431,7 +431,7 @@ class PaperLedger:
         )
         position.margin_used = self.position_margin(position)
         self.session.add(position)
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         row.last_activity_at = now
         row.updated_at = now
         self.session.commit()
@@ -510,7 +510,7 @@ class PaperLedger:
                 float(self.config.backtest_commission_per_lot) * initial * 2.0
             )
         commission = total_commission * (close_lots / initial)
-        closed_at_value = _utc(closed_at) if closed_at else datetime.now(timezone.utc)
+        closed_at_value = _utc(closed_at) if closed_at else datetime.now(UTC)
         held_days = max(
             0.0,
             (closed_at_value - _utc(position.opened_at)).total_seconds() / 86_400.0,
@@ -581,8 +581,8 @@ class PaperLedger:
                 swap=swap,
                 initiated_by=initiated_by,
             )
-            row.updated_at = datetime.now(timezone.utc)
-            row.last_activity_at = datetime.now(timezone.utc)
+            row.updated_at = datetime.now(UTC)
+            row.last_activity_at = datetime.now(UTC)
             self.session.commit()
         except Exception:
             #: The claim and the ledger entry are one transaction: a failure must
@@ -734,7 +734,7 @@ class PaperLedger:
 
         minutes = max(1, timeframe_minutes(position.timeframe))
         elapsed = (
-            datetime.now(timezone.utc) - _utc(position.bar_time)
+            datetime.now(UTC) - _utc(position.bar_time)
         ).total_seconds() / 60.0
         count = max(2, int(elapsed // minutes) + 2)
         frame = load_candles(
@@ -798,7 +798,7 @@ class PaperLedger:
             target_price=round(float(request.target_price or 0.0), 6),
             risk_amount=float(risk_amount or 0.0),
             status="PENDING",
-            created_at=_utc(bar_time) if bar_time else datetime.now(timezone.utc),
+            created_at=_utc(bar_time) if bar_time else datetime.now(UTC),
             label=PAPER_LABEL,
         )
         self.session.add(order)
@@ -859,7 +859,7 @@ class PaperLedger:
         for order in self.pending_orders():
             start = _utc(order.created_at)
             minutes = max(1, timeframe_minutes(order.timeframe))
-            elapsed = (datetime.now(timezone.utc) - start).total_seconds() / 60.0
+            elapsed = (datetime.now(UTC) - start).total_seconds() / 60.0
             count = max(2, int(elapsed // minutes) + 2)
             frame = load_candles(
                 self.session, order.symbol, order.timeframe, limit=count
@@ -1100,7 +1100,7 @@ class PaperLedger:
         positions = self.positions()
         floating = self.floating_pnl()
         used = self.used_margin()
-        today = datetime.now(timezone.utc).replace(
+        today = datetime.now(UTC).replace(
             hour=0, minute=0, second=0, microsecond=0
         )
         trades = self.trades(limit=10_000)
@@ -1174,7 +1174,7 @@ class PaperLedger:
         account.last_balance = round(float(row.balance), 2)
         account.last_equity = self.equity()
         account.last_margin_used = self.used_margin()
-        account.last_snapshot_at = datetime.now(timezone.utc)
+        account.last_snapshot_at = datetime.now(UTC)
         account.last_snapshot_note = (
             f"{PAPER_LABEL} ledger: {len(self.positions())} open simulated "
             "position(s); no broker was contacted; equity includes floating P&L"
@@ -1246,8 +1246,8 @@ class PaperLedger:
             delete(PaperPosition).where(PaperPosition.account_id == row.id)
         )
         row.balance = target
-        row.updated_at = datetime.now(timezone.utc)
-        row.last_activity_at = datetime.now(timezone.utc)
+        row.updated_at = datetime.now(UTC)
+        row.last_activity_at = datetime.now(UTC)
         self.session.commit()
         return {
             "account_id": self.trading_account_id,

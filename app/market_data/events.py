@@ -28,9 +28,10 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Iterable
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
 __all__ = [
     "EconomicEvent",
@@ -57,7 +58,7 @@ STATUS_ERROR = "error"
 
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _as_float(value: Any) -> float | None:
@@ -73,20 +74,20 @@ def _parse_moment(value: Any) -> datetime | None:
     """Parse FMP's ``YYYY-MM-DD HH:MM:SS`` (UTC) or an ISO timestamp."""
 
     if isinstance(value, datetime):
-        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        return value if value.tzinfo else value.replace(tzinfo=UTC)
     text = str(value or "").strip()
     if not text:
         return None
     for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
         try:
-            return datetime.strptime(text, fmt).replace(tzinfo=timezone.utc)
+            return datetime.strptime(text, fmt).replace(tzinfo=UTC)
         except ValueError:
             continue
     try:
         parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
     except ValueError:
         return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
 def _event_id(*parts: Any) -> str:
@@ -301,8 +302,8 @@ class FmpEconomicCalendarProvider(EconomicEventsProvider):
         self, start: datetime | None, end: datetime | None
     ) -> None:
         moment = self._clock()
-        window_start = (start or moment).astimezone(timezone.utc)
-        window_end = (end or (window_start + timedelta(days=1))).astimezone(timezone.utc)
+        window_start = (start or moment).astimezone(UTC)
+        window_end = (end or (window_start + timedelta(days=1))).astimezone(UTC)
         if window_end <= window_start:
             window_end = window_start + timedelta(days=1)
 

@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import datetime, timezone
-
-import pytest
+from datetime import UTC, datetime
 
 from app.broker.base import BrokerAdapter
 from app.broker.errors import BrokerRejected
@@ -56,7 +54,7 @@ def signal(*, bar: datetime | None = None, direction: str = "BUY") -> TradeSigna
         symbol="EURUSD",
         timeframe="H1",
         direction=direction,
-        bar_time=bar or datetime(2026, 1, 5, 10, tzinfo=timezone.utc),
+        bar_time=bar or datetime(2026, 1, 5, 10, tzinfo=UTC),
         entry_price=entry,
         stop_price=stop,
         target_price=target,

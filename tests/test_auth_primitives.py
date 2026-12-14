@@ -18,8 +18,8 @@ from app.auth import (
     needs_rehash,
     verify_password,
 )
-from app.auth.service import AuthError, AuthService
-from app.config import Settings, settings
+from app.auth.service import AuthService
+from app.config import settings
 
 PASSWORD = "a-long-enough-password"
 SECRET = "k" * 48

@@ -14,10 +14,9 @@ properties that matter most:
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import httpx
-import pytest
 
 from app.agents import Discovery, Scout
 from app.agents.base import run_agent
@@ -30,7 +29,7 @@ from app.market_data.events import (
     build_events_provider,
 )
 
-CLOCK = datetime(2026, 1, 5, 10, 0, tzinfo=timezone.utc)
+CLOCK = datetime(2026, 1, 5, 10, 0, tzinfo=UTC)
 API_KEY = "fmp-test-key-do-not-leak"
 
 FIXTURE = [
@@ -117,7 +116,7 @@ def test_a_real_feed_is_parsed_and_labelled():
     assert event.currency == "USD"
     assert event.impact == "high"
     assert event.source == "fmp"
-    assert event.scheduled_at == datetime(2026, 1, 5, 14, 30, tzinfo=timezone.utc)
+    assert event.scheduled_at == datetime(2026, 1, 5, 14, 30, tzinfo=UTC)
     assert event.previous == 150000.0
     assert event.forecast == 180000.0
     assert event.actual is None
@@ -209,7 +208,7 @@ def test_the_factory_honours_synthetic_and_none():
         Settings(_env_file=None, economic_events_provider="synthetic")
     )
     assert synthetic.name == "synthetic"
-    assert synthetic.high_impact_within(hours=72, now=datetime.now(timezone.utc))
+    assert synthetic.high_impact_within(hours=72, now=datetime.now(UTC))
 
     none = build_events_provider(
         Settings(_env_file=None, economic_events_provider="none")

@@ -7,7 +7,7 @@ The scanner logic is pinned in ``test_market_universe``; here we pin that the
 from __future__ import annotations
 
 from test_engine_worker import FakeStrategy, _engine, settings
-from test_market_universe import _now, Source
+from test_market_universe import Source
 
 from app.engines.service import EngineService
 from app.engines.worker import EngineWorker

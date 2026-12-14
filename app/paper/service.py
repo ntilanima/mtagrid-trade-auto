@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pandas as pd
 from sqlalchemy import delete, func, select
@@ -18,15 +18,15 @@ from sqlalchemy.orm import Session
 
 from app.backtest.engine import _exit_for_bar
 from app.config import Settings, settings
-from app.db.models import PaperAccount, PaperPosition, PaperTrade, PaperTransaction, SignalRecord
+from app.db.models import PaperAccount, PaperPosition, PaperTrade, PaperTransaction
 from app.market_data.base import MarketDataProvider
 from app.market_data.instruments import get_instrument, normalise_symbol, normalise_timeframe
 from app.market_data.service import MarketDataService
+from app.observability import metrics
+from app.observability.notifications import notify
 from app.paper.transactions import accounting_totals, money, new_transaction
 from app.risk.gate import RiskContext, evaluate_signal
 from app.risk.sizing import quote_to_account_rate
-from app.observability import metrics
-from app.observability.notifications import notify
 from app.services.analysis import persist_signal
 from app.strategies.factory import build_strategy
 
@@ -37,7 +37,7 @@ SIMULATION_NOTE = "Simulated fill. No broker order was created and no real money
 
 
 def _utc(value: datetime) -> datetime:
-    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    return value if value.tzinfo else value.replace(tzinfo=UTC)
 
 
 class PaperTradingService:
@@ -190,7 +190,7 @@ class PaperTradingService:
         bar_age_minutes: float | None = None,
         data_gap_count: int | None = None,
     ) -> RiskContext:
-        start_of_day = datetime.now(timezone.utc).replace(
+        start_of_day = datetime.now(UTC).replace(
             hour=0, minute=0, second=0, microsecond=0
         )
         day_pnl = self.session.execute(
@@ -255,7 +255,7 @@ class PaperTradingService:
         cannot reset them: the trades are the record.
         """
 
-        start_of_week = datetime.now(timezone.utc).replace(
+        start_of_week = datetime.now(UTC).replace(
             hour=0, minute=0, second=0, microsecond=0
         )
         start_of_week -= timedelta(days=start_of_week.weekday())
@@ -401,8 +401,8 @@ class PaperTradingService:
                 )
             )
         account.balance = resulting
-        account.updated_at = datetime.now(timezone.utc)
-        account.last_activity_at = datetime.now(timezone.utc)
+        account.updated_at = datetime.now(UTC)
+        account.last_activity_at = datetime.now(UTC)
         return trade
 
     def _manage_positions(
@@ -570,7 +570,7 @@ class PaperTradingService:
                     # including spread and commission, not the unused budget.
                     risk_amount=float(decision.sizing.planned_loss),
                     bar_time=signal.bar_time,
-                    opened_at=datetime.now(timezone.utc),
+                    opened_at=datetime.now(UTC),
                     status="OPEN",
                     label=PAPER,
                 )
@@ -761,7 +761,7 @@ class PaperTradingService:
         if not equity_curve:
             equity_curve = [
                 {
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "timestamp": datetime.now(UTC).isoformat(),
                     "equity": round(float(account.balance), 2),
                 }
             ]
@@ -809,8 +809,8 @@ class PaperTradingService:
             delete(PaperPosition).where(PaperPosition.account_id == account.id)
         )
         account.balance = target
-        account.updated_at = datetime.now(timezone.utc)
-        account.last_activity_at = datetime.now(timezone.utc)
+        account.updated_at = datetime.now(UTC)
+        account.last_activity_at = datetime.now(UTC)
         self.session.commit()
         logger.info("Paper account reset", extra={"event": "paper_reset"})
         return self.account_summary(account)

@@ -8,7 +8,7 @@ the anti-leakage properties walk-forward exists to provide still hold.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 
@@ -38,7 +38,7 @@ def _narrow_grid(name: str) -> dict[str, list]:
 @pytest.fixture(scope="module")
 def candles():
     return generate_synthetic_candles(
-        "EURUSD", "H1", limit=2600, end=datetime(2025, 6, 1, tzinfo=timezone.utc)
+        "EURUSD", "H1", limit=2600, end=datetime(2025, 6, 1, tzinfo=UTC)
     )
 
 
@@ -52,7 +52,7 @@ def test_an_unregistered_strategy_is_refused():
     with pytest.raises(SweepError):
         run_walk_forward(
             generate_synthetic_candles(
-                "EURUSD", "H1", limit=600, end=datetime(2025, 6, 1, tzinfo=timezone.utc)
+                "EURUSD", "H1", limit=600, end=datetime(2025, 6, 1, tzinfo=UTC)
             ),
             strategy_name="not_a_strategy",
         )
@@ -124,8 +124,6 @@ def test_a_parameter_sweep_runs_for_each_strategy(candles, strategy_name):
 
 @pytest.mark.parametrize("strategy_name", ["ema_trend_rsi_adx", "ema_cross"])
 def test_walk_forward_runs_for_each_strategy(candles, strategy_name):
-    spec = registry.get(strategy_name)
-
     report = run_walk_forward(
         candles,
         grid=_narrow_grid(strategy_name),
@@ -150,7 +148,7 @@ def test_test_windows_never_overlap_and_never_precede_their_training(candles):
     for window in windows:
         assert window.train_end <= window.test_start
         assert window.test_bars >= 20
-    for previous, following in zip(windows, windows[1:]):
+    for previous, following in zip(windows, windows[1:], strict=False):
         assert previous.test_end <= following.test_start, "test windows overlap"
 
 

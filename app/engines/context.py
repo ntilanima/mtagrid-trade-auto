@@ -9,7 +9,7 @@ filled with a comfortable zero.
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from app.broker.base import BrokerAdapter
@@ -123,7 +123,7 @@ def build_context(
     if history_available:
         closed = [record for record in history_31 or [] if getattr(record, "closed", False)]
         closed.sort(
-            key=lambda record: record.closed_at or datetime.min.replace(tzinfo=timezone.utc),
+            key=lambda record: record.closed_at or datetime.min.replace(tzinfo=UTC),
             reverse=True,
         )
         streak = 0

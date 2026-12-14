@@ -9,9 +9,11 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pandas as pd
+
+from app.market_clock import effective_now
 
 
 @dataclass(frozen=True)
@@ -41,14 +43,19 @@ class TradeSignal:
     expires_at: datetime | None = None
 
     def expired(self, now: datetime | None = None) -> bool:
-        """Whether this plan is past its validity window."""
+        """Whether this plan is past its validity window.
+
+        Measured on market time: during the weekly FX closure no bar closes, so
+        a plan built on the last bar has not aged. Otherwise a Friday close would
+        be refused as expired for the whole weekend.
+        """
 
         if self.expires_at is None:
             return False
-        moment = now or datetime.now(timezone.utc)
+        moment = effective_now(now or datetime.now(UTC))
         expires = self.expires_at
         if expires.tzinfo is None:
-            expires = expires.replace(tzinfo=timezone.utc)
+            expires = expires.replace(tzinfo=UTC)
         return moment >= expires
 
     @property

@@ -5,7 +5,7 @@
  * prompt live here. No page can act on the broker unless the server says the
  * control is enabled, and the shell re-reads that verdict every 15 seconds.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertOctagon,
@@ -44,7 +44,7 @@ import LoginDialog from './components/LoginDialog.jsx';
 import LockScreen from './components/LockScreen.jsx';
 import SafetyPanel from './components/SafetyPanel.jsx';
 import CommandPalette from './components/CommandPalette.jsx';
-import { Badge, Button, Card, Modal, inputClass } from './components/ui.jsx';
+import { Badge, Button, Card, Loading, Modal, inputClass } from './components/ui.jsx';
 import {
   api,
   clearTokens,
@@ -61,30 +61,33 @@ import { routingLabel } from './lib/brokers.js';
 import { useApi, useLocalState } from './lib/hooks.js';
 import { logEvent } from './lib/sessionLog.js';
 
-import CommandCentre from './pages/CommandCentre.jsx';
-import LiveTradingRoom from './pages/LiveTradingRoom.jsx';
-import Engines from './pages/Engines.jsx';
-import Overview from './pages/Overview.jsx';
-import Intelligence from './pages/Intelligence.jsx';
-import LiveMarket from './pages/LiveMarket.jsx';
-import Signals from './pages/Signals.jsx';
-import Strategies from './pages/Strategies.jsx';
-import Automation from './pages/Automation.jsx';
-import ExecutionCentre from './pages/ExecutionCentre.jsx';
-import Terminal from './pages/Terminal.jsx';
-import Brokers from './pages/Brokers.jsx';
-import Accounts from './pages/Accounts.jsx';
-import Risk from './pages/Risk.jsx';
-import Backtesting from './pages/Backtesting.jsx';
-import Analytics from './pages/Analytics.jsx';
-import CalendarPage from './pages/CalendarPage.jsx';
-import Notifications from './pages/Notifications.jsx';
-import Logs from './pages/Logs.jsx';
-import Settings from './pages/Settings.jsx';
-import IntelligenceDesk from './pages/IntelligenceDesk.jsx';
-import TradingPipeline from './pages/TradingPipeline.jsx';
-import SystemHealth from './pages/SystemHealth.jsx';
-import FailureRecovery from './pages/FailureRecovery.jsx';
+//: Pages load on demand. One 1.3 MB bundle meant every phone downloaded all 24
+//: screens, Recharts included, before the lock screen could answer. Each page is
+//: now its own chunk; a syntax or import error in one page fails only that page.
+const CommandCentre = lazy(() => import('./pages/CommandCentre.jsx'));
+const LiveTradingRoom = lazy(() => import('./pages/LiveTradingRoom.jsx'));
+const Engines = lazy(() => import('./pages/Engines.jsx'));
+const Overview = lazy(() => import('./pages/Overview.jsx'));
+const Intelligence = lazy(() => import('./pages/Intelligence.jsx'));
+const LiveMarket = lazy(() => import('./pages/LiveMarket.jsx'));
+const Signals = lazy(() => import('./pages/Signals.jsx'));
+const Strategies = lazy(() => import('./pages/Strategies.jsx'));
+const Automation = lazy(() => import('./pages/Automation.jsx'));
+const ExecutionCentre = lazy(() => import('./pages/ExecutionCentre.jsx'));
+const Terminal = lazy(() => import('./pages/Terminal.jsx'));
+const Brokers = lazy(() => import('./pages/Brokers.jsx'));
+const Accounts = lazy(() => import('./pages/Accounts.jsx'));
+const Risk = lazy(() => import('./pages/Risk.jsx'));
+const Backtesting = lazy(() => import('./pages/Backtesting.jsx'));
+const Analytics = lazy(() => import('./pages/Analytics.jsx'));
+const CalendarPage = lazy(() => import('./pages/CalendarPage.jsx'));
+const Notifications = lazy(() => import('./pages/Notifications.jsx'));
+const Logs = lazy(() => import('./pages/Logs.jsx'));
+const Settings = lazy(() => import('./pages/Settings.jsx'));
+const IntelligenceDesk = lazy(() => import('./pages/IntelligenceDesk.jsx'));
+const TradingPipeline = lazy(() => import('./pages/TradingPipeline.jsx'));
+const SystemHealth = lazy(() => import('./pages/SystemHealth.jsx'));
+const FailureRecovery = lazy(() => import('./pages/FailureRecovery.jsx'));
 
 const AUTOMATION_CHIP = {
   ready: { label: 'AUTOMATION READY', variant: 'success' },
@@ -924,7 +927,9 @@ ${accountsSummary(automation)}`}
             loading={status.loading}
             onRefresh={status.refresh}
           />
-          {renderPage()}
+          <Suspense fallback={<Loading label="Loading this page…" />}>
+            {renderPage()}
+          </Suspense>
           <footer className="pt-4 border-t border-[#181C28] flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] text-muted">
             <span>
               MtaaGrid Auto · every figure is served by the API; live money needs the ten-condition conjunction and a

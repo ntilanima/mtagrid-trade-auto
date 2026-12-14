@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
@@ -92,7 +92,7 @@ def test_policies_can_be_set_cleared_and_listed(clean_db):
 def test_history_is_ordered_newest_first_and_bounded(clean_db):
     service = AccountDailyStateService()
     # ``history`` is a rolling window from today, so seed days relative to it.
-    today = datetime.now(timezone.utc).date()
+    today = datetime.now(UTC).date()
     days = [today - timedelta(days=offset) for offset in range(3)]
     for day in days:
         service.observe(ACCOUNT, balance=10_000.0, equity=10_000.0, day=day)

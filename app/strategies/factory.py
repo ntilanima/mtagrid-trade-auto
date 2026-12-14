@@ -10,7 +10,8 @@ fallback to the default: a typo in a configuration must be visible.
 
 from __future__ import annotations
 
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 from app.strategies.base import Strategy
 from app.strategies.builtins import register_builtins

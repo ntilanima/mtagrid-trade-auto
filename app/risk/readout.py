@@ -9,7 +9,8 @@ order, and nothing is invented: without a reconciled baseline the readout says
 
 from __future__ import annotations
 
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 __all__ = ["broker_risk", "panel_risk"]
 

@@ -47,7 +47,7 @@ def candles(limit: int = 1200) -> pd.DataFrame:
     """
 
     return generate_synthetic_candles(
-        "EURUSD", "H1", limit=limit, end=dt.datetime(2025, 6, 1, tzinfo=dt.timezone.utc)
+        "EURUSD", "H1", limit=limit, end=dt.datetime(2025, 6, 1, tzinfo=dt.UTC)
     )
 
 
@@ -255,7 +255,6 @@ def test_hybrid_regime_trending_branch_requires_a_fresh_reclaim():
         if signal is None or not signal.reasons[0].startswith("trending"):
             continue
         close = float(prepared["close"].iloc[index])
-        fast = float(prepared["ema20"].iloc[index])
         prior_close = float(prepared["close"].iloc[index - 1])
         prior_fast = float(prepared["ema20"].iloc[index - 1])
         if signal.direction == "BUY":

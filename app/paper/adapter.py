@@ -25,10 +25,10 @@ paper engine that records a signal and stops — is what this replaces.
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from datetime import datetime, timezone
-from typing import Any, Iterator
+from datetime import UTC, datetime
+from typing import Any
 
 from sqlalchemy.orm import Session
 
@@ -518,13 +518,13 @@ class PaperExecutionAdapter(BrokerAdapter):
         invented its parts would be worse than one that says "unknown".
         """
 
-        cutoff = datetime.now(timezone.utc).timestamp() - max(1, int(days)) * 86_400
+        cutoff = datetime.now(UTC).timestamp() - max(1, int(days)) * 86_400
         records: list[TradeRecord] = []
         with self._ledger() as ledger:
             for trade in ledger.trades(limit=1000):
                 closed_at = trade.closed_at
                 if closed_at is not None and closed_at.tzinfo is None:
-                    closed_at = closed_at.replace(tzinfo=timezone.utc)
+                    closed_at = closed_at.replace(tzinfo=UTC)
                 if closed_at is not None and closed_at.timestamp() < cutoff:
                     continue
                 records.append(

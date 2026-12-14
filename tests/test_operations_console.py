@@ -29,8 +29,12 @@ def test_all_four_pages_are_in_navigation():
 
 
 def test_the_pages_are_imported_and_not_duplicated():
+    #: Pages load on demand (React.lazy), so the import is an expression rather
+    #: than a static statement. Either form must appear exactly once.
     for component in PAGES.values():
-        assert APP.count(f"import {component} from './pages/{component}.jsx';") == 1
+        static = f"import {component} from './pages/{component}.jsx';"
+        dynamic = f"const {component} = lazy(() => import('./pages/{component}.jsx'));"
+        assert APP.count(static) + APP.count(dynamic) == 1, component
 
 
 def test_the_api_client_exposes_the_operations_read_models():

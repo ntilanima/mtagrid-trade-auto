@@ -26,9 +26,10 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from typing import Any, Callable, Mapping
+from datetime import UTC, datetime
+from typing import Any
 
 from app.config import Settings, settings
 
@@ -112,7 +113,7 @@ class MT5EnvironmentRefused(MT5ConnectionError):
 
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _as_bool(value: Any) -> bool | None:

@@ -16,7 +16,7 @@ Design invariants (enforced by the package, not convention):
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from app.agents.contracts import AgentContext, Discovery, EvidenceRef
@@ -114,7 +114,7 @@ class Scout:
         quote = (context.instrument or "")[3:]
         #: Judge the window at the cycle's own time, not wall-clock time: a replayed or
         #: delayed cycle must see the events that applied when it was produced.
-        now = getattr(context, "generated_at", None) or datetime.now(timezone.utc)
+        now = getattr(context, "generated_at", None) or datetime.now(UTC)
         upcoming = self._events_provider.high_impact_within(hours=24, now=now)
         relevant = [event for event in upcoming if event.currency in (base, quote)]
         if relevant:

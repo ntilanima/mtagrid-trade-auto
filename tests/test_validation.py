@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy import create_engine
@@ -10,10 +10,10 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.db.database import Base
-from app.db.models import PaperAccount, PaperPosition, PaperTrade
+from app.db.models import PaperAccount, PaperPosition
 from app.execution.validation import compare_paper_and_broker
 
-BAR = datetime(2025, 6, 2, 10, tzinfo=timezone.utc)
+BAR = datetime(2025, 6, 2, 10, tzinfo=UTC)
 
 
 @pytest.fixture()
@@ -159,7 +159,7 @@ class TestCompare:
         ]
 
     def test_realised_pnl_diff_is_reported(self, session):
-        account = _account(session)
+        _account(session)
 
         result = compare_paper_and_broker(
             session, broker_positions=[], broker_daily={"realised_pnl": -40.0}
@@ -170,7 +170,7 @@ class TestCompare:
         assert result["diff"]["realised_pnl_diff"] == pytest.approx(40.0)
 
     def test_trade_counts_are_compared(self, session):
-        account = _account(session)
+        _account(session)
 
         result = compare_paper_and_broker(
             session, broker_positions=[], broker_trades_today=3

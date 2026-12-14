@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pandas as pd
 from sqlalchemy.orm import Session
@@ -252,7 +252,7 @@ class MarketDataService:
             return True
         last = stored["timestamp"].max()
         last_dt = last.to_pydatetime() if hasattr(last, "to_pydatetime") else last
-        age_minutes = (datetime.now(timezone.utc) - last_dt).total_seconds() / 60.0
+        age_minutes = (datetime.now(UTC) - last_dt).total_seconds() / 60.0
         #: The strategy needs the newest closed bar. Leave a quarter-bar grace
         #: for the provider to publish the close, then sync; the old 2x rule let
         #: a whole H1 close be missing before any fetch was attempted.

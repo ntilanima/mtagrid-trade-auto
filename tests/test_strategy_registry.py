@@ -6,7 +6,7 @@ strategy, and two engines can use different ones.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pandas as pd
 import pytest
@@ -21,13 +21,13 @@ from app.strategies import (
     registry,
 )
 from app.strategies.factory import build_strategy
-from app.strategies.registry import ParameterSpec, StrategySpec, StrategyRegistry
+from app.strategies.registry import ParameterSpec, StrategyRegistry, StrategySpec
 
 
 @pytest.fixture(scope="module")
 def candles() -> pd.DataFrame:
     return generate_synthetic_candles(
-        "EURUSD", "H1", limit=900, end=datetime(2025, 6, 1, tzinfo=timezone.utc)
+        "EURUSD", "H1", limit=900, end=datetime(2025, 6, 1, tzinfo=UTC)
     )
 
 

@@ -5,8 +5,8 @@ from __future__ import annotations
 import pytest
 
 from app.broker.errors import BrokerRejected, LiveTradingRefused
-from app.broker.mt5_account import MT5AccountAdapter, mt5_execution_readiness
 from app.broker.models import OrderRequest, OrderSide, OrderStatus, OrderType
+from app.broker.mt5_account import MT5AccountAdapter, mt5_execution_readiness
 from app.config import Settings
 
 ACCOUNT_ID = "11111111-2222-3333-4444-555555555555"
@@ -526,6 +526,23 @@ def test_health_reports_the_gateway_state_without_claiming_trade_readiness():
     assert health["healthy"] is True
     assert health["is_demo"] is True
     assert health["environment"] == "demo"
+
+
+def test_health_reports_an_unreachable_gateway_instead_of_raising():
+    """A down gateway is a report, not a crash: the probe path must survive it."""
+
+    from app.broker.errors import BrokerError
+
+    client = FakeClient()
+    instance = adapter(client)
+    instance.connect()
+    client.fail = BrokerError("gateway refused the connection", code="GATEWAY_DOWN")
+
+    health = instance.health()
+
+    assert health["state"] == "gateway_unreachable"
+    assert health["healthy"] is False
+    assert health["code"] == "GATEWAY_DOWN"
 
 
 def test_readiness_names_every_gate():

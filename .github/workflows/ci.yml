@@ -4,7 +4,7 @@ name: CI
 # it on every push and pull request.
 #
 # Gate policy, stated so it cannot be guessed at:
-#   * pytest  — BLOCKING. Measured green locally (1,748 passed, exit 0).
+#   * pytest  — BLOCKING. 2,073 tests collected at the last measurement.
 #   * build   — BLOCKING. Measured green locally (vite build clean).
 #   * ruff    — BLOCKING on the rules selected in pyproject.toml.
 #   * mypy    — ADVISORY for now (continue-on-error). The repository predates type

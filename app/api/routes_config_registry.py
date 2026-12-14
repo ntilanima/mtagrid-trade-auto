@@ -19,10 +19,9 @@ from app.config_registry import (
     ConfigurationError,
     ConfigurationValidationError,
     RevisionNotFound,
-    ScopeNotFound,
     registry,
 )
-from app.runtime_config.schema import SECTION_LABELS, SECTION_MODELS, field_metadata
+from app.runtime_config.schema import SECTION_LABELS, field_metadata
 
 logger = logging.getLogger(__name__)
 

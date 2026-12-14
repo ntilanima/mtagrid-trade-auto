@@ -22,7 +22,7 @@ Nothing here can approve or execute: an :class:`AgentRun` is a record, and a
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -51,7 +51,7 @@ Direction = Literal["BUY", "SELL"]
 
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 class EvidenceRef(BaseModel):
@@ -123,7 +123,7 @@ class Discovery(BaseModel):
         return value.strip().upper()
 
     @model_validator(mode="after")
-    def _a_discovery_cites_evidence(self) -> "Discovery":
+    def _a_discovery_cites_evidence(self) -> Discovery:
         if not self.evidence:
             raise ValueError("a discovery must cite at least one evidence reference")
         return self
@@ -158,7 +158,7 @@ class Proposal(BaseModel):
         return value.strip().upper()
 
     @model_validator(mode="after")
-    def _coherent_plan(self) -> "Proposal":
+    def _coherent_plan(self) -> Proposal:
         if self.direction == "BUY":
             if self.stop_price >= self.entry_price:
                 raise ValueError("a BUY stop must sit below the entry")
@@ -211,7 +211,7 @@ class Challenge(BaseModel):
         return cleaned
 
     @model_validator(mode="after")
-    def _a_veto_is_reviewable(self) -> "Challenge":
+    def _a_veto_is_reviewable(self) -> Challenge:
         #: A veto with no evidence is indistinguishable from a mood. A *warning* may
         #: stand without evidence; a block may not.
         if self.veto and not self.evidence:
@@ -232,7 +232,7 @@ class Veto(BaseModel):
     reason: str = Field(min_length=1, max_length=240)
 
     @model_validator(mode="after")
-    def _must_veto(self) -> "Veto":
+    def _must_veto(self) -> Veto:
         if not self.challenge.veto:
             raise ValueError("a Veto must wrap a challenge with veto=True")
         return self
@@ -275,7 +275,7 @@ class AgentRun(BaseModel):
     deterministic: bool = True
 
     @model_validator(mode="after")
-    def _consistent(self) -> "AgentRun":
+    def _consistent(self) -> AgentRun:
         if self.status == "TIMEOUT" and not self.timed_out:
             raise ValueError("a TIMEOUT run must set timed_out=True")
         if self.status == "ERROR" and not self.error:

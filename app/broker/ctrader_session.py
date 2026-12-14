@@ -41,7 +41,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 import pandas as pd
@@ -213,7 +213,7 @@ class AccountSnapshot:
     positions: tuple[dict, ...] = ()
     pending_orders: tuple[dict, ...] = ()
     symbols_count: int | None = None
-    captured_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    captured_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     warnings: tuple[str, ...] = ()
 
     @property
@@ -415,7 +415,7 @@ class CTraderAccountSession(CTraderWebSocketTransport):
         except ValueError:
             return None
         if moment.tzinfo is None:
-            moment = moment.replace(tzinfo=timezone.utc)
+            moment = moment.replace(tzinfo=UTC)
         return moment
 
     def refresh_token_if_needed(
@@ -432,7 +432,7 @@ class CTraderAccountSession(CTraderWebSocketTransport):
         if not force:
             if expires_at is None:
                 return False
-            now = datetime.now(timezone.utc)
+            now = datetime.now(UTC)
             if (expires_at - now).total_seconds() > leeway_seconds:
                 return False
         refresh_token = self._credentials.get("refresh_token", "")
@@ -629,7 +629,7 @@ class CTraderAccountSession(CTraderWebSocketTransport):
             bars, key, timeframe.upper(), "ctrader", digits
         )
         return drop_unclosed_bars(
-            frame, timeframe.upper(), datetime.now(timezone.utc)
+            frame, timeframe.upper(), datetime.now(UTC)
         )
 
     # --- positions and orders ------------------------------------------
@@ -913,7 +913,7 @@ class CTraderAccountSession(CTraderWebSocketTransport):
             positions=tuple(positions),
             pending_orders=tuple(orders),
             symbols_count=symbols_count,
-            captured_at=datetime.now(timezone.utc),
+            captured_at=datetime.now(UTC),
             warnings=tuple(warnings),
         )
 
@@ -922,7 +922,7 @@ class CTraderAccountSession(CTraderWebSocketTransport):
         """Realised deals inside a window cTrader will actually accept."""
 
         window = max(1, min(int(days), 7))
-        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        now_ms = int(datetime.now(UTC).timestamp() * 1000)
         request_payload = encode_deal_list_request(
             account_id=self._account_id,
             from_timestamp_ms=now_ms - window * 86_400_000,
@@ -970,7 +970,7 @@ class CTraderAccountSession(CTraderWebSocketTransport):
             "local_only": local_only,
             "unprotected": unprotected,
             "positions": positions,
-            "checked_at": datetime.now(timezone.utc).isoformat(),
+            "checked_at": datetime.now(UTC).isoformat(),
             "ledger_scope": (
                 "account"
                 if tracked_ids

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from sqlalchemy.orm import Session
 
@@ -187,5 +187,5 @@ class MarketExplainer:
         explanation.bar_age_minutes = meta.get("data_age_minutes")
         explanation.max_age_minutes = meta.get("max_age_minutes")
         explanation.bars = int(meta.get("rows") or 0)
-        explanation.generated_at = datetime.now(timezone.utc).isoformat()
+        explanation.generated_at = datetime.now(UTC).isoformat()
         return explanation.to_dict()

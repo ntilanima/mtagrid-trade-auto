@@ -36,10 +36,11 @@ import hashlib
 import json
 import logging
 import threading
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from threading import Lock
-from typing import Any, Mapping, Protocol, Sequence
+from typing import Any, Protocol
 
 __all__ = [
     "AuditIntegrityError",
@@ -64,7 +65,7 @@ class AuditIntegrityError(RuntimeError):
 
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _aware(value: datetime | None) -> datetime:
@@ -72,7 +73,7 @@ def _aware(value: datetime | None) -> datetime:
 
     if value is None:
         return _utcnow()
-    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    return value if value.tzinfo else value.replace(tzinfo=UTC)
 
 
 def _digest(seq: int, stream: str, prev_sha256: str, payload: Mapping[str, Any]) -> str:
@@ -112,7 +113,7 @@ class AuditRecord:
             "payload": dict(self.payload),
             "prev_sha256": self.prev_sha256,
             "record_sha256": self.record_sha256,
-            "recorded_at": self.recorded_at.astimezone(timezone.utc).isoformat(),
+            "recorded_at": self.recorded_at.astimezone(UTC).isoformat(),
         }
 
 

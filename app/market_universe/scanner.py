@@ -22,9 +22,10 @@ pair has usable data.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from typing import Any, Callable
+from datetime import UTC, datetime
+from typing import Any
 
 import pandas as pd
 
@@ -95,7 +96,7 @@ class UniverseConfig:
         return str(self.mode).lower() == "automatic"
 
     @classmethod
-    def from_values(cls, values: dict[str, Any] | None) -> "UniverseConfig":
+    def from_values(cls, values: dict[str, Any] | None) -> UniverseConfig:
         """Build from a resolved config section, tolerating missing keys."""
 
         v = dict(values or {})
@@ -335,11 +336,11 @@ def compute_metrics(
     if missing > 0:
         reasons.append(f"DATA_GAPS ({missing})")
 
-    reference = now or datetime.now(timezone.utc)
+    reference = now or datetime.now(UTC)
     if len(valid_stamps):
         last = valid_stamps.iloc[-1].to_pydatetime()
         if last.tzinfo is None:
-            last = last.replace(tzinfo=timezone.utc)
+            last = last.replace(tzinfo=UTC)
         age_minutes = (reference - last).total_seconds() / 60.0
         if age_minutes > minutes * 3:
             reasons.append(f"DATA_STALE ({age_minutes:.0f}m)")
@@ -531,7 +532,7 @@ class MarketUniverseScanner:
     ) -> UniverseReport:
         """Assess every available instrument and rank the eligible ones."""
 
-        moment = now or datetime.now(timezone.utc)
+        moment = now or datetime.now(UTC)
         session_ok, session_reason = self._session()
         try:
             open_symbols = {str(s).strip().upper() for s in (source.open_symbols() or [])}

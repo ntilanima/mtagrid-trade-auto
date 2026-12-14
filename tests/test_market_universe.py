@@ -7,7 +7,7 @@ never a broker's mood.
 from __future__ import annotations
 
 import math
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from app.market_universe import (
     MarketUniverseScanner,
@@ -27,7 +27,7 @@ class Quote:
 
 
 def _now() -> datetime:
-    return datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    return datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
 
 
 def fresh_rows(symbol: str, count: int = 120, *, end: datetime | None = None) -> list[dict]:

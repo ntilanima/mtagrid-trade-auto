@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -13,7 +13,7 @@ from app.db.models import PaperAccount, PaperPosition, PaperTrade, SignalRecord
 from app.market_data.base import MarketDataProvider
 from app.market_data.service import MarketDataError, MarketDataService
 from app.risk.gate import RiskContext, evaluate_signal
-from app.strategies import EmaTrendStrategy, get_strategy
+from app.strategies import get_strategy
 from app.strategies.base import TradeSignal
 from app.strategies.scoring import SignalScorer
 
@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 
 def _utc(value: datetime) -> datetime:
-    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    return value if value.tzinfo else value.replace(tzinfo=UTC)
 
 
 def _strategy_version(name: str) -> str:
@@ -176,7 +176,7 @@ class AnalysisService:
             for position in positions
         )
 
-        start_of_day = datetime.now(timezone.utc).replace(
+        start_of_day = datetime.now(UTC).replace(
             hour=0, minute=0, second=0, microsecond=0
         )
         day_pnl = self.session.execute(

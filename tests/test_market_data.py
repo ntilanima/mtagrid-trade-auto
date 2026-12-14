@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pandas as pd
 import pytest
@@ -9,9 +9,9 @@ from app.db.models import CandleRecord
 from app.market_data.base import DataSourceConflict
 from app.market_data.instruments import SUPPORTED_SYMBOLS, SUPPORTED_TIMEFRAMES
 from app.market_data.quality import (
+    expected_timestamps,
     find_missing,
     normalise_candles,
-    expected_timestamps,
     quality_report,
     session_open_mask,
     validate_ohlc,
@@ -19,7 +19,7 @@ from app.market_data.quality import (
 from app.market_data.storage import load_candles, upsert_candles
 from app.market_data.synthetic import generate_synthetic_candles
 
-END = datetime(2025, 6, 1, tzinfo=timezone.utc)
+END = datetime(2025, 6, 1, tzinfo=UTC)
 
 
 def test_synthetic_is_deterministic_and_ohlc_consistent():
@@ -172,7 +172,7 @@ def test_the_conflict_safe_insert_is_idempotent(session, clean_db):
             "timestamp": pd.Timestamp("2025-01-01T00:00Z").to_pydatetime(),
             "source": "csv",
             "is_synthetic": False,
-            "ingested_at": datetime.now(timezone.utc),
+            "ingested_at": datetime.now(UTC),
             "open": 1.1,
             "high": 1.2,
             "low": 1.0,
@@ -230,7 +230,7 @@ def test_coverage_cannot_exceed_one_hundred_percent():
 def test_the_expected_grid_opens_at_the_sunday_session_start():
     """22:00 UTC is what this broker does; 21:00 produced three phantom gaps."""
 
-    from app.market_data.quality import FX_WEEK_OPEN_HOUR_UTC, FX_WEEK_CLOSE_HOUR_UTC
+    from app.market_data.quality import FX_WEEK_CLOSE_HOUR_UTC, FX_WEEK_OPEN_HOUR_UTC
 
     assert FX_WEEK_OPEN_HOUR_UTC == 22
     assert FX_WEEK_CLOSE_HOUR_UTC == 21

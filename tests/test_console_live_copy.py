@@ -122,7 +122,8 @@ def test_the_fleet_page_controls_many_engines_and_nothing_else():
 def test_the_fleet_page_is_reachable_from_the_navigation():
     app = (SRC / "App.jsx").read_text(encoding="utf-8")
     assert "id: 'engines'" in app
-    assert "from './pages/Engines.jsx'" in app
+    #: Pages are lazy-loaded; the reference is an import expression either way.
+    assert "./pages/Engines.jsx" in app
     assert "case 'engines':" in app
 
 

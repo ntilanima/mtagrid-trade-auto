@@ -726,7 +726,7 @@ class Settings(BaseSettings):
         return value
 
     @model_validator(mode="after")
-    def _lot_consistency(self) -> "Settings":
+    def _lot_consistency(self) -> Settings:
         if self.min_lot_size < self.lot_step:
             raise ValueError("min_lot_size must be at least lot_step")
         if self.max_lot_size < self.min_lot_size:
@@ -817,7 +817,7 @@ class Settings(BaseSettings):
         return value
 
     @model_validator(mode="after")
-    def _live_requires_full_permission(self) -> "Settings":
+    def _live_requires_full_permission(self) -> Settings:
         """Live money is a conjunction, never a single flag (AM-1 §1.1).
 
         Enforced here, after every field is known, so the message names the
@@ -890,7 +890,7 @@ class Settings(BaseSettings):
         return self
 
     @model_validator(mode="after")
-    def _mt5_live_flag_is_consistent(self) -> "Settings":
+    def _mt5_live_flag_is_consistent(self) -> Settings:
         """A live MT5 flag whose environment says demo is a contradiction."""
 
         if self.mt5_live_trading_enabled and self.mt5_environment == "demo":
@@ -900,7 +900,7 @@ class Settings(BaseSettings):
         return self
 
     @model_validator(mode="after")
-    def _auth_guard(self) -> "Settings":
+    def _auth_guard(self) -> Settings:
         """User login must fail closed: no secret means no login, not no signing."""
 
         if self.auth_users_enabled and not self.auth_jwt_secret.get_secret_value().strip():
@@ -939,7 +939,7 @@ class Settings(BaseSettings):
         return self
 
     @model_validator(mode="after")
-    def _execution_guard(self) -> "Settings":
+    def _execution_guard(self) -> Settings:
         """Refuse a configuration that could reach a live account by accident."""
 
         if self.hybrid_dual_execution and self.broker_routing != "hybrid":
@@ -1032,7 +1032,7 @@ class Settings(BaseSettings):
         return self
 
     @model_validator(mode="after")
-    def _environment_guard(self) -> "Settings":
+    def _environment_guard(self) -> Settings:
         """Refuse to boot a deployed environment that is not hardened.
 
         A local development or test process may run without authentication; a

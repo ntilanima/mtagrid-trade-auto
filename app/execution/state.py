@@ -17,7 +17,7 @@ import threading
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select
@@ -133,8 +133,8 @@ class LedgerEntry:
         broker: str,
         mode: str,
         account_id: str | None = None,
-    ) -> "LedgerEntry":
-        now = datetime.now(timezone.utc)
+    ) -> LedgerEntry:
+        now = datetime.now(UTC)
         return cls(
             client_order_id=request.client_order_id,
             broker=broker,
@@ -152,7 +152,7 @@ class LedgerEntry:
             updated_at=now,
         )
 
-    def with_result(self, result: OrderResult) -> "LedgerEntry":
+    def with_result(self, result: OrderResult) -> LedgerEntry:
         # cTrader identifies an execution by ``order.orderId`` but a position by
         # ``position.positionId``; those are different numbers.  The position id
         # is persisted alongside the audit request (the JSON column that already
@@ -195,7 +195,7 @@ def _position_id_from(raw: Mapping[str, Any] | None) -> str | None:
     return None
 
 
-def entry_position_id(entry: "LedgerEntry") -> str | None:
+def entry_position_id(entry: LedgerEntry) -> str | None:
     """The position a ledger row refers to: recorded id first, order id second."""
 
     request = entry.request if isinstance(entry.request, Mapping) else {}

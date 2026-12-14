@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import UTC
+
 
 def test_health_reports_safe_mode(client):
     response = client.get("/health")
@@ -479,8 +481,6 @@ def test_a_backtest_reads_the_account_it_is_given(client, monkeypatch):
 
     from types import SimpleNamespace
 
-    import pandas as pd
-
     from app.api import routes_research
     from app.market_data.synthetic import generate_synthetic_candles
 
@@ -552,7 +552,7 @@ def test_status_reports_the_session_policy_the_gate_uses(client):
 
 
 def test_an_enforced_filter_blocks_the_weekend_and_names_the_next_open(monkeypatch):
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     from app.api import routes_system
     from app.runtime_config.schema import SessionSettings
@@ -561,7 +561,7 @@ def test_an_enforced_filter_blocks_the_weekend_and_names_the_next_open(monkeypat
     policy = SessionSettings(enforce=True, block_weekend=True, trading_days=[0, 1, 2, 3, 4])
     monkeypatch.setattr(runtime, "sessions", lambda: policy)
 
-    saturday = datetime(2026, 12, 5, 14, 0, tzinfo=timezone.utc)
+    saturday = datetime(2026, 12, 5, 14, 0, tzinfo=UTC)
     view = routes_system.session_view(saturday)
 
     assert view["allowed"] is False

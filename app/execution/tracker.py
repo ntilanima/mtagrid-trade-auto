@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime
 from typing import Any
 
 from sqlalchemy import delete, select
@@ -57,7 +57,7 @@ def _utc(value: datetime) -> datetime:
     """Treat a naive timestamp as UTC, which is how SQLite returns it."""
 
     if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
+        return value.replace(tzinfo=UTC)
     return value
 
 
@@ -243,7 +243,7 @@ class PositionTracker:
         now: datetime | None = None,
         environment: str = "demo",
     ) -> SyncResult:
-        moment = now or datetime.now(timezone.utc)
+        moment = now or datetime.now(UTC)
         day = moment.date()
         opened: list[str] = []
         reduced: list[str] = []
@@ -393,7 +393,7 @@ class PositionTracker:
     def daily(self, broker: str, now: datetime | None = None) -> dict[str, Any] | None:
         """The day's baseline and realised P&L, or ``None`` before any sync."""
 
-        day = (now or datetime.now(timezone.utc)).date()
+        day = (now or datetime.now(UTC)).date()
         session = self._session()
         try:
             row = session.execute(
@@ -424,7 +424,7 @@ class PositionTracker:
         as an unknown weekly figure rather than a zero loss.
         """
 
-        moment = now or datetime.now(timezone.utc)
+        moment = now or datetime.now(UTC)
         today = moment.date()
         monday = today.fromordinal(today.toordinal() - today.weekday())
         session = self._session()
@@ -456,7 +456,7 @@ class PositionTracker:
     def month_to_date(self, broker: str, now: datetime | None = None) -> dict[str, Any] | None:
         """Realised P&L since the first day of the current calendar month."""
 
-        moment = now or datetime.now(timezone.utc)
+        moment = now or datetime.now(UTC)
         today = moment.date()
         first = today.replace(day=1)
         session = self._session()

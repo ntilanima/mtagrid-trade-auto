@@ -6,7 +6,7 @@ change made here cannot leak into another module's expectations.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 from pydantic import SecretStr
@@ -23,7 +23,7 @@ from app.risk.gate import RiskContext, evaluate_signal
 from app.runtime_config.service import RuntimeConfig, runtime
 from app.strategies.base import TradeSignal
 
-BAR_TIME = datetime(2025, 6, 2, 10, tzinfo=timezone.utc)
+BAR_TIME = datetime(2025, 6, 2, 10, tzinfo=UTC)
 SECRET_TOKEN = "tg-secret-token-value-123"
 SECRET_PASSWORD = "mt5-super-secret-password"
 
@@ -407,7 +407,7 @@ def test_monthly_limit_and_per_symbol_cap_are_enforced(client):
 
 
 def test_session_filter_is_off_by_default_and_real_when_enabled(client):
-    weekday = datetime(2025, 6, 2, 10, 0, tzinfo=timezone.utc)  # Monday 10:00 UTC
+    weekday = datetime(2025, 6, 2, 10, 0, tzinfo=UTC)  # Monday 10:00 UTC
     assert runtime.session_ok(weekday)[0] is True
 
     assert client.put(

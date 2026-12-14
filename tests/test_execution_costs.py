@@ -7,8 +7,7 @@ shown when the broker said zero.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from types import SimpleNamespace
+from datetime import UTC, datetime
 
 import httpx
 import pytest
@@ -16,8 +15,8 @@ import pytest
 from app.broker.ctrader_execution import CTraderExecutionAdapter
 from app.broker.ctrader_orders import decode_execution_event
 from app.broker.errors import BrokerUnavailable
-from app.broker.mt5 import MT5Adapter, MT5BridgeBackend, SimulatedMT5Backend
 from app.broker.models import OrderSide, TradeRecord
+from app.broker.mt5 import MT5Adapter, SimulatedMT5Backend
 from app.config import Settings
 from app.execution.authorisation import ExecutionAuthorisation
 from app.execution.engine import ExecutionEngine
@@ -25,7 +24,7 @@ from app.execution.events import build_timeline
 from app.execution.state import DatabaseExecutionStore
 from app.strategies.base import TradeSignal
 
-BAR_TIME = datetime(2025, 6, 2, 10, tzinfo=timezone.utc)
+BAR_TIME = datetime(2025, 6, 2, 10, tzinfo=UTC)
 
 
 def make_config(**overrides) -> Settings:
@@ -314,7 +313,7 @@ def test_the_timeline_exposes_the_realised_costs(clean_db) -> None:
 def test_a_legacy_row_reports_unknown_costs_as_null(clean_db) -> None:
     from app.execution.state import LedgerEntry
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     entry = LedgerEntry(
         client_order_id="sg-legacy-costs",
         broker="mt5",

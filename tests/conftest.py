@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 import tempfile
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 _TEST_DIR = Path(tempfile.mkdtemp(prefix="mtaagrid-tests-"))
@@ -101,7 +101,6 @@ os.environ.update(
         # not rewrite what `test_mt5_config.py` proves about a missing value.
         "MT5_ENABLED": "false",
         "MT5_ENVIRONMENT": "unset",
-        "MT5_SIMULATED": "true",
         "MT5_BRIDGE_URL": "",
         "MT5_BRIDGE_TOKEN": "",
         "MT5_LIVE_TRADING_ENABLED": "false",
@@ -149,13 +148,12 @@ def _isolate_agent_runs():
 
 @pytest.fixture()
 def clean_db():
-    from app.db.database import Base, engine
-
     #: Import every model before create_all.  Without this, a test module that
     #: imported only one model (test_execution imports ExecutionRecord) created a
     #: schema missing unrelated tables such as ``audit_chain``, and the suite
     #: passed only because an earlier module had happened to create them.
     import app.db.models  # noqa: F401 - registers every table on Base.metadata
+    from app.db.database import Base, engine
 
     Base.metadata.drop_all(bind=engine)
     Base.metadata.create_all(bind=engine)
@@ -221,7 +219,7 @@ def candles():
     from app.market_data.synthetic import generate_synthetic_candles
 
     return generate_synthetic_candles(
-        "EURUSD", "H1", limit=1200, end=datetime(2025, 6, 1, tzinfo=timezone.utc)
+        "EURUSD", "H1", limit=1200, end=datetime(2025, 6, 1, tzinfo=UTC)
     )
 
 

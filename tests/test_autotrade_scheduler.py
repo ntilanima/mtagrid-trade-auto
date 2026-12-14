@@ -19,7 +19,6 @@ import asyncio
 from app.config import Settings
 from app.execution import scheduler as scheduler_module
 from app.execution.scheduler import AutotradeScheduler, run_scheduled_cycle
-
 from tests.test_autotrade import FakeEngine
 
 

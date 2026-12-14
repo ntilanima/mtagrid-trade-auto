@@ -8,7 +8,7 @@ candles — the series is replaced explicitly or the request fails.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pandas as pd
 import pytest
@@ -109,7 +109,7 @@ def test_a_real_trendbar_read_marks_the_feed_verified():
 
 
 def test_a_stale_feed_is_verified_but_not_healthy():
-    when = pd.Timestamp(datetime.now(timezone.utc) - timedelta(days=3)).floor("h")
+    when = pd.Timestamp(datetime.now(UTC) - timedelta(days=3)).floor("h")
     provider = CTraderReadOnlyProvider(
         config(), transport=FakeTrendbarTransport([trendbar(when)])
     )

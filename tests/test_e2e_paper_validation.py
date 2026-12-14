@@ -6,16 +6,16 @@ under paper-only mode. No real broker orders are submitted.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 
+from app.agents import Analyst, Scout, Skeptic, run_agent
+from app.agents.contracts import Challenge, EvidenceRef, Proposal, Veto
 from app.config import Settings
-from app.agents import run_agent, Scout, Analyst, Skeptic
-from app.agents.contracts import Proposal, Challenge, EvidenceRef, Veto
 from app.execution.authorisation import ExecutionAuthorisation
 from app.market_data.guard import DataGuard
-from app.risk.portfolio import project_portfolio_order, PortfolioVerdict
+from app.risk.portfolio import project_portfolio_order
 
 
 @pytest.fixture
@@ -49,9 +49,8 @@ class TestSafetyInPaperMode:
         assert settings.execution_environment == "demo"
 
     def test_data_guard_defaults_pass(self, data_guard):
-        import pandas as pd
         from app.market_data.synthetic import generate_synthetic_candles
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         frame = generate_synthetic_candles(
             "EURUSD", "H1", 100, end=now,
         )
@@ -84,7 +83,7 @@ class TestAgentBoundary:
     """Verify the agent package boundary."""
 
     def test_no_forbidden_imports(self):
-        from app.agents import Scout, Analyst, Skeptic
+        from app.agents import Analyst, Scout, Skeptic
 
         assert Scout is not None
         assert Analyst is not None
@@ -187,7 +186,6 @@ class TestPortfolioGuardBlocks:
         pass
 
     def test_portfolio_guard_unmeasured_refuses(self):
-        import dataclasses
         from app.risk.portfolio import compute_portfolio
 
         # Build an empty portfolio report

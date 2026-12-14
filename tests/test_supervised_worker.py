@@ -15,15 +15,13 @@ opened and no broker is contacted.
 from __future__ import annotations
 
 import pytest
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from test_engine_worker import FakeAdapter, FakeStrategy, _engine, _worker, settings, signal
 
 from app.execution.account_engine import AccountExecutionEngine
 from app.execution.authorisation_token import ExecutionAuthorisationAuthority
 from app.execution.control import InMemoryExecutionControl
 from app.execution.state import InMemoryExecutionStore
 from app.execution.supervisor import TradingCycleSupervisor
-
-from test_engine_worker import FakeAdapter, FakeStrategy, _engine, _worker, settings, signal
 
 
 def authority(config=None) -> ExecutionAuthorisationAuthority:

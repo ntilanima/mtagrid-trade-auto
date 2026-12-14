@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select
@@ -97,7 +96,7 @@ class SettingsStore:
                 row.value = value
                 row.version = int(row.version or 0) + 1
                 row.updated_by = actor
-                row.updated_at = datetime.now(timezone.utc)
+                row.updated_at = datetime.now(UTC)
             session.commit()
         except Exception:
             session.rollback()
@@ -139,7 +138,7 @@ class SettingsStore:
                 row.value = values
                 row.version = int(row.version or 0) + 1
                 row.updated_by = actor
-                row.updated_at = datetime.now(timezone.utc)
+                row.updated_at = datetime.now(UTC)
 
             meta = session.get(AppSetting, META_KEY)
             if meta is None:
@@ -151,7 +150,7 @@ class SettingsStore:
                 meta.value = {"version": version}
                 meta.version = version
                 meta.updated_by = actor
-                meta.updated_at = datetime.now(timezone.utc)
+                meta.updated_at = datetime.now(UTC)
             session.commit()
             return version
         except Exception:
@@ -176,7 +175,7 @@ class SettingsStore:
                 meta.value = {"version": version}
                 meta.version = version
                 meta.updated_by = actor
-                meta.updated_at = datetime.now(timezone.utc)
+                meta.updated_at = datetime.now(UTC)
             session.commit()
             return version
         except Exception:

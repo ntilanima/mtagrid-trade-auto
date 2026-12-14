@@ -17,8 +17,8 @@ from __future__ import annotations
 import pytest
 
 from app.config import Settings
-from app.db.models import AppSetting
 from app.db.database import SessionLocal
+from app.db.models import AppSetting
 from app.runtime_config.service import RuntimeConfig
 
 

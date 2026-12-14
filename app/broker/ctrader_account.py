@@ -28,8 +28,8 @@ import logging
 import re
 import threading
 import time
-from datetime import datetime, timezone
-from typing import Callable
+from collections.abc import Callable
+from datetime import UTC, datetime
 
 from app.broker.ctrader_protocol import (
     ACCOUNT_REQUEST_TYPES,
@@ -332,7 +332,7 @@ class CTraderAccountTransport(CTraderWebSocketTransport):
         snapshot["requests_sent"] = self.requests_sent
         return snapshot
 def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def _gate(config: Settings) -> dict | None:

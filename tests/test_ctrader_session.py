@@ -8,7 +8,7 @@ honesty and reconciliation.  No order message can be produced by this session.
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -16,6 +16,8 @@ from app.broker.ctrader_oauth import TokenSet
 from app.broker.ctrader_orders import (
     CANCEL_ORDER_REQ,
     CLOSE_POSITION_REQ,
+    DEAL_LIST_REQ,
+    DEAL_LIST_RES,
     NEW_ORDER_REQ,
 )
 from app.broker.ctrader_protocol import (
@@ -39,15 +41,14 @@ from app.broker.ctrader_session import (
     PROTO_OA_GET_POSITION_UNREALIZED_PNL_RES,
     PROTO_OA_RECONCILE_REQ,
     PROTO_OA_RECONCILE_RES,
-    PROTO_OA_SYMBOLS_LIST_REQ,
-    PROTO_OA_SYMBOLS_LIST_RES,
     PROTO_OA_SYMBOL_BY_ID_REQ,
     PROTO_OA_SYMBOL_BY_ID_RES,
+    PROTO_OA_SYMBOLS_LIST_REQ,
+    PROTO_OA_SYMBOLS_LIST_RES,
     SESSION_REQUEST_TYPES,
     CTraderAccountSession,
     encode_session_request,
 )
-from app.broker.ctrader_orders import DEAL_LIST_REQ, DEAL_LIST_RES
 from app.broker.errors import LiveTradingRefused
 from app.config import Settings
 
@@ -167,7 +168,7 @@ def order_row(*, order_id: int = 21) -> dict:
 
 
 class FakeConnection:
-    def __init__(self, server: "FakeServer") -> None:
+    def __init__(self, server: FakeServer) -> None:
         self.server = server
         self.buffer: list[str] = []
         self.closed = False
@@ -588,12 +589,12 @@ def test_an_expiring_token_is_refreshed_before_use_and_persisted_via_callback():
                 access_token="refreshed-access-token",
                 refresh_token="refreshed-refresh-token",
                 expires_in=3600,
-                obtained_at=datetime.now(timezone.utc),
+                obtained_at=datetime.now(UTC),
             )
 
     credentials = {
         **CREDENTIALS,
-        "expires_at": (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(),
+        "expires_at": (datetime.now(UTC) - timedelta(minutes=5)).isoformat(),
     }
     server = FakeServer()
     account_session = CTraderAccountSession(
@@ -627,7 +628,7 @@ def test_a_valid_token_is_not_refreshed():
 
     credentials = {
         **CREDENTIALS,
-        "expires_at": (datetime.now(timezone.utc) + timedelta(days=5)).isoformat(),
+        "expires_at": (datetime.now(UTC) + timedelta(days=5)).isoformat(),
     }
     session(
         FakeServer(),
@@ -654,7 +655,7 @@ def test_an_invalidated_token_is_refreshed_once_and_the_read_is_retried():
                 access_token="recovered-access-token",
                 refresh_token="recovered-refresh-token",
                 expires_in=3600,
-                obtained_at=datetime.now(timezone.utc),
+                obtained_at=datetime.now(UTC),
             )
 
     class InvalidatingServer(FakeServer):
@@ -679,7 +680,7 @@ def test_an_invalidated_token_is_refreshed_once_and_the_read_is_retried():
     credentials = {
         **CREDENTIALS,
         # A token that looks valid locally: only the broker knows it was revoked.
-        "expires_at": (datetime.now(timezone.utc) + timedelta(days=5)).isoformat(),
+        "expires_at": (datetime.now(UTC) + timedelta(days=5)).isoformat(),
     }
     account_session = session(
         server,
@@ -699,7 +700,10 @@ def test_an_invalidated_token_is_refreshed_once_and_the_read_is_retried():
 
 
 def test_an_invalidated_token_without_a_refresh_token_is_reported():
-    from app.broker.ctrader_session import CTraderSessionRefused, PROTO_OA_ACCOUNTS_TOKEN_INVALIDATED_EVENT
+    from app.broker.ctrader_session import (
+        PROTO_OA_ACCOUNTS_TOKEN_INVALIDATED_EVENT,
+        CTraderSessionRefused,
+    )
 
     class InvalidatingServer(FakeServer):
         def respond(self, message: dict) -> list[str]:

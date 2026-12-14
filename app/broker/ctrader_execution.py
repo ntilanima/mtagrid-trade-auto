@@ -24,7 +24,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from app.broker.base import BrokerAdapter
@@ -36,6 +36,7 @@ from app.broker.ctrader_orders import (
     encode_close_position,
     encode_new_order,
 )
+from app.broker.ctrader_protocol import CTraderProtocolError
 from app.broker.errors import (
     BrokerConnectionError,
     BrokerNotConfigured,
@@ -43,7 +44,6 @@ from app.broker.errors import (
     BrokerUnavailable,
     LiveTradingRefused,
 )
-from app.broker.ctrader_protocol import CTraderProtocolError
 from app.broker.models import (
     AccountInfo,
     Environment,
@@ -400,7 +400,7 @@ class SimulatedCTraderExecutionBackend:
             lots = volume / DEFAULT_LOT_SIZE_CENTS
             move = (price - float(record["price"])) * (1 if long_position else -1)
             profit = round(move * lots * contract, 2)
-            now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+            now_ms = int(datetime.now(UTC).timestamp() * 1000)
             # Mirror the real message: the realised money lives in
             # ``closePositionDetail``, and its commission is the round trip.
             round_trip = int(round(-0.7 * (lots / 0.1) * 100))
@@ -1031,7 +1031,7 @@ class CTraderExecutionAdapter(BrokerAdapter):
         )
 
         window = max(1, min(int(days or 1), DEAL_LIST_MAX_PERIOD_DAYS))
-        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        now_ms = int(datetime.now(UTC).timestamp() * 1000)
         payload = encode_deal_list_request(
             account_id=self._account_id,
             from_timestamp_ms=now_ms - window * 86_400_000,
@@ -1066,7 +1066,7 @@ class CTraderExecutionAdapter(BrokerAdapter):
                     closed_at=(
                         None
                         if decoded["time"] is None
-                        else datetime.fromtimestamp(float(decoded["time"]), tz=timezone.utc)
+                        else datetime.fromtimestamp(float(decoded["time"]), tz=UTC)
                     ),
                     comment=str(decoded["comment"]),
                     raw=dict(decoded.get("raw") or {}),

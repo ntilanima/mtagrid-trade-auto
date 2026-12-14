@@ -10,7 +10,7 @@ use to see the safety posture at a glance.
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, Response
 from sqlalchemy import text
@@ -99,9 +99,9 @@ def session_view(now: datetime | None = None) -> dict:
 
     from app.runtime_config.service import SESSION_WINDOWS, runtime, session_allows
 
-    moment = now or datetime.now(timezone.utc)
+    moment = now or datetime.now(UTC)
     if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=timezone.utc)
+        moment = moment.replace(tzinfo=UTC)
     policy = runtime.sessions()
     allowed, reason = session_allows(policy, moment)
 
@@ -187,9 +187,9 @@ def _market_data_state(db: Session) -> dict:
     source_age_minutes: float | None = None
     bar_close: datetime | None = None
     if latest is not None:
-        current = datetime.now(timezone.utc)
+        current = datetime.now(UTC)
         if latest.tzinfo is None:  # pragma: no cover - defensive
-            latest = latest.replace(tzinfo=timezone.utc)
+            latest = latest.replace(tzinfo=UTC)
         from app.market_data.instruments import timeframe_minutes
 
         minutes = float(timeframe_minutes(timeframe))
@@ -290,7 +290,7 @@ def ready(response: Response) -> dict:
         "status": "ready" if is_ready else "degraded",
         "environment": settings.app_env,
         "mode": settings.trading_mode,
-        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "checked_at": datetime.now(UTC).isoformat(),
         "checks": checks,
         "authorisation": authorisation,
         "kill_switch": control,
@@ -340,7 +340,7 @@ def status_summary(db: Session = Depends(get_db)) -> dict:
 
     # Imported lazily: the autotrader router owns the process-local engine and
     # imports this module's peers, so a module-level import would be circular.
-    from app.api.routes_autotrader import engine_state
+    from app.execution.runtime import engine_state
 
     session = engine_state()
     #: ``authorisation`` above is the *payload* (a dict); readiness needs the
@@ -408,5 +408,5 @@ def status_summary(db: Session = Depends(get_db)) -> dict:
             "users_enabled": bool(settings.auth_users_enabled),
             "user_login_available": bool(settings.user_login_available),
         },
-        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "generated_at": datetime.now(UTC).isoformat(),
     }

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -40,7 +40,7 @@ def settings(**overrides) -> Settings:
 def rows(count: int = 12) -> list[dict]:
     #: End at the most recent close. The worker now refuses a stale series, so a
     #: fixture pinned to 2026-01-05 would (correctly) produce no signal.
-    latest = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    latest = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
     start = latest - timedelta(hours=count)
     return [
         {
@@ -61,7 +61,7 @@ def signal(*, direction: str = "BUY") -> TradeSignal:
         symbol=SYMBOL,
         timeframe="H1",
         direction=direction,
-        bar_time=datetime.now(timezone.utc).replace(microsecond=0),
+        bar_time=datetime.now(UTC).replace(microsecond=0),
         entry_price=1.1,
         stop_price=1.095 if direction == "BUY" else 1.105,
         target_price=1.11 if direction == "BUY" else 1.09,
@@ -359,7 +359,7 @@ def test_a_protected_position_allows_entries_and_reports_risk(clean_db):
 
 def test_not_enough_history_is_a_note_not_a_signal(clean_db):
     bundle = _engine(mode="paper")
-    worker = _worker(bundle, market_data=lambda s, t, l: rows(2))
+    worker = _worker(bundle, market_data=lambda s, t, bars: rows(2))
 
     worker.startup()
     result = worker.tick()
@@ -513,7 +513,7 @@ def test_every_tick_manages_and_reconciles_the_account_book(clean_db):
     worker = _worker(bundle, adapter=adapter, execution=execution, strategy=strategy)
     adapter.connect()
 
-    result = worker.tick()
+    worker.tick()
 
     assert execution.calls == ["manage", "reconcile"]
     record = EngineService().get(bundle["engine"]["engine_id"])
@@ -525,7 +525,7 @@ def test_every_tick_manages_and_reconciles_the_account_book(clean_db):
 def test_account_engine_closes_only_its_own_gone_ledger_rows(clean_db):
     """Reconciliation is account-scoped, even when two accounts share a broker."""
 
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime
 
     from app.execution.state import LedgerEntry
 
@@ -539,7 +539,7 @@ def test_account_engine_closes_only_its_own_gone_ledger_rows(clean_db):
         control=InMemoryExecutionControl(),
     )
     adapter.connect()
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
 
     def reserve(client_order_id: str, account_id: str) -> None:
         store.reserve(

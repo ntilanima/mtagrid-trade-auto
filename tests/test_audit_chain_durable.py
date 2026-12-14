@@ -5,9 +5,9 @@ from __future__ import annotations
 import dataclasses
 
 from app.observability.chain import (
+    GENESIS_DIGEST,
     DurableAuditChain,
     ExecutionAuditChain,
-    GENESIS_DIGEST,
     verify_chain,
 )
 

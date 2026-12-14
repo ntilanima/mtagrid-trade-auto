@@ -28,7 +28,8 @@ import signal
 import sys
 import threading
 import time
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from app.engines.control import apply_policy_stop
 from app.engines.service import EngineService, default_owner

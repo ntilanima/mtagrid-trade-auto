@@ -92,7 +92,7 @@ ASSETS = [
 
 
 class FakeWebSocket:
-    def __init__(self, server: "FakeServer") -> None:
+    def __init__(self, server: FakeServer) -> None:
         self.server = server
         self.buffer: list[str] = []
         self.closed = False

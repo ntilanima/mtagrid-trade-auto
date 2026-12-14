@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pandas as pd
 import pytest
@@ -10,7 +10,7 @@ from app.config import Settings
 from app.strategies import EmaTrendStrategy
 from app.strategies.base import Strategy, TradeSignal
 
-BAR = datetime(2025, 6, 2, tzinfo=timezone.utc)
+BAR = datetime(2025, 6, 2, tzinfo=UTC)
 
 
 def make_config(**overrides) -> Settings:

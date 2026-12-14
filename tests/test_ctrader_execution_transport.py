@@ -11,7 +11,7 @@ level) so a test can never pass against a schema the broker does not speak.
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 
@@ -24,8 +24,8 @@ from app.broker.ctrader_execution_transport import (
     PROTO_OA_GET_POSITION_UNREALIZED_PNL_REQ,
     PROTO_OA_RECONCILE_REQ,
     PROTO_OA_SPOT_EVENT,
-    PROTO_OA_SYMBOLS_LIST_REQ,
     PROTO_OA_SYMBOL_BY_ID_REQ,
+    PROTO_OA_SYMBOLS_LIST_REQ,
     PROTO_OA_TRADER_REQ,
     CTraderWebSocketExecutionBackend,
     encode_execution_frame,
@@ -88,7 +88,7 @@ class FakeClock:
 class FakeConnection:
     """A WebSocket-shaped connection: text frames in, text frames out."""
 
-    def __init__(self, server: "FakeServer") -> None:
+    def __init__(self, server: FakeServer) -> None:
         self.server = server
         self.queue: list[str] = []
         self.closed = False
@@ -486,7 +486,7 @@ def make_signal() -> TradeSignal:
         symbol="EURUSD",
         timeframe="H1",
         direction="BUY",
-        bar_time=datetime(2025, 6, 2, 10, tzinfo=timezone.utc),
+        bar_time=datetime(2025, 6, 2, 10, tzinfo=UTC),
         entry_price=entry,
         stop_price=entry - 0.0045,
         target_price=entry + 0.0090,

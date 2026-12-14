@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from pydantic import ValidationError
@@ -94,9 +94,9 @@ def session_allows(policy: SessionSettings, now: datetime | None = None) -> tupl
 
     if not policy.enforce:
         return True, "session filter disabled"
-    moment = now or datetime.now(timezone.utc)
+    moment = now or datetime.now(UTC)
     if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=timezone.utc)
+        moment = moment.replace(tzinfo=UTC)
     weekday = moment.weekday()
     if policy.block_weekend and weekday >= 5:
         return False, "weekend"
@@ -428,7 +428,7 @@ class RuntimeConfig:
                 "reconnect": sorted(self.pending_reconnect),
             },
             "load_error": self.load_error,
-            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "generated_at": datetime.now(UTC).isoformat(),
         }
 
     def _section_payload(

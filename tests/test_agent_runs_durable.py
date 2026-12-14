@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from app.agents.base import PersistentAgentRunStore, load_agent_runs
 from app.agents.contracts import AgentRun, EvidenceRef
@@ -17,8 +17,8 @@ def _run(cycle_id: str = "cycle-durable-1", status: str = "OK") -> AgentRun:
         code="NO_OBJECTION",
         message="no objection",
         evidence=(EvidenceRef(source="strategy", ref="EURUSD:H1"),),
-        started_at=datetime(2026, 1, 5, 10, tzinfo=timezone.utc),
-        ended_at=datetime(2026, 1, 5, 10, 0, 1, tzinfo=timezone.utc),
+        started_at=datetime(2026, 1, 5, 10, tzinfo=UTC),
+        ended_at=datetime(2026, 1, 5, 10, 0, 1, tzinfo=UTC),
         duration_ms=120.0,
     )
 
@@ -86,8 +86,8 @@ def test_a_corrupt_row_is_skipped_not_guessed(durable_agent_db, session):
             agent="SCOUT",
             cycle_id="broken",
             status="OK",
-            started_at=datetime(2026, 1, 5, tzinfo=timezone.utc),
-            ended_at=datetime(2026, 1, 5, tzinfo=timezone.utc),
+            started_at=datetime(2026, 1, 5, tzinfo=UTC),
+            ended_at=datetime(2026, 1, 5, tzinfo=UTC),
             payload={"agent": "SCOUT"},  # missing required fields
         )
     )
@@ -102,7 +102,7 @@ def test_retention_prunes_only_runs_older_than_the_window(durable_agent_db, sess
     from app.agents.base import prune_agent_runs
     from app.db.models import AgentRunRecord
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     session.add_all(
         [
             AgentRunRecord(
@@ -141,9 +141,9 @@ def test_retention_can_be_disabled(durable_agent_db, session):
             agent="SCOUT",
             cycle_id="kept",
             status="OK",
-            started_at=datetime(2020, 1, 1, tzinfo=timezone.utc),
-            ended_at=datetime(2020, 1, 1, tzinfo=timezone.utc),
-            created_at=datetime(2020, 1, 1, tzinfo=timezone.utc),
+            started_at=datetime(2020, 1, 1, tzinfo=UTC),
+            ended_at=datetime(2020, 1, 1, tzinfo=UTC),
+            created_at=datetime(2020, 1, 1, tzinfo=UTC),
             payload=_run(cycle_id="kept").to_dict(),
         )
     )

@@ -23,13 +23,14 @@ for entry in (ROOT / "bridge", ROOT / "scripts"):
     if str(entry) not in sys.path:
         sys.path.insert(0, str(entry))
 
-from app.broker.mt5_account import MT5AccountAdapter  # noqa: E402
-from app.broker.mt5_gateway import MT5GatewayClient  # noqa: E402
-from app.broker.models import OrderRequest, OrderSide, OrderType  # noqa: E402
-from app.config import Settings  # noqa: E402
 from mt5_provider.app import create_app  # noqa: E402
 from mt5_provider.settings import ProviderSettings  # noqa: E402
 from verify_mt5_gateway import probe  # noqa: E402
+
+from app.broker.models import OrderRequest, OrderSide, OrderType  # noqa: E402
+from app.broker.mt5_account import MT5AccountAdapter  # noqa: E402
+from app.broker.mt5_gateway import MT5GatewayClient  # noqa: E402
+from app.config import Settings  # noqa: E402
 
 TOKEN = "c" * 32
 ACCOUNT = "11111111-2222-3333-4444-555555555555"

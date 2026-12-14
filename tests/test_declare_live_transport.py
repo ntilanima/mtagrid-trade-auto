@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -35,7 +35,7 @@ def _config(**overrides):
         ctrader_api_approved=True,
         ctrader_credentials_present=True,
         ctrader_account_id="99000123",
-        ctrader_token_expires_at=datetime.now(timezone.utc) + timedelta(days=10),
+        ctrader_token_expires_at=datetime.now(UTC) + timedelta(days=10),
         mt5_enabled=True,
         mt5_bridge_url="http://windows-host:8765",
         mt5_bridge_token=SimpleNamespace(get_secret_value=lambda: "bridge-token"),
@@ -67,7 +67,7 @@ def test_the_conjunction_is_a_blocker_not_a_warning():
 
 
 def test_an_expired_token_blocks_the_ctrader_declaration():
-    past = datetime.now(timezone.utc) - timedelta(minutes=5)
+    past = datetime.now(UTC) - timedelta(minutes=5)
     result = _script().assess(_config(ctrader_token_expires_at=past), "ctrader")
 
     assert result["ok"] is False

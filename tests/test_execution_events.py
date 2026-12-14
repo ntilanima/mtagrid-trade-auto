@@ -9,7 +9,7 @@ dressed up with an inferred history.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy import create_engine
@@ -31,7 +31,7 @@ from app.execution.events import (
 from app.execution.state import DatabaseExecutionStore
 from app.strategies.base import TradeSignal
 
-BAR_TIME = datetime(2025, 6, 2, 10, tzinfo=timezone.utc)
+BAR_TIME = datetime(2025, 6, 2, 10, tzinfo=UTC)
 
 
 def make_config(**overrides) -> Settings:
@@ -510,7 +510,7 @@ def test_a_new_event_sorts_a_row_above_its_older_ledger_update() -> None:
         stage="reconciliation",
         outcome="uncertain",
         code="BROKER_POSITION_MISSING",
-        created_at=datetime(2026, 12, 4, 6, 0, tzinfo=timezone.utc),
+        created_at=datetime(2026, 12, 4, 6, 0, tzinfo=UTC),
     )
 
     timeline = build_timeline(ledger, [event])
@@ -601,7 +601,7 @@ def test_a_legacy_ledger_row_is_reported_as_ledger_only(client, panel) -> None:
 
     from app.execution.state import LedgerEntry
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     panel.store.reserve(
         LedgerEntry(
             client_order_id="sg-legacy-1",

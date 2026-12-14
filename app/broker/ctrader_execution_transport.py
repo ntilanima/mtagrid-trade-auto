@@ -44,11 +44,11 @@ from typing import Any, Protocol
 
 from app.broker.ctrader_account import is_live_host
 from app.broker.ctrader_orders import (
-    CTRADER_EXECUTION_REQUEST_TYPES,
-    CTRADER_READ_REQUEST_TYPES,
     AMEND_POSITION_SLTP_REQ,
     CANCEL_ORDER_REQ,
     CLOSE_POSITION_REQ,
+    CTRADER_EXECUTION_REQUEST_TYPES,
+    CTRADER_READ_REQUEST_TYPES,
     DEAL_LIST_REQ,
     DEAL_LIST_RES,
     NEW_ORDER_REQ,
@@ -68,7 +68,6 @@ from app.broker.ctrader_protocol import (
     PROTO_OA_ASSET_LIST_REQ,
     PROTO_OA_ASSET_LIST_RES,
     CTraderProtocolError,
-    CTraderTimeout,
     InboundMessage,
     RateLimiter,
     asset_currency,
@@ -77,7 +76,7 @@ from app.broker.ctrader_protocol import (
     normalise_money_digits,
     scaled_money,
 )
-from app.broker.ctrader_ws_transport import WebSocketClient, WebSocketConnection
+from app.broker.ctrader_ws_transport import WebSocketClient
 from app.broker.errors import (
     BrokerConnectionError,
     BrokerNotConfigured,

@@ -184,7 +184,7 @@ def test_walk_forward_windows_never_overlap_their_own_test_data():
     for window in windows:
         assert window.train_end == window.test_start
         assert window.train_start >= 260
-    for previous, following in zip(windows, windows[1:]):
+    for previous, following in zip(windows, windows[1:], strict=False):
         assert previous.test_end <= following.test_start
 
 

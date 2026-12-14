@@ -11,9 +11,7 @@ import pytest
 
 from app.accounts import AccountService
 from app.broker.mt5_connection import (
-    MT5ConnectionManager,
     MT5ConnectionState,
-    manager as global_manager,
 )
 
 

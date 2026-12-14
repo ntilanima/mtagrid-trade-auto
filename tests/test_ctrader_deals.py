@@ -9,7 +9,7 @@ window is bounded by the API.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 
@@ -37,7 +37,7 @@ from app.execution.engine import ExecutionEngine
 from app.execution.state import DatabaseExecutionStore
 from app.strategies.base import TradeSignal
 
-BAR_TIME = datetime(2025, 6, 2, 10, tzinfo=timezone.utc)
+BAR_TIME = datetime(2025, 6, 2, 10, tzinfo=UTC)
 
 
 def make_config(**overrides) -> Settings:
@@ -110,7 +110,7 @@ def open_and_close(adapter) -> str:
     assert position is None
     from app.broker.models import OrderRequest, OrderType
 
-    spec = adapter.instrument("EURUSD")
+    adapter.instrument("EURUSD")
     quote = adapter.quote("EURUSD")
     request = OrderRequest(
         client_order_id="sg-deal-test",

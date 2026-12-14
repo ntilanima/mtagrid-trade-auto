@@ -11,7 +11,7 @@ worse than no guard, because it would be believed.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pandas as pd
 import pytest
@@ -41,7 +41,7 @@ from app.market_data.guard import (
     DataGuard,
 )
 
-START = datetime(2026, 12, 7, 6, 0, tzinfo=timezone.utc)
+START = datetime(2026, 12, 7, 6, 0, tzinfo=UTC)
 
 
 def bars(count: int = 30, *, start: datetime = START, duplicate: bool = False) -> pd.DataFrame:
@@ -183,7 +183,7 @@ def test_gaps_are_reported_but_only_blocked_when_the_policy_says_so():
 def test_a_stale_bar_is_refused_when_a_reference_clock_is_supplied():
     """H1 allows 3 bars of slack = 180 minutes; this bar is 13 hours old."""
 
-    verdict = judge(now=datetime(2026, 12, 9, 0, 0, tzinfo=timezone.utc))
+    verdict = judge(now=datetime(2026, 12, 9, 0, 0, tzinfo=UTC))
 
     assert verdict.status == STATUS_BLOCKED
     assert verdict.code == DATA_STALE
@@ -192,7 +192,7 @@ def test_a_stale_bar_is_refused_when_a_reference_clock_is_supplied():
 
 def test_a_current_bar_passes():
     # The last bar is 11:00; 11:30 is inside the 180-minute allowance.
-    verdict = judge(now=datetime(2026, 12, 7, 11, 30, tzinfo=timezone.utc))
+    verdict = judge(now=datetime(2026, 12, 7, 11, 30, tzinfo=UTC))
 
     assert verdict.ok is True
     assert verdict.checks["FRESH"] is True
@@ -316,11 +316,11 @@ def test_a_worker_produces_no_signal_from_duplicate_bars(clean_db):
 
     def duplicated_rows(symbol, timeframe, limit):
         # Two bars share a timestamp: the ambiguity a broker re-send produces.
-        stamp = datetime(2026, 1, 5, tzinfo=timezone.utc).timestamp()
+        stamp = datetime(2026, 1, 5, tzinfo=UTC).timestamp()
         return [
             {
                 "timestamp": datetime.fromtimestamp(
-                    stamp + (index // 2) * 3600, tz=timezone.utc
+                    stamp + (index // 2) * 3600, tz=UTC
                 ),
                 "open": 1.1,
                 "high": 1.1005,

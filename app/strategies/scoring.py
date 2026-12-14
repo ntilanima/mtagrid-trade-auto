@@ -268,7 +268,7 @@ def _ema_stack(row: Any, config: ScoringConfig) -> tuple[int, float, str] | None
     values = [_value(row, f"ema{span}") for span in spans]
     if any(value is None for value in values):
         return None
-    pairs = list(zip(values, values[1:]))
+    pairs = list(zip(values, values[1:], strict=False))
     up = sum(1 for fast, slow in pairs if fast > slow)
     down = sum(1 for fast, slow in pairs if fast < slow)
     if up == down:

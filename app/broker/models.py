@@ -17,7 +17,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from enum import Enum
 from typing import Any
@@ -91,7 +91,7 @@ class OrderSide(str, Enum):
         return 1 if self is OrderSide.BUY else -1
 
     @property
-    def opposite(self) -> "OrderSide":
+    def opposite(self) -> OrderSide:
         return OrderSide.SELL if self is OrderSide.BUY else OrderSide.BUY
 
 
@@ -306,7 +306,7 @@ class Quote:
     symbol: str
     bid: float
     ask: float
-    time: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    time: datetime = field(default_factory=lambda: datetime.now(UTC))
 
     def __post_init__(self) -> None:
         _positive("bid", self.bid)
@@ -453,7 +453,7 @@ class OrderResult:
     commission: float | None = None
     swap: float | None = None
     profit: float | None = None
-    recorded_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    recorded_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     raw: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
     @property
@@ -653,7 +653,7 @@ class ReconciliationReport:
     volume_mismatch: tuple[str, ...] = ()
     unprotected: tuple[str, ...] = ()
     daily: Mapping[str, Any] | None = None
-    checked_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    checked_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
     @property
     def clean(self) -> bool:

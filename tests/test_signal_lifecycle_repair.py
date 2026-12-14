@@ -14,6 +14,7 @@ from app.execution.account_engine import AccountExecutionEngine
 from app.execution.control import InMemoryExecutionControl
 from app.execution.signals import expiry_for
 from app.execution.state import InMemoryExecutionStore
+from app.market_clock import effective_now
 from app.market_data.storage import upsert_candles
 from app.paper.adapter import PaperExecutionAdapter
 from app.risk.gate import RiskContext
@@ -135,7 +136,9 @@ def test_slippage_is_not_measured_against_another_timeframe(clean_db):
 
 
 def test_the_worker_refuses_a_stale_bar_before_any_signal(clean_db):
-    old = datetime.now(UTC) - timedelta(hours=4)
+    #: Anchor to market time: on a weekend the clock stops at the Friday close,
+    #: and bars dated after it would be impossible data rather than stale data.
+    old = effective_now(datetime.now(UTC)) - timedelta(hours=4)
 
     def old_rows(symbol, timeframe, limit):
         return [

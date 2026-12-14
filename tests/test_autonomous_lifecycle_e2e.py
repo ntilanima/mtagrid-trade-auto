@@ -25,7 +25,8 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
-from test_engine_worker import SYMBOL, FakeAdapter, settings as worker_settings
+from test_engine_worker import SYMBOL, FakeAdapter
+from test_engine_worker import settings as worker_settings
 
 from app.broker.models import OrderResult, OrderStatus, Position, Quote
 from app.db.database import SessionLocal

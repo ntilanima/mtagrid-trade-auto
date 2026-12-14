@@ -35,9 +35,10 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta, timezone
-from typing import Any, Mapping, Protocol
+from datetime import UTC, datetime, timedelta
+from typing import Any, Protocol
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -87,7 +88,7 @@ class AuthorisationError(BrokerError):
 
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _canonical(payload: Mapping[str, Any]) -> bytes:
@@ -320,8 +321,8 @@ class ExecutionAuthorisationToken:
             ),
             "client_order_id": self.client_order_id,
             "issued_by": self.issued_by,
-            "issued_at": self.issued_at.astimezone(timezone.utc).isoformat(),
-            "expires_at": self.expires_at.astimezone(timezone.utc).isoformat(),
+            "issued_at": self.issued_at.astimezone(UTC).isoformat(),
+            "expires_at": self.expires_at.astimezone(UTC).isoformat(),
             "evidence": dict(self.evidence or {}),
         }
 
@@ -347,15 +348,15 @@ class ExecutionAuthorisationToken:
             "direction": self.direction,
             "volume": self.volume,
             "issued_by": self.issued_by,
-            "issued_at": self.issued_at.astimezone(timezone.utc).isoformat(),
-            "expires_at": self.expires_at.astimezone(timezone.utc).isoformat(),
+            "issued_at": self.issued_at.astimezone(UTC).isoformat(),
+            "expires_at": self.expires_at.astimezone(UTC).isoformat(),
             "expired": now >= self.expires_at,
             "evidence_keys": sorted((self.evidence or {}).keys()),
         }
 
 
     @classmethod
-    def from_dict(cls, raw: Mapping[str, Any]) -> "ExecutionAuthorisationToken":
+    def from_dict(cls, raw: Mapping[str, Any]) -> ExecutionAuthorisationToken:
         """Parse a token, refusing anything unknown or malformed.
 
         Strictness is the point: a permissive parser leaves an unverified field.
@@ -394,7 +395,7 @@ class ExecutionAuthorisationToken:
         def _moment(name: str) -> datetime:
             value = raw.get(name)
             if isinstance(value, datetime):
-                return value.astimezone(timezone.utc)
+                return value.astimezone(UTC)
             try:
                 parsed = datetime.fromisoformat(str(value))
             except ValueError as exc:
@@ -403,8 +404,8 @@ class ExecutionAuthorisationToken:
                     code="AUTHORISATION_MALFORMED",
                 ) from exc
             if parsed.tzinfo is None:
-                parsed = parsed.replace(tzinfo=timezone.utc)
-            return parsed.astimezone(timezone.utc)
+                parsed = parsed.replace(tzinfo=UTC)
+            return parsed.astimezone(UTC)
 
         def _optional_float(name: str) -> float | None:
             value = raw.get(name)
@@ -490,7 +491,7 @@ class ExecutionAuthorisationAuthority:
     ) -> ExecutionAuthorisationToken:
         """Bind one decision into a token. Verifies nothing; that is the executor's job."""
 
-        moment = (now or _utcnow()).astimezone(timezone.utc)
+        moment = (now or _utcnow()).astimezone(UTC)
         ttl = float(request.ttl_seconds or AUTHORISATION_DEFAULT_TTL_SECONDS)
         if ttl <= 0 or ttl > 300:
             raise AuthorisationError(
@@ -628,7 +629,7 @@ def _verify(
         )
 
     # 2 — expiry, with a small tolerance for clock drift.
-    moment = (now or _utcnow()).astimezone(timezone.utc)
+    moment = (now or _utcnow()).astimezone(UTC)
     if moment > token.expires_at + timedelta(seconds=CLOCK_SKEW_SECONDS):
         return _refuse(
             "AUTHORISATION_EXPIRED",
@@ -772,7 +773,7 @@ def _verify(
 
 
 def verify_authorisation(
-    token: "ExecutionAuthorisationToken | Mapping[str, Any] | None",
+    token: ExecutionAuthorisationToken | Mapping[str, Any] | None,
     expectation: AuthorisationExpectation,
     *,
     config: Settings | None = None,

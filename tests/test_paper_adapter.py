@@ -9,7 +9,7 @@ a lot grid or a starting balance would be the same class of defect as the
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pandas as pd
 import pytest
@@ -44,7 +44,7 @@ def _account(name: str = "Adapter paper account", **overrides) -> dict:
 
 
 def _store(closes: list[float]) -> None:
-    begin = datetime.now(timezone.utc) - timedelta(hours=len(closes))
+    begin = datetime.now(UTC) - timedelta(hours=len(closes))
     frame = pd.DataFrame(
         {
             "timestamp": [begin + timedelta(hours=i) for i in range(len(closes))],
@@ -130,7 +130,7 @@ def test_a_market_buy_fills_at_the_ask_and_lands_in_the_ledger(clean_db):
         timeframe=TIMEFRAME,
         strategy="fake",
         risk_amount=50.0,
-        bar_time=datetime.now(timezone.utc) - timedelta(hours=1),
+        bar_time=datetime.now(UTC) - timedelta(hours=1),
     )
 
     result = adapter.submit_market_order(_request())

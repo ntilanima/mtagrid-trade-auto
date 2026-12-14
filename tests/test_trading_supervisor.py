@@ -14,7 +14,7 @@ Three properties are the whole point:
 from __future__ import annotations
 
 import threading
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -255,7 +255,7 @@ def test_the_supervisor_issues_the_token_the_executor_would_verify():
             target_price=1.09110,
         ),
         public_key=issuer.public_key,
-        now=datetime.now(timezone.utc),
+        now=datetime.now(UTC),
     )
     assert verdict.ok is True, verdict.code
 
@@ -290,7 +290,7 @@ def test_a_token_from_this_supervisor_is_refused_by_a_different_deployment():
             target_price=1.09110,
         ),
         public_key=stranger.public_key,
-        now=datetime.now(timezone.utc),
+        now=datetime.now(UTC),
     )
 
     assert verdict.code == "AUTHORISATION_BAD_SIGNATURE"

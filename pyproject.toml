@@ -21,10 +21,15 @@ ignore = [
     "B008",  # FastAPI's Depends()/Query() in defaults is the documented idiom
     "E402",  # module level import not at top — several modules import lazily by design
     "B904",  # raise ... from — existing refusal paths are being migrated separately
+    "E501",  # line length is a readability target, not a formatting gate (see above)
+    "UP042",  # str+Enum is the existing contract; StrEnum changes str() and JSON output
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = ["B011"]  # assert False is fine in a test that documents a dead path
+"tests/*" = [
+    "B011",  # assert False is fine in a test that documents a dead path
+    "B017",  # pytest.raises(Exception) is how a test pins a refusal without its type
+]
 
 [tool.mypy]
 python_version = "3.13"

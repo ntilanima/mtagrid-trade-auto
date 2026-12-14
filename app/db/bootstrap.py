@@ -29,8 +29,8 @@ from sqlalchemy import (
 from sqlalchemy.engine import Engine
 from sqlalchemy.schema import CreateIndex
 
-from app.db.database import Base
 from app.db import models  # noqa: F401  (register metadata)
+from app.db.database import Base
 
 logger = logging.getLogger(__name__)
 

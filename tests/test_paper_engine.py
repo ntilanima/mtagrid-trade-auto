@@ -9,7 +9,7 @@ carries the money, and no broker adapter, credential or socket is involved.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 
 import pytest
 
@@ -44,7 +44,9 @@ class AlwaysLong(Strategy):
             symbol=SYMBOL,
             timeframe=TIMEFRAME,
             direction="BUY",
-            bar_time=datetime.now(timezone.utc),
+            #: The signal belongs to the bar it was evaluated on, like every real
+            #: strategy. A wall-clock time here gives the position no later bars.
+            bar_time=prepared["timestamp"].iloc[index].to_pydatetime(),
             entry_price=close,
             stop_price=round(close - 0.0050, 5),
             target_price=round(close + 0.0100, 5),
@@ -141,7 +143,9 @@ def test_the_engine_manages_the_position_it_opened(clean_db, monkeypatch):
         # The setup is on the newest bar, so there is no *later* bar to settle
         # against yet. Backdate the signal bar to give the settler two bars, then
         # move the stop above the market: the next read must close the trade.
-        position.bar_time = datetime.now(timezone.utc) - timedelta(hours=2)
+        #: Backdate against the bar grid, not the wall clock: a weekend has no
+        #: bar after "now - 2h", so settlement would have nothing to read.
+        position.bar_time = position.bar_time - timedelta(hours=2)
         ledger.session.commit()
         ledger.modify_position(
             position_id, stop_price=round(float(position.entry_price) + 0.0100, 6)

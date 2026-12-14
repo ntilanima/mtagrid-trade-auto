@@ -26,7 +26,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from app.accounts import AccountError, AccountService
-from app.execution.control import DatabaseExecutionControl, GLOBAL_SCOPE
+from app.execution.control import GLOBAL_SCOPE, DatabaseExecutionControl
 from app.risk.account_state import AccountDailyStateService
 
 logger = logging.getLogger(__name__)

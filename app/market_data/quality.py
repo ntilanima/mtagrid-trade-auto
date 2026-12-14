@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import numpy as np
 import pandas as pd
@@ -35,7 +35,7 @@ def floor_to_timeframe(moment: datetime, timeframe: str) -> datetime:
     """Floor a timezone-aware datetime to the start of its candle."""
 
     minutes = timeframe_minutes(timeframe)
-    moment = moment.astimezone(timezone.utc).replace(second=0, microsecond=0)
+    moment = moment.astimezone(UTC).replace(second=0, microsecond=0)
     if minutes >= 1440:
         return moment.replace(hour=0, minute=0)
     total = moment.hour * 60 + moment.minute
@@ -188,7 +188,7 @@ def quality_report(
     coverage = round(100.0 * len(inside) / len(expected), 2) if len(expected) else 0.0
 
     last = frame["timestamp"].max()
-    current = now or datetime.now(timezone.utc)
+    current = now or datetime.now(UTC)
     age_minutes = max(0.0, (current - last.to_pydatetime()).total_seconds() / 60.0)
 
     source = str(frame["source"].iloc[0]) if "source" in frame.columns else "unknown"

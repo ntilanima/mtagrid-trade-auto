@@ -18,13 +18,13 @@ and this snapshot says where it lives instead of pretending to have it.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from app.accounts import AccountService
 from app.analytics.ledger import performance
 from app.config import settings
-from app.execution.control import DatabaseExecutionControl, GLOBAL_SCOPE
+from app.execution.control import GLOBAL_SCOPE, DatabaseExecutionControl
 from app.execution.history import order_counts_today, orders_for_account, recent_events
 from app.execution.state import OPEN_STATUSES
 from app.observability.notifications import get_notifier
@@ -139,7 +139,7 @@ def snapshot(
                 open_orders.append({**order, "account_name": account["name"]})
 
     return {
-        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "generated_at": datetime.now(UTC).isoformat(),
         "source": {
             "kind": "durable",
             "broker_io": False,

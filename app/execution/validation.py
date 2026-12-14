@@ -8,13 +8,14 @@ demo path can be trusted.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
+from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.db.models import PaperPosition, PaperTrade
+from app.db.models import PaperTrade
 from app.paper.service import PaperTradingService
 
 VOLUME_TOLERANCE = 1e-9
@@ -22,7 +23,7 @@ ENTRY_TOLERANCE_PIPS = 2.0
 
 
 def _start_of_day(now: datetime | None = None) -> datetime:
-    moment = now or datetime.now(timezone.utc)
+    moment = now or datetime.now(UTC)
     return moment.replace(hour=0, minute=0, second=0, microsecond=0)
 
 

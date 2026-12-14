@@ -13,7 +13,7 @@ incremental updates and reproducible backtests possible.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import numpy as np
 import pandas as pd
@@ -26,7 +26,7 @@ from app.market_data.instruments import (
 )
 from app.market_data.quality import session_open_mask
 
-ANCHOR = datetime(2024, 1, 1, tzinfo=timezone.utc)
+ANCHOR = datetime(2024, 1, 1, tzinfo=UTC)
 
 _BASE_PRICE = {
     "EURUSD": 1.0850,
@@ -66,7 +66,7 @@ _MAX_FAST_BARS = 6000
 
 def _timeline(timeframe: str, end: datetime) -> pd.DatetimeIndex:
     minutes = TIMEFRAMES[timeframe]
-    end = end.astimezone(timezone.utc).replace(second=0, microsecond=0)
+    end = end.astimezone(UTC).replace(second=0, microsecond=0)
     if minutes >= 1440:
         end = end.replace(hour=0, minute=0)
     else:
@@ -100,7 +100,7 @@ def generate_synthetic_candles(
         raise ValueError("limit must be at least 1")
 
     minutes = TIMEFRAMES[timeframe]
-    end = end or datetime.now(timezone.utc)
+    end = end or datetime.now(UTC)
     index = _timeline(timeframe, end)
     if len(index) == 0:
         raise ValueError("Synthetic timeline is empty for the requested end time")

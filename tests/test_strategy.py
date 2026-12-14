@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from datetime import UTC
 
 import pytest
 
@@ -72,9 +73,10 @@ def test_insufficient_history_returns_none():
 
 
 def generate_small_frame():
+    from datetime import datetime
+
     from app.market_data.synthetic import generate_synthetic_candles
-    from datetime import datetime, timezone
 
     return generate_synthetic_candles(
-        "EURUSD", "H1", 100, end=datetime(2025, 6, 1, tzinfo=timezone.utc)
+        "EURUSD", "H1", 100, end=datetime(2025, 6, 1, tzinfo=UTC)
     )

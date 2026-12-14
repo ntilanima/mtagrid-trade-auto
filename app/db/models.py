@@ -6,7 +6,7 @@ There is no model for live orders, fills or account funding.
 
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 
 from sqlalchemy import (
     JSON,
@@ -29,7 +29,7 @@ from app.db.database import Base
 
 
 def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 class CandleRecord(Base):
@@ -114,7 +114,7 @@ class BacktestRun(Base):
         DateTime(timezone=True), default=_utc_now
     )
 
-    trades: Mapped[list["BacktestTrade"]] = relationship(
+    trades: Mapped[list[BacktestTrade]] = relationship(
         back_populates="run", cascade="all, delete-orphan"
     )
 

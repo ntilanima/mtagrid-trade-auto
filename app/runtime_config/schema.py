@@ -445,7 +445,7 @@ class StrategySettings(BaseModel):
     )
 
     @model_validator(mode="after")
-    def _consistency(self) -> "StrategySettings":
+    def _consistency(self) -> StrategySettings:
         if self.ema_slow <= self.ema_fast:
             raise ValueError("slow EMA must be greater than the fast EMA")
         if not 0 <= self.rsi_buy_min < self.rsi_buy_max <= 100:
@@ -637,17 +637,19 @@ class MarketUniverseSettings(BaseModel):
 class StrategyIntelligenceSettings(BaseModel):
     """Autonomous strategy selection: which registered strategies may operate.
 
-    In ``hybrid`` (the default) the system selects from the approved pool; in
-    ``automatic`` from every enabled strategy; in ``manual`` exactly the pool.
+    In ``manual`` (the default) the account keeps the strategy it was configured
+    with until an operator opts in; ``hybrid`` selects from the approved pool by
+    market regime; ``automatic`` selects from every enabled strategy.
     These are *selection* policies — no value here can widen a risk limit.
     """
 
     mode: Literal["automatic", "manual", "hybrid"] = text(
-        "hybrid",
+        "manual",
         label="Strategy mode",
         help_text=(
+            "manual: the account's configured strategy only (default). "
             "hybrid: the system selects from the approved pool by market regime. "
-            "automatic: selects from every enabled strategy. manual: exactly the pool."
+            "automatic: selects from every enabled strategy."
         ),
         options=("automatic", "manual", "hybrid"),
     )

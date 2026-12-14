@@ -14,7 +14,7 @@ broker actually settled (``profit`` reported). Three rules keep it honest:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
@@ -110,7 +110,7 @@ def performance(
     """Realised performance over the last ``days`` days (UTC)."""
 
     window = max(1, int(days))
-    since = datetime.now(timezone.utc) - timedelta(days=window)
+    since = datetime.now(UTC) - timedelta(days=window)
     db = (session_factory or SessionLocal)()
     try:
         query = select(ExecutionRecord).where(ExecutionRecord.updated_at >= since)
@@ -132,7 +132,7 @@ def performance(
         report.net += profit
         day = (row.updated_at or row.created_at)
         if day.tzinfo is None:
-            day = day.replace(tzinfo=timezone.utc)
+            day = day.replace(tzinfo=UTC)
         bucket = buckets.setdefault(
             day.date().isoformat(), {"day": day.date().isoformat(), "net": 0.0, "trades": 0}
         )

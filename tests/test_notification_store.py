@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from pydantic import SecretStr
@@ -186,7 +186,7 @@ def test_retention_removes_old_events(clean_db, silent):
             severity="info",
             category="engine",
             delivery_status="skipped",
-            occurred_at=datetime.now(timezone.utc) - timedelta(days=40),
+            occurred_at=datetime.now(UTC) - timedelta(days=40),
         )
         session.add(old)
         session.commit()
@@ -275,7 +275,7 @@ def test_retention_can_be_applied_over_http(client, clean_db, silent):
                 severity="info",
                 category="engine",
                 delivery_status="skipped",
-                occurred_at=datetime.now(timezone.utc) - timedelta(days=60),
+                occurred_at=datetime.now(UTC) - timedelta(days=60),
             )
         )
         session.commit()

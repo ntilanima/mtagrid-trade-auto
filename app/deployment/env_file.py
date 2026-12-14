@@ -22,7 +22,7 @@ from __future__ import annotations
 import os
 import shutil
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 __all__ = [
@@ -154,7 +154,7 @@ def rewrite_env(
     if updated == original:
         return EnvWrite(path=target, changed=False, backup=None)
 
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
     backup = root / stamp / f".env.{label}"
     backup.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(target, backup)

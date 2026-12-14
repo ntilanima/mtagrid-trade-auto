@@ -24,8 +24,9 @@ Two rules, both inherited from the layer it extends:
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any
 
 from app.broker.models import InstrumentSpec
 from app.config import Settings, settings

@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from app.broker.errors import BrokerError
 from app.broker.models import ExecutionMode
@@ -38,7 +38,7 @@ logger = logging.getLogger(__name__)
 
 def _refusal(reason: str, detail: str, **extra) -> dict:
     return {
-        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "generated_at": datetime.now(UTC).isoformat(),
         "executed": False,
         "orders_submitted": 0,
         "reason": reason,
@@ -83,7 +83,7 @@ def _agent_gate(
     spread_pips: float | None = None
     if quote is not None:
         quote_age_minutes = max(
-            0.0, (datetime.now(timezone.utc) - quote.time).total_seconds() / 60.0
+            0.0, (datetime.now(UTC) - quote.time).total_seconds() / 60.0
         )
         try:
             spread_pips = quote.spread_pips(
@@ -335,7 +335,7 @@ def run_cycle(
         signal = enrich_signal(signal, timeframe=timeframe)
     if signal is None:
         return {
-            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "generated_at": datetime.now(UTC).isoformat(),
             "executed": False,
             "orders_submitted": 0,
             "reason": "NO_SIGNAL",
@@ -377,7 +377,7 @@ def run_cycle(
     payload = report.to_dict()
     payload.update(
         {
-            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "generated_at": datetime.now(UTC).isoformat(),
             "executed": True,
             "orders_submitted": len(report.results),
             "reason": "SUBMITTED" if report.accepted else "REJECTED",
@@ -548,7 +548,7 @@ def submit_ticket(
         # than an invented "TICK" value the gate would refuse.
         timeframe=cfg.default_timeframe,
         direction=direction,
-        bar_time=datetime.now(timezone.utc).replace(microsecond=0),
+        bar_time=datetime.now(UTC).replace(microsecond=0),
         entry_price=entry,
         stop_price=stop,
         target_price=target,
@@ -604,7 +604,7 @@ def submit_ticket(
     payload = report.to_dict()
     payload.update(
         {
-            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "generated_at": datetime.now(UTC).isoformat(),
             "executed": True,
             "reason": "SUBMITTED" if report.accepted else "REJECTED",
             "broker": broker,
@@ -630,7 +630,6 @@ def close_demo_position(
     """Close one demo position.  Reducing exposure never needs a new opt-in,
     but it still needs the authorisation gate and a typed confirmation."""
 
-    cfg = config or settings
     refused = _confirm(confirmation)
     if refused is not None:
         return refused
@@ -662,7 +661,7 @@ def close_demo_position(
         },
     )
     return {
-        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "generated_at": datetime.now(UTC).isoformat(),
         "executed": True,
         "reason": "CLOSED" if result.accepted else "REJECTED",
         "broker": name,

@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pandas as pd
 
@@ -87,14 +87,14 @@ class CTraderFeedState:
     def record_attempt(self, symbol: str, timeframe: str) -> None:
         with self._lock:
             self.attempts += 1
-            self.last_attempt_at = datetime.now(timezone.utc).isoformat()
+            self.last_attempt_at = datetime.now(UTC).isoformat()
             self.last_symbol = symbol
             self.last_timeframe = timeframe
 
     def record_success(self, symbol: str, timeframe: str, frame: pd.DataFrame) -> None:
         with self._lock:
             self.successes += 1
-            self.last_success_at = datetime.now(timezone.utc).isoformat()
+            self.last_success_at = datetime.now(UTC).isoformat()
             self.last_bar_at = pd.Timestamp(frame["timestamp"].max()).isoformat()
             self.last_symbol = symbol
             self.last_timeframe = timeframe
@@ -103,7 +103,7 @@ class CTraderFeedState:
 
     def record_failure(self, symbol: str, timeframe: str, exc: Exception) -> None:
         with self._lock:
-            self.last_attempt_at = datetime.now(timezone.utc).isoformat()
+            self.last_attempt_at = datetime.now(UTC).isoformat()
             self.last_symbol = symbol
             self.last_timeframe = timeframe
             self.last_error = f"{type(exc).__name__}: {str(exc)[:200]}"
@@ -276,7 +276,7 @@ class CTraderReadOnlyProvider(MarketDataProvider):
 
             digits = get_instrument(symbol).digits
             frame = build_trendbars_frame(bars, symbol, timeframe, self.name, digits)
-            frame = drop_unclosed_bars(frame, timeframe, datetime.now(timezone.utc))
+            frame = drop_unclosed_bars(frame, timeframe, datetime.now(UTC))
             if frame.empty:
                 raise CTraderError(
                     f"cTrader returned no closed {symbol} {timeframe} candles. "
@@ -304,8 +304,8 @@ class CTraderReadOnlyProvider(MarketDataProvider):
         if expires_at is None:
             return {"token_valid": None, "token_expires_in_seconds": None}
         if expires_at.tzinfo is None:
-            expires_at = expires_at.replace(tzinfo=timezone.utc)
-        remaining = int((expires_at - datetime.now(timezone.utc)).total_seconds())
+            expires_at = expires_at.replace(tzinfo=UTC)
+        remaining = int((expires_at - datetime.now(UTC)).total_seconds())
         return {"token_valid": remaining > 0, "token_expires_in_seconds": remaining}
 
     def close(self) -> None:
@@ -328,9 +328,9 @@ class CTraderReadOnlyProvider(MarketDataProvider):
             try:
                 last = datetime.fromisoformat(state["last_bar_at"])
                 if last.tzinfo is None:
-                    last = last.replace(tzinfo=timezone.utc)
+                    last = last.replace(tzinfo=UTC)
                 age_minutes = round(
-                    (datetime.now(timezone.utc) - last).total_seconds() / 60.0, 1
+                    (datetime.now(UTC) - last).total_seconds() / 60.0, 1
                 )
             except ValueError:  # pragma: no cover - defensive
                 age_minutes = None

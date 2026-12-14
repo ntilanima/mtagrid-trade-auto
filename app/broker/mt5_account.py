@@ -23,11 +23,11 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from app.broker.base import BrokerAdapter
-from app.broker.errors import BrokerRejected, LiveTradingRefused
+from app.broker.errors import BrokerError, BrokerRejected, LiveTradingRefused
 from app.broker.models import (
     AccountInfo,
     Environment,
@@ -182,10 +182,7 @@ class MT5AccountAdapter(BrokerAdapter):
         # Fail closed in both directions: the gateway must *say* the environment
         # matches the one this account declared. A payload that omits it, or a
         # demo payload on a live account (and vice versa), is refused.
-        from app.broker.mt5_connection import (
-            verify_demo_environment,
-            verify_live_environment,
-        )
+        from app.broker.mt5_connection import verify_live_environment
 
         if self._environment == "live":
             verified, reason = verify_live_environment(raw)
@@ -322,7 +319,7 @@ class MT5AccountAdapter(BrokerAdapter):
                     stop_price=float(row["sl"]) if row.get("sl") else None,
                     target_price=float(row["tp"]) if row.get("tp") else None,
                     opened_at=(
-                        datetime.fromtimestamp(int(opened), tz=timezone.utc)
+                        datetime.fromtimestamp(int(opened), tz=UTC)
                         if opened
                         else None
                     ),

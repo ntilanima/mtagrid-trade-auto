@@ -28,10 +28,10 @@ Rules
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from typing import Any, Mapping
+from datetime import UTC, datetime
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
@@ -72,7 +72,7 @@ OUTCOMES: tuple[str, ...] = ("ok", "info", "pending", "rejected", "uncertain")
 
 
 def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 @dataclass(frozen=True)
@@ -378,7 +378,7 @@ def _newest(*values: Any) -> str | None:
         if parsed.tzinfo is None:
             # SQLite hands back naive datetimes; treat them as UTC so a naive
             # ledger timestamp and an aware event timestamp remain comparable.
-            parsed = parsed.replace(tzinfo=timezone.utc)
+            parsed = parsed.replace(tzinfo=UTC)
         if best is None or parsed > best:
             best = parsed
             best_text = text

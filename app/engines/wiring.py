@@ -30,7 +30,8 @@ must have an adapter and an execution engine, or the mode is not executable.
 
 from __future__ import annotations
 
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 __all__ = [
     "BROKER_MODES",

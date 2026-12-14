@@ -14,9 +14,10 @@ heartbeats and market data stay live) but refuses new entries, and says why.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Mapping
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pandas as pd
 
@@ -561,7 +562,7 @@ class EngineWorker:
         ):
             return list(self.symbols)
 
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         ttl = float(getattr(scanner.config, "reassess_seconds", 300) or 300)
         if (
             self._universe_at is not None
@@ -739,8 +740,8 @@ class EngineWorker:
                 moment = None
             if moment is not None:
                 if moment.tzinfo is None:
-                    moment = moment.replace(tzinfo=timezone.utc)
-                age = (datetime.now(timezone.utc) - moment).total_seconds()
+                    moment = moment.replace(tzinfo=UTC)
+                age = (datetime.now(UTC) - moment).total_seconds()
 
         return evaluate_policies(
             facts,
@@ -788,9 +789,8 @@ class EngineWorker:
         # A backfill or replay that legitimately carries old bars belongs in the
         # backtester, not in an executable plan.
         from datetime import datetime as _datetime
-        from datetime import timezone as _timezone
 
-        now = _datetime.now(_timezone.utc)
+        now = _datetime.now(UTC)
         verdict = self.data_guard.evaluate(
             symbol=symbol,
             timeframe=timeframe,
@@ -798,23 +798,33 @@ class EngineWorker:
             now=now,
         )
         self.last_data_verdict = verdict
+        #: The guard already measured the age, and it is the adjudicator: it counts
+        #: the weekly market closure as closed time, so a Friday close is not stale
+        #: on a weekend. Re-deriving the age here would let the risk gate refuse
+        #: data the guard just passed — two layers, two answers.
+        age = None
+        facts = getattr(verdict, "facts", None) or {}
         try:
-            from app.market_data.instruments import timeframe_minutes as _tf_minutes
+            age = float(facts["bar_age_minutes"])
+        except (KeyError, TypeError, ValueError):
+            age = None
+        if age is None:
+            try:
+                from app.market_data.instruments import timeframe_minutes as _tf_minutes
 
-            last_bar = frame["timestamp"].max()
-            last_dt = (
-                last_bar.to_pydatetime()
-                if hasattr(last_bar, "to_pydatetime")
-                else last_bar
-            )
-            if last_dt.tzinfo is None:
-                last_dt = last_dt.replace(tzinfo=_timezone.utc)
-            bar_close = last_dt + timedelta(minutes=_tf_minutes(timeframe))
-            self.last_bar_age_minutes = max(
-                0.0, (now - bar_close).total_seconds() / 60.0
-            )
-        except Exception:  # noqa: BLE001 - risk context can omit an unreadable age
-            self.last_bar_age_minutes = None
+                last_bar = frame["timestamp"].max()
+                last_dt = (
+                    last_bar.to_pydatetime()
+                    if hasattr(last_bar, "to_pydatetime")
+                    else last_bar
+                )
+                if last_dt.tzinfo is None:
+                    last_dt = last_dt.replace(tzinfo=UTC)
+                bar_close = last_dt + timedelta(minutes=_tf_minutes(timeframe))
+                age = max(0.0, (now - bar_close).total_seconds() / 60.0)
+            except Exception:  # noqa: BLE001 - risk context can omit an unreadable age
+                age = None
+        self.last_bar_age_minutes = age
         if not verdict.ok:
             summary.notes.append(
                 f"{symbol} {timeframe}: {verdict.code} ({verdict.message})"
@@ -1084,9 +1094,9 @@ class EngineWorker:
         quote_age_minutes: float | None = None
         if isinstance(quote_time, datetime):
             if quote_time.tzinfo is None:
-                quote_time = quote_time.replace(tzinfo=timezone.utc)
+                quote_time = quote_time.replace(tzinfo=UTC)
             quote_age_minutes = max(
-                0.0, (datetime.now(timezone.utc) - quote_time).total_seconds() / 60.0
+                0.0, (datetime.now(UTC) - quote_time).total_seconds() / 60.0
             )
         context, facts = build_context(
             self.adapter,

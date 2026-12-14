@@ -23,7 +23,6 @@ from pydantic import BaseModel, Field
 
 from app.config import settings
 from app.deployment import env_secrets, mt5_transport
-from app.deployment.mt5_transport import SIMULATED_KEY, TOKEN_KEY, URL_KEY
 from app.deployment.preflight import report
 from app.runtime_config.store import SettingsStore
 

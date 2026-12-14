@@ -22,19 +22,18 @@ from __future__ import annotations
 
 import logging
 import threading
-import time
-from datetime import datetime, timezone
-from typing import Any, Callable, Mapping  # noqa: F401 - Mapping is used in checks
+from collections.abc import Callable, Mapping  # noqa: F401 - Mapping is used in checks
+from datetime import UTC, datetime
+from typing import Any
 
 from app.config import settings
 from app.engines.process import ProcessEngineRunner, ProcessHandle
+from app.engines.service import EngineService
 from app.engines.state import (
-    ACTIVE_STATES,
     EngineState,
     EngineStateError,
     EngineTransitionError,
 )
-from app.engines.service import EngineService
 from app.observability import notifications
 
 __all__ = ["EngineSupervisor", "SupervisorError", "supervisor"]
@@ -64,7 +63,7 @@ class _Running:
         self.worker = worker
         self.stop = stop
         self.thread = thread
-        self.started_at = datetime.now(timezone.utc)
+        self.started_at = datetime.now(UTC)
 
 
 class EngineSupervisor:
@@ -119,7 +118,7 @@ class EngineSupervisor:
 
     def status(self) -> dict[str, Any]:
         engines = self.service.list()
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         for engine in engines:
             if self.process_mode:
                 engine["thread_alive"] = self.live(engine["engine_id"])
@@ -144,7 +143,7 @@ class EngineSupervisor:
                     if moment.tzinfo is None:
                         # SQLite hands back naive timestamps even for
                         # ``DateTime(timezone=True)``; they are UTC by contract.
-                        moment = moment.replace(tzinfo=timezone.utc)
+                        moment = moment.replace(tzinfo=UTC)
                     age = (now - moment).total_seconds()
                     engine["seconds_since_tick"] = round(age, 1)
                     engine["stale"] = bool(

@@ -17,7 +17,7 @@ drawdown limits are exact across a day boundary.
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
@@ -41,7 +41,7 @@ POLICY_SESSION_LOST = "BROKER_SESSION_LOST"
 def _utc_day(day: date | None = None) -> date:
     if day is not None:
         return day
-    return datetime.now(timezone.utc).date()
+    return datetime.now(UTC).date()
 
 
 class AccountDailyStateService:

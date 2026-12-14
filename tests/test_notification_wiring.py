@@ -8,7 +8,7 @@ notifier must simply count nothing as sent.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 
@@ -205,7 +205,7 @@ def signal() -> TradeSignal:
         symbol="EURUSD",
         timeframe="H1",
         direction="BUY",
-        bar_time=datetime(2026, 1, 5, 10, tzinfo=timezone.utc),
+        bar_time=datetime(2026, 1, 5, 10, tzinfo=UTC),
         entry_price=1.1,
         stop_price=1.095,
         target_price=1.11,

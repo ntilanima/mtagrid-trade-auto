@@ -13,7 +13,7 @@ The properties under test are the ones that make adding agents *safe*:
 from __future__ import annotations
 
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -22,7 +22,12 @@ from app.agents import Analyst, Discovery, Proposal, Scout, Skeptic
 from app.agents.base import run_agent
 from app.agents.contracts import Challenge, EvidenceRef
 from app.execution.authorisation_token import ExecutionAuthorisationAuthority
-from app.execution.supervisor import AGENT_STAGES, CYCLE_STAGES, CycleRequest, TradingCycleSupervisor
+from app.execution.supervisor import (
+    AGENT_STAGES,
+    CYCLE_STAGES,
+    CycleRequest,
+    TradingCycleSupervisor,
+)
 from app.intelligence.review import AgentReviewer
 from app.market_data.events import SyntheticEconomicEventsProvider
 
@@ -91,7 +96,7 @@ def context(reviewer: AgentReviewer, **overrides):
         observations={"events": []},
         proposal=plan(),
         evidence=EVIDENCE,
-        generated_at=datetime(2026, 1, 5, 10, tzinfo=timezone.utc),
+        generated_at=datetime(2026, 1, 5, 10, tzinfo=UTC),
     )
     values.update(overrides)
     return reviewer.context(**values)
@@ -421,9 +426,9 @@ def test_a_worker_tick_runs_the_agents_and_still_submits(clean_db):
 def test_a_worker_skeptic_veto_prevents_the_order(clean_db):
     """A veto must stop the tick with no broker call, even with everything else green."""
 
-    from test_supervised_worker import build
-
     from datetime import timedelta
+
+    from test_supervised_worker import build
 
     from app.market_data.events import EconomicEvent, get_default_provider
 
@@ -438,7 +443,7 @@ def test_a_worker_skeptic_veto_prevents_the_order(clean_db):
         title="ECB emergency decision",
         currency="EUR",
         impact="high",
-        scheduled_at=datetime.now(timezone.utc).replace(microsecond=0)
+        scheduled_at=datetime.now(UTC).replace(microsecond=0)
         + timedelta(hours=1),
     )
     provider.add_event(event)

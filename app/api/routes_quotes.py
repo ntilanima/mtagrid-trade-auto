@@ -15,7 +15,7 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from app.market_data.quotes import QuoteService, quotes
+from app.market_data.quotes import quotes
 
 router = APIRouter(prefix="/api", tags=["quotes"])
 

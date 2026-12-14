@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 
@@ -36,7 +36,7 @@ def _order(
 ) -> ExecutionRecord:
     row = ExecutionRecord(
         account_id=account_id,
-        client_order_id=client_order_id or f"ord-{datetime.now(timezone.utc).timestamp()}",
+        client_order_id=client_order_id or f"ord-{datetime.now(UTC).timestamp()}",
         broker="ctrader",
         symbol=symbol,
         side="buy",

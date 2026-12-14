@@ -17,9 +17,8 @@ Severities:
 from __future__ import annotations
 
 import logging
-import os
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -320,7 +319,7 @@ def report() -> dict[str, Any]:
     failed = [check for check in checks if check.status == FAIL]
     return {
         "ready": not failed,
-        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "generated_at": datetime.now(UTC).isoformat(),
         "environment": {
             "app_env": settings.app_env,
             "trading_mode": settings.trading_mode,

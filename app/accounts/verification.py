@@ -19,7 +19,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from app.broker.ctrader_session import CTraderAccountSession
@@ -50,7 +50,7 @@ class VerificationResult:
     attempted: bool = True
     snapshot: dict[str, Any] | None = None
     warnings: tuple[str, ...] = ()
-    verified_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    verified_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
     @property
     def status(self) -> str:
@@ -318,7 +318,7 @@ class MT5Verifier:
             "positions_count": len(positions or []),
             "pending_orders_count": len(orders or []),
             "symbols_count": len(symbol_rows or []),
-            "captured_at": datetime.now(timezone.utc).isoformat(),
+            "captured_at": datetime.now(UTC).isoformat(),
             "warnings": [],
         }
         return VerificationResult(
